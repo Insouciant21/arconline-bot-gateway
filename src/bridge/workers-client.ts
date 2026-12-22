@@ -17,8 +17,6 @@ export interface BotB50Payload {
   mediaStatus: "processing" | "complete" | "failed";
   potentialImageKey: string | null;
   customImageKey?: string | null;
-  customImageTheme?: "dark" | "light" | null;
-  customBackgroundId?: string | null;
   user: {
     name: string | null;
     userCode: string | null;
