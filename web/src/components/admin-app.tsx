@@ -812,7 +812,7 @@ export function AdminApp() {
               <select value={instMode} onChange={(e) => setInstMode(e.target.value as ImageMode)}>
                 <option value="official">official（官方 B50 图 + 摘要）</option>
                 <option value="text">text（仅文本 B50）</option>
-                <option value="custom">custom（预留自绘）</option>
+                <option value="custom">custom（自绘 B50）</option>
               </select>
             </label>
             <label className="form-field">
