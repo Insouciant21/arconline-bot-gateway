@@ -22,14 +22,13 @@ export function createMediaRoutes(deps: {
     }
     try {
       const media = await deps.bridge.fetchMedia(instance, verified.key);
-      return new Response(media.body, {
-        status: 200,
-        headers: {
-          "content-type": media.contentType,
-          "content-length": String(media.body.byteLength),
-          "cache-control": "private, no-store",
-        },
+      const headers = new Headers({
+        "content-type": media.headers.get("content-type") || "application/octet-stream",
+        "cache-control": "private, no-store",
       });
+      const length = media.headers.get("content-length");
+      if (length && !media.headers.has("content-encoding")) headers.set("content-length", length);
+      return new Response(media.body, { headers });
     } catch {
       return c.json({ error: "Upstream media unavailable" }, 502);
     }

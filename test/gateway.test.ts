@@ -1,5 +1,6 @@
 import { sign } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { MediaProxySigner } from "../src/render/media-proxy.js";
 import { createGatewayApp } from "../src/app.js";
 import type { GatewayConfig } from "../src/config.js";
 import { decryptSecret, encryptSecret } from "../src/crypto/aes.js";
@@ -98,6 +99,8 @@ describe("gateway multi-bot & multi-instance routing", () => {
 
   function setupGateway(opts: {
     syncBehavior?: "recorded" | "unchanged" | "fail";
+    syncGate?: Promise<void>;
+    mediaResponse?: () => Response;
     failUrlUploadOnce?: boolean;
     config?: Partial<GatewayConfig>;
   } = {}) {
@@ -144,6 +147,7 @@ describe("gateway multi-bot & multi-instance routing", () => {
           return Response.json({ verified: true, user: { name: "Alice", userCode: "111", rating: 12.654 } });
         }
         if (url.pathname === "/api/bot/sync") {
+          await opts.syncGate;
           return Response.json({
             jobId: "job-1",
             status: "queued",
@@ -182,9 +186,10 @@ describe("gateway multi-bot & multi-instance routing", () => {
           return Response.json({ userCode: "123456789", name: "Alice", rating: 12.654 });
         }
         if (url.pathname.startsWith("/api/bot/media/")) {
+          if (opts.mediaResponse) return opts.mediaResponse();
           return new Response(new Uint8Array([137, 80, 78, 71]), {
             status: 200,
-            headers: { "content-type": "image/png" },
+            headers: { "content-type": "image/png", "content-length": "4" },
           });
         }
       }
@@ -225,6 +230,104 @@ describe("gateway multi-bot & multi-instance routing", () => {
       },
     };
   }
+
+  function setupB50(options: Parameters<typeof setupGateway>[0]) {
+    const gateway = setupGateway(options);
+    gateway.repo.upsertBot({ id: "bot", appId: "2002", clientSecret: "secret" });
+    gateway.repo.upsertInstance({ id: "alice", baseUrl: "https://alice.workers.dev", bridgeSecret: "alice-secret", imageMode: "custom" });
+    const send = async (id: string, content = "/b50") => {
+      gateway.repo.setBinding("bot", "c2c", id, "alice");
+      await gateway.app.request(makeSignedWebhookRequest("bot", "secret", {
+        op: 0, id: `evt-${id}`, t: "C2C_MESSAGE_CREATE",
+        d: { id, content, author: { user_openid: id } },
+      }));
+    };
+    return { ...gateway, send };
+  }
+
+  it("shares concurrent sync and polling, with separate snapshots per mode and replies per message", async () => {
+    vi.useFakeTimers();
+    try {
+      const gate = Promise.withResolvers<void>();
+      const { send, flushBackground, bridgeCalls, sentQqCalls } = setupB50({
+        syncGate: gate.promise, config: { syncPollTimeoutMs: 10_000 },
+      });
+      for (let index = 0; index < 10; index++) await send(String(index));
+      await send("text", "/b50 text");
+      await vi.advanceTimersByTimeAsync(2600);
+      gate.resolve();
+      await flushBackground();
+      const calls = (path: string) => bridgeCalls.filter((call) => call.url.endsWith(path)).length;
+      expect(calls("/sync")).toBe(1);
+      expect(calls("/jobs/job-1")).toBe(2);
+      expect(calls("/b50?ensureCustom=1")).toBe(1);
+      expect(calls("/b50")).toBe(1);
+      for (const id of [...Array.from({ length: 10 }, (_, index) => String(index)), "text"]) {
+        const replies = sentQqCalls.filter((call) => call.body.msg_id === id);
+        expect(replies.map((call) => call.body.msg_seq)).toEqual([1, 2]);
+        expect(replies[1].body.msg_type).toBe(id === "text" ? 0 : 7);
+      }
+      await send("next");
+      await flushBackground();
+      expect(calls("/sync")).toBe(2);
+      expect(calls("/b50?ensureCustom=1")).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forwards media before the upstream stream ends without guessing a length", async () => {
+    const stream = new TransformStream<Uint8Array, Uint8Array>();
+    const { app } = setupB50({ mediaResponse: () => new Response(stream.readable) });
+    const token = new MediaProxySigner(testConfig().mediaSigningKey).sign("alice", "custom/poster.png");
+    const response = await app.request(`/qq/media/${token}`);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect(response.headers.has("content-length")).toBe(false);
+    const reader = response.body!.getReader();
+    const writer = stream.writable.getWriter();
+    const chunk = new Uint8Array([1, 2, 3]);
+    const write = writer.write(chunk);
+    expect((await reader.read()).value).toEqual(chunk);
+    await write;
+    await writer.close();
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it("accepts exactly 5 MiB across multiple direct upload chunks", async () => {
+    const { send, flushBackground, sentQqCalls } = setupB50({
+      config: { publicBaseUrl: "" },
+      mediaResponse: () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(3 * 1024 * 1024));
+          controller.enqueue(new Uint8Array(2 * 1024 * 1024));
+          controller.close();
+        },
+      })),
+    });
+    await send("limit");
+    await flushBackground();
+    expect(Buffer.byteLength(sentQqCalls[0].body.file_data as string, "base64")).toBe(5 * 1024 * 1024);
+    expect(sentQqCalls[1].body.msg_type).toBe(7);
+  });
+
+  it.each([undefined, "1", "5242881"])("cancels oversized direct uploads with declared length %s", async (length) => {
+    const cancel = vi.fn();
+    const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+      controller.enqueue(new Uint8Array(5 * 1024 * 1024 + 1));
+    });
+    const { send, flushBackground, sentQqCalls } = setupB50({
+      config: { publicBaseUrl: "" },
+      mediaResponse: () => new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }), {
+        headers: length ? { "content-length": length } : {},
+      }),
+    });
+    await send("large");
+    await flushBackground();
+    expect(cancel).toHaveBeenCalledTimes(2);
+    expect(pull).toHaveBeenCalledTimes(length === "5242881" ? 0 : 2);
+    expect(sentQqCalls).toHaveLength(1);
+    expect(sentQqCalls[0].body.msg_type).toBe(0);
+  });
 
   it("handles OpCode 13 validation and rejects tampered webhooks", async () => {
     const { app, repo } = setupGateway();

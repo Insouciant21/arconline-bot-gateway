@@ -1,5 +1,5 @@
 import type { GatewayConfig } from "../config.js";
-import type { BotJobPayload, WorkersBridgeClient } from "../bridge/workers-client.js";
+import type { BotB50Payload, BotJobPayload, WorkersBridgeClient } from "../bridge/workers-client.js";
 import { WorkersBridgeError } from "../bridge/workers-client.js";
 import type { BotRecord, GatewayRepository, InstanceRecord } from "../db/repositories.js";
 import type { QqApiClient } from "../qq/client.js";
@@ -22,7 +22,13 @@ function normalizeCommandText(raw: string): string {
   return raw.replace(/<@!?\w+>/g, "").trim();
 }
 
+interface SyncGroup {
+  outcome: Promise<{ note?: string; failedReason?: string }>;
+  snapshots: Map<boolean, Promise<BotB50Payload>>;
+}
+
 export class CommandDispatcher {
+  private readonly syncs = new Map<string, SyncGroup>();
   private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(private readonly deps: DispatcherDeps) {
@@ -153,14 +159,23 @@ export class CommandDispatcher {
       return;
     }
 
-    const syncOutcome = await this.syncBeforeB50(instance, async () => {
-      await replyText("正在同步最新 B50，请稍候…");
-    });
+    const group = this.joinSync(instance);
+    let notice: Promise<void> | undefined;
+    const timer = setTimeout(() => {
+      notice = replyText("正在同步最新 B50，请稍候…")
+        .catch((error) => console.warn("[gateway] progress notice failed:", error));
+    }, PROGRESS_NOTICE_DELAY_MS);
+    const syncOutcome = await group.outcome.finally(() => clearTimeout(timer));
+    if (notice) await notice;
 
     try {
-      const b50 = await this.deps.bridge.getB50(instance, {
-        ensureCustom: !forceText && instance.imageMode === "custom",
-      });
+      const ensureCustom = !forceText && instance.imageMode === "custom";
+      let snapshot = group.snapshots.get(ensureCustom);
+      if (!snapshot) {
+        snapshot = this.deps.bridge.getB50(instance, { ensureCustom });
+        group.snapshots.set(ensureCustom, snapshot);
+      }
+      const b50 = await snapshot;
       await deliverB50Reply({
         bot,
         openid,
@@ -189,13 +204,21 @@ export class CommandDispatcher {
     }
   }
 
-  private async syncBeforeB50(
-    instance: InstanceRecord,
-    notifyPending: () => Promise<void>,
-  ): Promise<{ note?: string; failedReason?: string }> {
+  private joinSync(instance: InstanceRecord): SyncGroup {
+    const key = JSON.stringify([instance.id, instance.baseUrl, instance.bridgeSecret]);
+    const current = this.syncs.get(key);
+    if (current) return current;
+    const group: SyncGroup = {
+      outcome: this.syncBeforeB50(instance).finally(() => this.syncs.delete(key)),
+      snapshots: new Map(),
+    };
+    this.syncs.set(key, group);
+    return group;
+  }
+
+  private async syncBeforeB50(instance: InstanceRecord): Promise<{ note?: string; failedReason?: string }> {
     const startedAt = Date.now();
     const fastPollIntervalMs = Math.min(this.deps.config.syncPollIntervalMs, 800);
-    let pendingNotice: Promise<void> | undefined;
     let consecutivePollErrors = 0;
 
     try {
@@ -204,13 +227,8 @@ export class CommandDispatcher {
 
       while (job.status === "queued" || job.status === "running") {
         const elapsed = Date.now() - startedAt;
-        if (!pendingNotice && elapsed >= PROGRESS_NOTICE_DELAY_MS) {
-          // Reserve msgSeq synchronously and send in parallel so QQ RTT never stalls polling.
-          pendingNotice = notifyPending().catch((err) => console.warn("[gateway] progress notice failed:", err));
-        }
         if (elapsed >= this.deps.config.syncPollTimeoutMs) {
           const reason = "同步等待超时";
-          if (pendingNotice) await pendingNotice;
           return {
             note: `同步超时，已回退发送最近一次缓存 B50。`,
             failedReason: reason,
@@ -226,8 +244,6 @@ export class CommandDispatcher {
         }
       }
 
-      if (pendingNotice) await pendingNotice;
-
       if (job.status === "failed") {
         const reason = job.error || "同步任务失败";
         return {
@@ -241,7 +257,6 @@ export class CommandDispatcher {
       }
       return { note: "已同步最新 B50。" };
     } catch (error) {
-      if (pendingNotice) await pendingNotice;
       const reason = error instanceof Error ? error.message : "同步请求异常";
       return {
         note: `同步失败（${reason}），已回退发送最近一次缓存 B50。`,

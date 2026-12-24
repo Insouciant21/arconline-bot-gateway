@@ -84,11 +84,30 @@ async function uploadB50Image(options: DeliverB50Options, key: string): Promise<
   }
 
   const media = await options.bridge.fetchMedia(options.instance, key);
-  if (media.body.byteLength > MAX_DIRECT_UPLOAD_BYTES) {
+  if (!media.body) return null;
+  if (!media.headers.has("content-encoding") && Number(media.headers.get("content-length")) > MAX_DIRECT_UPLOAD_BYTES) {
+    await media.body.cancel().catch(() => {});
     return null;
+  }
+  const reader = media.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_DIRECT_UPLOAD_BYTES) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
   return options.qq.uploadC2CFile(options.bot, options.openid, {
     fileType: 1,
-    fileData: Buffer.from(media.body).toString("base64"),
+    fileData: Buffer.concat(chunks, size).toString("base64"),
   });
 }

@@ -100,7 +100,7 @@ export class WorkersBridgeClient {
     });
   }
 
-  async fetchMedia(instance: InstanceRecord, key: string): Promise<{ body: ArrayBuffer; contentType: string }> {
+  async fetchMedia(instance: InstanceRecord, key: string): Promise<Response> {
     const encoded = key.split("/").map(encodeURIComponent).join("/");
     const response = await this.fetchImpl(`${instance.baseUrl}/api/bot/media/${encoded}`, {
       headers: {
@@ -108,13 +108,11 @@ export class WorkersBridgeClient {
       },
       signal: AbortSignal.timeout(MEDIA_TIMEOUT_MS),
     });
-    if (!response.ok) {
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => {});
       throw new WorkersBridgeError(`拉取媒体失败（HTTP ${response.status}）`, response.status);
     }
-    return {
-      body: await response.arrayBuffer(),
-      contentType: response.headers.get("content-type") || "application/octet-stream",
-    };
+    return response;
   }
 
   private async requestJson<T>(instance: InstanceRecord, path: string, init: RequestInit = {}): Promise<T> {
