@@ -39,6 +39,7 @@ export interface BotJobPayload {
   kind: "sync" | "import" | "retry";
   status: "queued" | "running" | "succeeded" | "failed";
   stage: string;
+  ready?: { b50: BotB50Payload; recorded: boolean };
   result?: {
     recorded?: boolean;
     duplicateOf?: string;
@@ -85,12 +86,14 @@ export class WorkersBridgeClient {
     return this.requestJson<{ jobId: string; status: string; job: BotJobPayload }>(
       instance,
       "/api/bot/sync",
-      { method: "POST" },
+      { method: "POST", headers: { "X-B50-Ready": "1" } },
     );
   }
 
   async getJob(instance: InstanceRecord, jobId: string) {
-    return this.requestJson<BotJobPayload>(instance, `/api/bot/jobs/${encodeURIComponent(jobId)}`);
+    return this.requestJson<BotJobPayload>(instance, `/api/bot/jobs/${encodeURIComponent(jobId)}`, {
+      headers: { "X-B50-Ready": "1" },
+    });
   }
 
   async getB50(instance: InstanceRecord, options: { ensureCustom?: boolean } = {}) {

@@ -2,6 +2,7 @@ import { sign } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MediaProxySigner } from "../src/render/media-proxy.js";
 import { createGatewayApp } from "../src/app.js";
+import type { BotB50Payload, BotJobPayload } from "../src/bridge/workers-client.js";
 import type { GatewayConfig } from "../src/config.js";
 import { decryptSecret, encryptSecret } from "../src/crypto/aes.js";
 import { deriveEd25519Keys, signValidationChallenge, verifyWebhookSignature } from "../src/crypto/qq-ed25519.js";
@@ -42,7 +43,7 @@ function makeSignedWebhookRequest(
   });
 }
 
-function b50Fixture(id = "snap-01") {
+function b50Fixture(id = "snap-01"): BotB50Payload {
   return {
     snapshotId: id,
     fetchedAt: "2026-11-27T01:00:00.000Z",
@@ -100,12 +101,15 @@ describe("gateway multi-bot & multi-instance routing", () => {
   function setupGateway(opts: {
     syncBehavior?: "recorded" | "unchanged" | "fail";
     syncGate?: Promise<void>;
+    job?: (request: Request, poll: number) => Promise<Pick<BotJobPayload, "status" | "ready" | "error">>;
+    noticeGate?: Promise<void>;
+    missingSnapshot?: boolean;
     mediaResponse?: (request: Request) => Response | Promise<Response>;
     failUrlUploadOnce?: boolean;
     config?: Partial<GatewayConfig>;
   } = {}) {
     const sentQqCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
-    const bridgeCalls: Array<{ url: string; method: string }> = [];
+    const bridgeCalls: Array<{ url: string; method: string; ready: string | null }> = [];
     const pendingTasks: Promise<void>[] = [];
     let pollCount = 0;
     let urlUploadFailed = false;
@@ -122,6 +126,7 @@ describe("gateway multi-bot & multi-instance routing", () => {
       if (url.hostname === "api.bot.qq.com") {
         const body = JSON.parse(await req.text()) as Record<string, unknown>;
         sentQqCalls.push({ path: url.pathname, body });
+        if (body.content === "正在同步最新 B50，请稍候…") await opts.noticeGate;
         if (url.pathname.endsWith("/files")) {
           if (opts.failUrlUploadOnce && !urlUploadFailed && typeof body.url === "string") {
             urlUploadFailed = true;
@@ -135,7 +140,13 @@ describe("gateway multi-bot & multi-instance routing", () => {
         return Response.json({ id: `qq-msg-${sentQqCalls.length}` });
       }
 
-      bridgeCalls.push({ url: url.href, method: req.method });
+      bridgeCalls.push({ url: url.href, method: req.method, ready: req.headers.get("X-B50-Ready") });
+
+      const starting = url.pathname === "/api/bot/sync";
+      if (opts.job && (starting || url.pathname === "/api/bot/jobs/job-1")) {
+        const job = { id: "job-1", kind: "sync", stage: "media", ...await opts.job(req, starting ? 0 : ++pollCount) };
+        return starting ? Response.json({ jobId: job.id, status: job.status, job }, { status: 202 }) : Response.json(job);
+      }
 
       if (url.hostname === "alice.workers.dev") {
         expect(req.headers.get("authorization")).toBe("Bearer alice-secret");
@@ -180,6 +191,7 @@ describe("gateway multi-bot & multi-instance routing", () => {
           });
         }
         if (url.pathname === "/api/bot/b50") {
+          if (opts.missingSnapshot) return Response.json({ error: "missing" }, { status: 404 });
           return Response.json(b50Fixture("snap-alice"));
         }
         if (url.pathname === "/api/bot/profile") {
@@ -245,6 +257,147 @@ describe("gateway multi-bot & multi-instance routing", () => {
     return { ...gateway, send };
   }
 
+  it("answers text from the submitted job without polling or reusing it on the next query", async () => {
+    const { send, flushBackground, sentQqCalls, bridgeCalls } = setupB50({
+      job: async () => ({
+        status: "queued",
+        ready: { recorded: false, b50: { ...b50Fixture(), potentialImageKey: null, customImageKey: null } },
+      }),
+    });
+    for (const id of ["first", "second"]) {
+      await send(id, "/b50 text");
+      await flushBackground();
+    }
+    expect(bridgeCalls.map(({ method, ready }) => [method, ready])).toEqual([["POST", "1"], ["POST", "1"]]);
+    expect(sentQqCalls).toHaveLength(2);
+    expect(sentQqCalls[0].body.content).toContain("B50 无变化，后台同步仍在进行");
+    expect(sentQqCalls[0].body.content).toContain("曲目 1");
+  });
+
+  it("releases each mode as its data arrives and shares the running job with late messages", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = Promise.withResolvers<void>();
+      const official = Promise.withResolvers<void>();
+      const custom = Promise.withResolvers<void>();
+      const { send, repo, flushBackground, sentQqCalls, bridgeCalls } = setupB50({
+        config: { publicBaseUrl: null, syncPollTimeoutMs: 10_000 },
+        job: async (_, poll) => {
+          await [start, official, custom][poll].promise;
+          const b50 = b50Fixture("ready");
+          b50.mediaStatus = "processing";
+          if (poll < 1) b50.potentialImageKey = null;
+          if (poll < 2) b50.customImageKey = null;
+          return { status: "running", ready: { b50, recorded: true } };
+        },
+      });
+      const messages = () => sentQqCalls.filter(({ path }) => path.endsWith("/messages")).map(({ body }) => body);
+      await send("custom");
+      await send("text", "/b50 text");
+      repo.updateInstance("alice", { imageMode: "official" });
+      await send("official");
+      start.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(messages()).toMatchObject([{ msg_id: "text", msg_type: 0, content: expect.stringContaining("后台同步仍在进行") }]);
+      await send("late", "/b50 text");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(messages().map((body) => body.msg_id)).toEqual(["text", "late"]);
+      official.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(messages()[2]).toMatchObject({ msg_id: "official", msg_type: 7, msg_seq: 1 });
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(messages()[3]).toMatchObject({ msg_id: "custom", msg_seq: 1, content: expect.stringContaining("请稍候") });
+      custom.resolve();
+      await flushBackground();
+      expect(messages()).toHaveLength(5);
+      expect(messages()[4]).toMatchObject({ msg_id: "custom", msg_type: 7, msg_seq: 2 });
+      const calls = bridgeCalls.map(({ url, ready }) => [new URL(url).pathname, ready] as const);
+      expect(calls.filter(([path]) => !path.includes("/media/"))).toEqual([
+        ["/api/bot/sync", "1"],
+        ["/api/bot/jobs/job-1", "1"],
+        ["/api/bot/jobs/job-1", "1"],
+      ]);
+      expect(calls.filter(([path]) => path.includes("/media/"))).toEqual([
+        ["/api/bot/media/potential/ready.image", null],
+        ["/api/bot/media/custom/ready-bg-12-abc123.jpg", null],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["official", "custom"] as const)("uses a successful job only if it has the %s image", async (mode) => {
+    const b50 = b50Fixture("ready");
+    const { send, repo, flushBackground, bridgeCalls, sentQqCalls } = setupB50({
+      job: async () => ({ status: "succeeded", ready: { b50, recorded: false } }),
+    });
+    repo.updateInstance("alice", { imageMode: mode });
+    await send("ready");
+    await flushBackground();
+    expect(bridgeCalls).toHaveLength(1);
+    expect(sentQqCalls[1].body).toMatchObject({ msg_type: 7, content: expect.stringContaining("B50 无变化") });
+    if (mode === "official") b50.potentialImageKey = null;
+    else b50.customImageKey = null;
+    await send("missing");
+    await flushBackground();
+    expect(bridgeCalls).toHaveLength(3);
+    expect(bridgeCalls[2]).toMatchObject({
+      url: "https://alice.workers.dev/api/bot/b50" + (mode === "custom" ? "?ensureCustom=1" : ""), ready: null,
+    });
+    expect(sentQqCalls[3].body.msg_type).toBe(7);
+  });
+
+  it("isolates ready results when the instance secret or base URL changes", async () => {
+    const gate = Promise.withResolvers<void>();
+    const { send, repo, flushBackground, sentQqCalls, bridgeCalls } = setupB50({
+      config: { syncPollTimeoutMs: 10_000 },
+      job: async (request) => {
+        await gate.promise;
+        const b50 = b50Fixture();
+        b50.user.name = new URL(request.url).hostname === "bob.workers.dev" ? "Bob"
+          : request.headers.get("authorization") === "Bearer rotated" ? "Rotated" : "Alice";
+        return { status: "running", ready: { b50, recorded: true } };
+      },
+    });
+    await send("Alice", "/b50 text");
+    repo.updateInstance("alice", { bridgeSecret: "rotated" });
+    await send("Rotated", "/b50 text");
+    repo.updateInstance("alice", { baseUrl: "https://bob.workers.dev" });
+    await send("Bob", "/b50 text");
+    gate.resolve();
+    await flushBackground();
+    expect(bridgeCalls).toHaveLength(3);
+    expect(sentQqCalls).toHaveLength(3);
+    for (const { body } of sentQqCalls) expect(body.content).toContain("[" + body.msg_id + "]");
+  });
+
+  it.each([false, true])("fetches fallback while progress is pending and orders the reply (missing=%s)", async (missingSnapshot) => {
+    vi.useFakeTimers();
+    try {
+      const notice = Promise.withResolvers<void>();
+      const start = Promise.withResolvers<void>();
+      const { send, flushBackground, sentQqCalls, bridgeCalls } = setupB50({
+        config: { syncPollTimeoutMs: 10_000 }, noticeGate: notice.promise, missingSnapshot,
+        job: async () => {
+          await start.promise;
+          return { status: "failed", error: "连接失败", ready: { b50: b50Fixture(), recorded: true } };
+        },
+      });
+      await send("progress", "/b50 text");
+      await vi.advanceTimersByTimeAsync(2600);
+      start.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridgeCalls.at(-1)?.url).toMatch(/\/api\/bot\/b50$/);
+      expect(sentQqCalls).toHaveLength(1);
+      notice.resolve();
+      await flushBackground();
+      expect(sentQqCalls.map(({ body }) => body.msg_seq)).toEqual([1, 2]);
+      expect(sentQqCalls[1].body.content).toContain(missingSnapshot ? "尚无缓存" : "已回退");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shares concurrent sync and polling, with separate snapshots per mode and replies per message", async () => {
     vi.useFakeTimers();
     try {
@@ -294,6 +447,37 @@ describe("gateway multi-bot & multi-instance routing", () => {
       expect(sentQqCalls[1].body).toMatchObject({ msg_id: "late", content: expect.stringContaining("已同步最新") });
       expect(bridgeCalls.filter((call) => call.url.endsWith("/sync"))).toHaveLength(1);
       expect(bridgeCalls.filter((call) => call.url.endsWith("/b50"))).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the later image deadline after text is ready and an earlier image request times out", async () => {
+    vi.useFakeTimers();
+    try {
+      const gate = Promise.withResolvers<void>();
+      const { send, flushBackground, bridgeCalls, sentQqCalls } = setupB50({
+        config: { syncPollTimeoutMs: 100 },
+        job: async (_, poll) => {
+          const b50 = b50Fixture();
+          if (poll === 0) b50.customImageKey = null;
+          else await gate.promise;
+          return { status: "running", ready: { b50, recorded: true } };
+        },
+      });
+      await send("early");
+      await vi.advanceTimersByTimeAsync(90);
+      await send("text", "/b50 text");
+      await send("late");
+      await vi.advanceTimersByTimeAsync(15);
+      expect(sentQqCalls[0].body).toMatchObject({ msg_id: "text", msg_type: 0 });
+      expect(sentQqCalls[2].body).toMatchObject({ msg_id: "early", content: expect.stringContaining("同步超时") });
+      gate.resolve();
+      await flushBackground();
+      expect(sentQqCalls[4].body).toMatchObject({ msg_id: "late", content: expect.stringContaining("后台同步仍在进行") });
+      expect(bridgeCalls.map(({ url }) => new URL(url).pathname)).toEqual([
+        "/api/bot/sync", "/api/bot/jobs/job-1", "/api/bot/b50",
+      ]);
     } finally {
       vi.useRealTimers();
     }

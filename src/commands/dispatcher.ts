@@ -1,7 +1,7 @@
 import type { GatewayConfig } from "../config.js";
 import type { BotB50Payload, BotJobPayload, WorkersBridgeClient } from "../bridge/workers-client.js";
 import { WorkersBridgeError } from "../bridge/workers-client.js";
-import type { BotRecord, GatewayRepository, InstanceRecord } from "../db/repositories.js";
+import type { BotRecord, GatewayRepository, ImageMode, InstanceRecord } from "../db/repositories.js";
 import type { QqApiClient } from "../qq/client.js";
 import type { QqC2CMessageData } from "../qq/types.js";
 import type { MediaProxySigner } from "../render/media-proxy.js";
@@ -25,6 +25,7 @@ function normalizeCommandText(raw: string): string {
 interface SyncOutcome {
   note: string;
   failedReason?: string;
+  b50?: BotB50Payload;
 }
 
 interface SyncResult {
@@ -33,8 +34,14 @@ interface SyncResult {
 }
 
 interface SyncGroup {
-  waiters: Set<(outcome: SyncOutcome) => void>;
+  waiters: Set<(outcome: SyncOutcome, terminal: boolean) => void>;
+  latest?: SyncOutcome;
   snapshots: Map<boolean, Promise<BotB50Payload>>;
+}
+
+function canReply(mode: ImageMode, b50: BotB50Payload): boolean {
+  if (mode === "text") return true;
+  return Boolean(mode === "custom" ? b50.customImageKey : b50.potentialImageKey);
 }
 
 export class CommandDispatcher {
@@ -174,17 +181,21 @@ export class CommandDispatcher {
       notice = replyText("正在同步最新 B50，请稍候…")
         .catch((error) => console.warn("[gateway] progress notice failed:", error));
     }, PROGRESS_NOTICE_DELAY_MS);
-    const { syncOutcome, snapshots } = await this.joinSync(instance).finally(() => clearTimeout(timer));
-    if (notice) await notice;
+    const mode = forceText ? "text" : instance.imageMode;
+    const { syncOutcome, snapshots } = await this.joinSync(instance, mode).finally(() => clearTimeout(timer));
 
     try {
-      const ensureCustom = !forceText && instance.imageMode === "custom";
-      let snapshot = snapshots.get(ensureCustom);
-      if (!snapshot) {
-        snapshot = this.deps.bridge.getB50(instance, { ensureCustom });
-        snapshots.set(ensureCustom, snapshot);
+      let b50 = syncOutcome.b50;
+      if (!b50) {
+        const ensureCustom = mode === "custom";
+        let snapshot = snapshots.get(ensureCustom);
+        if (!snapshot) {
+          snapshot = this.deps.bridge.getB50(instance, { ensureCustom });
+          snapshots.set(ensureCustom, snapshot);
+        }
+        b50 = await snapshot;
       }
-      const b50 = await snapshot;
+      if (notice) await notice;
       await deliverB50Reply({
         bot,
         openid,
@@ -200,6 +211,7 @@ export class CommandDispatcher {
         mediaSigner: this.deps.mediaSigner,
       });
     } catch (error) {
+      if (notice) await notice;
       if (error instanceof WorkersBridgeError && error.status === 404) {
         await replyText(
           syncOutcome.failedReason
@@ -213,38 +225,42 @@ export class CommandDispatcher {
     }
   }
 
-  private joinSync(instance: InstanceRecord): Promise<SyncResult> {
+  private joinSync(instance: InstanceRecord, mode: ImageMode): Promise<SyncResult> {
     const key = JSON.stringify([instance.id, instance.baseUrl, instance.bridgeSecret]);
     const current = this.syncs.get(key);
     const group: SyncGroup = current ?? { waiters: new Set(), snapshots: new Map() };
     const pending = new Promise<SyncResult>((resolve) => {
-      const complete = (syncOutcome: SyncOutcome) => {
+      const finish = (syncOutcome: SyncOutcome, snapshots = group.snapshots) => {
         clearTimeout(deadline);
-        resolve({ syncOutcome, snapshots: group.snapshots });
-      };
-      const deadline = setTimeout(() => {
         group.waiters.delete(complete);
         if (!group.waiters.size) this.syncs.delete(key);
-        resolve({
-          syncOutcome: { note: "同步超时，已回退发送最近一次缓存 B50。", failedReason: "同步等待超时" },
-          snapshots: new Map(),
-        });
+        resolve({ syncOutcome, snapshots });
+      };
+      const complete = (outcome: SyncOutcome, terminal: boolean) => {
+        if (outcome.b50 && canReply(mode, outcome.b50)) {
+          finish(outcome);
+        } else if (terminal) {
+          finish({ note: outcome.note, failedReason: outcome.failedReason });
+        }
+      };
+      const deadline = setTimeout(() => {
+        // A timed-out caller must not seed the cache used by later arrivals.
+        finish({ note: "同步超时，已回退发送最近一次缓存 B50。", failedReason: "同步等待超时" }, new Map());
       }, this.deps.config.syncPollTimeoutMs);
       group.waiters.add(complete);
+      if (group.latest) complete(group.latest, false);
     });
     if (!current) {
       this.syncs.set(key, group);
       void this.syncBeforeB50(instance, group).then((outcome) => {
-        if (this.syncs.get(key) !== group) return;
-        this.syncs.delete(key);
-        for (const complete of group.waiters) complete(outcome);
-        group.waiters.clear();
+        if (!outcome || this.syncs.get(key) !== group) return;
+        for (const complete of group.waiters) complete(outcome, true);
       });
     }
     return pending;
   }
 
-  private async syncBeforeB50(instance: InstanceRecord, group: SyncGroup): Promise<SyncOutcome> {
+  private async syncBeforeB50(instance: InstanceRecord, group: SyncGroup): Promise<SyncOutcome | undefined> {
     const startedAt = Date.now();
     const fastPollIntervalMs = Math.min(this.deps.config.syncPollIntervalMs, 800);
     let consecutivePollErrors = 0;
@@ -254,10 +270,17 @@ export class CommandDispatcher {
       let job: BotJobPayload = started.job;
 
       while (job.status === "queued" || job.status === "running") {
+        if (job.ready) {
+          group.latest = {
+            note: job.ready.recorded ? "已获取最新 B50，后台同步仍在进行。" : "B50 无变化，后台同步仍在进行。",
+            b50: job.ready.b50,
+          };
+          for (const complete of group.waiters) complete(group.latest, false);
+        }
         const elapsed = Date.now() - startedAt;
-        if (!group.waiters.size) return { note: "同步等待超时" };
+        if (!group.waiters.size) return;
         await this.sleep(elapsed < 10_000 ? fastPollIntervalMs : this.deps.config.syncPollIntervalMs);
-        if (!group.waiters.size) return { note: "同步等待超时" };
+        if (!group.waiters.size) return;
         try {
           job = await this.deps.bridge.getJob(instance, started.jobId);
           consecutivePollErrors = 0;
@@ -275,10 +298,11 @@ export class CommandDispatcher {
         };
       }
 
-      if (job.result?.recorded === false) {
-        return { note: "B50 无变化，已沿用当前快照并刷新档案。" };
-      }
-      return { note: "已同步最新 B50。" };
+      const recorded = job.result?.recorded ?? job.ready?.recorded;
+      return {
+        note: recorded === false ? "B50 无变化，已沿用当前快照并刷新档案。" : "已同步最新 B50。",
+        b50: job.ready?.b50,
+      };
     } catch (error) {
       const reason = error instanceof Error ? error.message : "同步请求异常";
       return {
