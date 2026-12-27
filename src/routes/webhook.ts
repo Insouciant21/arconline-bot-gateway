@@ -8,7 +8,7 @@ const MAX_WEBHOOK_SKEW_SECONDS = 5 * 60;
 const VALID_PLAIN_TOKEN = /^[A-Za-z0-9_-]{1,128}$/;
 const VALID_UNIX_TS = /^\d{1,20}$/;
 
-export interface WebhookRouterDeps {
+interface WebhookRouterDeps {
   repo: GatewayRepository;
   dispatcher: CommandDispatcher;
   scheduleBackground?: (task: Promise<void>) => void;

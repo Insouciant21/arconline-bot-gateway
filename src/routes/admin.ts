@@ -40,7 +40,7 @@ const MIME_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
 };
 
-export interface AdminRoutesDeps {
+interface AdminRoutesDeps {
   repo: GatewayRepository;
   adminSecret: string;
   publicBaseUrl: string | null;
@@ -121,7 +121,7 @@ function resolveClientIp(req: Request): string {
 /**
  * Validate Workers instance baseUrl to prevent SSRF to localhost, private IPs, or Docker internal hosts.
  */
-export function isAllowedInstanceUrl(rawUrl: string): boolean {
+function isAllowedInstanceUrl(rawUrl: string): boolean {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -468,7 +468,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
 
   api.delete("/bindings/:botId/:scene/:openid", (c) => {
     const scene = c.req.param("scene");
-    if (scene !== "c2c" && scene !== "group") {
+    if (scene !== "c2c") {
       return c.json({ error: "Invalid scene" }, 400);
     }
     const removed = deps.repo.deleteBinding(c.req.param("botId"), scene, c.req.param("openid"));

@@ -12,7 +12,7 @@ import { createAdminRoutes } from "./routes/admin.js";
 import { createMediaRoutes } from "./routes/media.js";
 import { createWebhookRoutes } from "./routes/webhook.js";
 
-export interface GatewayAppOptions {
+interface GatewayAppOptions {
   config: GatewayConfig;
   db?: DatabaseSync;
   fetchImpl?: typeof fetch;

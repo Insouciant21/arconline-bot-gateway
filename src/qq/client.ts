@@ -4,14 +4,14 @@ import type { QqTokenManager } from "./token.js";
 const QQ_API_BASE = "https://api.bot.qq.com";
 const QQ_REQUEST_TIMEOUT_MS = 30_000;
 
-export interface UploadC2CFileOptions {
+interface UploadC2CFileOptions {
   fileType: 1;
   url?: string;
   fileData?: string;
   fileName?: string;
 }
 
-export interface SendC2CMessageOptions {
+interface SendC2CMessageOptions {
   msgType: 0 | 7;
   content?: string;
   media?: { file_info: string };
