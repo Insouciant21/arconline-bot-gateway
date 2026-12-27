@@ -1,6 +1,15 @@
 import type { BotB50Payload, BotB50Score } from "../bridge/workers-client.js";
 
 const DIFFICULTY_LABELS = ["PST", "PRS", "FTR", "BYD", "ETR"] as const;
+const BEIJING_TIME_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
 
 function displayTitle(score: BotB50Score): string {
   return score.title.zh || score.title.en || score.title.ja || score.songId;
@@ -13,15 +22,7 @@ function difficultyTag(difficulty: number): string {
 function formatBeijingTime(iso: string): string {
   const timestamp = Date.parse(iso);
   if (!Number.isFinite(timestamp)) return iso;
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(new Date(timestamp));
+  return BEIJING_TIME_FORMATTER.format(new Date(timestamp));
 }
 
 export function formatB50Summary(b50: BotB50Payload, syncNote?: string): string {

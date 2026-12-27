@@ -1,4 +1,4 @@
-export interface QqValidationPayload {
+interface QqValidationPayload {
   op: 13;
   d: {
     plain_token: string;
@@ -16,7 +16,7 @@ export interface QqC2CMessageData {
   };
 }
 
-export interface QqDispatchPayload {
+interface QqDispatchPayload {
   op: 0;
   id?: string;
   t: string;

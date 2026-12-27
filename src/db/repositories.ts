@@ -21,9 +21,9 @@ export interface InstanceRecord {
   createdAt: string;
 }
 
-export interface BindingRecord {
+interface BindingRecord {
   botId: string;
-  scene: "c2c" | "group";
+  scene: "c2c";
   openid: string;
   instanceId: string;
   createdAt: string;
@@ -191,7 +191,7 @@ export class GatewayRepository {
     });
   }
 
-  setBinding(botId: string, scene: "c2c" | "group", openid: string, instanceId: string): BindingRecord {
+  setBinding(botId: string, scene: "c2c", openid: string, instanceId: string): BindingRecord {
     const now = new Date().toISOString();
     this.db.prepare(`
       INSERT INTO bindings(bot_id, scene, openid, instance_id, created_at, updated_at)
@@ -203,12 +203,12 @@ export class GatewayRepository {
     return this.getBinding(botId, scene, openid)!;
   }
 
-  getBinding(botId: string, scene: "c2c" | "group", openid: string): BindingRecord | null {
+  getBinding(botId: string, scene: "c2c", openid: string): BindingRecord | null {
     const row = this.db.prepare(
       "SELECT bot_id, scene, openid, instance_id, created_at, updated_at FROM bindings WHERE bot_id = ? AND scene = ? AND openid = ?",
     ).get(botId, scene, openid) as {
       bot_id: string;
-      scene: "c2c" | "group";
+      scene: "c2c";
       openid: string;
       instance_id: string;
       created_at: string;
@@ -225,7 +225,7 @@ export class GatewayRepository {
     };
   }
 
-  deleteBinding(botId: string, scene: "c2c" | "group", openid: string): boolean {
+  deleteBinding(botId: string, scene: "c2c", openid: string): boolean {
     const result = this.db.prepare(
       "DELETE FROM bindings WHERE bot_id = ? AND scene = ? AND openid = ?",
     ).run(botId, scene, openid);
@@ -237,7 +237,7 @@ export class GatewayRepository {
       "SELECT bot_id, scene, openid, instance_id, created_at, updated_at FROM bindings ORDER BY updated_at DESC",
     ).all() as Array<{
       bot_id: string;
-      scene: "c2c" | "group";
+      scene: "c2c";
       openid: string;
       instance_id: string;
       created_at: string;

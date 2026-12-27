@@ -9,7 +9,7 @@ import { deliverB50Reply } from "../render/renderer.js";
 
 const PROGRESS_NOTICE_DELAY_MS = 2500;
 
-export interface DispatcherDeps {
+interface DispatcherDeps {
   config: GatewayConfig;
   repo: GatewayRepository;
   bridge: WorkersBridgeClient;

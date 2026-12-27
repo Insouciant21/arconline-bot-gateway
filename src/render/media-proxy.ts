@@ -4,7 +4,7 @@ import { constantTimeEqual } from "../crypto/aes.js";
 const MEDIA_TOKEN_TTL_MS = 5 * 60 * 1000;
 const ALLOWED_KEY_PREFIX = /^(charts|characters|potential|banners|custom)\//;
 
-export interface MediaTokenPayload {
+interface MediaTokenPayload {
   instanceId: string;
   key: string;
   exp: number;
@@ -58,7 +58,7 @@ export class MediaProxySigner {
   }
 }
 
-export function isValidMediaKey(key: string): boolean {
+function isValidMediaKey(key: string): boolean {
   return Boolean(
     key &&
     !key.includes("..") &&

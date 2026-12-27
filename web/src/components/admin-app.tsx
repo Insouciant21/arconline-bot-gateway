@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 import {
   Activity,
@@ -48,7 +46,7 @@ interface InstanceItem {
 
 interface BindingItem {
   botId: string;
-  scene: "c2c" | "group";
+  scene: "c2c";
   openid: string;
   instanceId: string;
   createdAt: string;

@@ -7,7 +7,7 @@ import type { MediaProxySigner } from "./media-proxy.js";
 
 const MAX_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024;
 
-export interface DeliverB50Options {
+interface DeliverB50Options {
   bot: BotRecord;
   openid: string;
   msgId: string;
