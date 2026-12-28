@@ -1,10 +1,13 @@
-FROM node:24-slim AS base
+ARG NODE_IMAGE=node:26.15.1-trixie-slim
+
+FROM ${NODE_IMAGE} AS base
 WORKDIR /app
-ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-RUN corepack enable && corepack prepare pnpm@12.15.0 --activate
+COPY package.json ./
+RUN npm install --global --allow-scripts=pnpm "$(node -p "require('./package.json').packageManager")" \
+    && pnpm --version
 
 FROM base AS deps
-COPY package.json pnpm-lock.yaml ./
+COPY pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
 FROM deps AS build
@@ -13,7 +16,7 @@ COPY src ./src
 COPY web ./web
 RUN pnpm run build && pnpm prune --prod
 
-FROM node:24-slim AS runner
+FROM ${NODE_IMAGE} AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
