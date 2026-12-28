@@ -5,7 +5,7 @@ idiomatic_version_file_enable_tools = ["node", "pnpm"]
 
 [tasks.install]
 description = "Install gateway dependencies"
-run = "pnpm install"
+run = "pnpm install --frozen-lockfile"
 
 [tasks.dev]
 description = "Run gateway in watch mode"
