@@ -103,12 +103,14 @@ Worker 返回 `HTTP 200` 合法 JSON：
 
 - **仅健康检查**：如果返回 `{"ok": true}`（不含 `manifest` 和 `commands` 字段），网关会**保留此前已缓存的 Manifest** 而不会将其清空；如果返回非 200、非法 JSON 或 `{"ok": false}` 则视为探测失败。
 
-**深链启动参数（Telegram `/start <payload>`）**：
+**深链启动参数（仅限 Telegram `/start <payload>`；QQ `/start` 始终由网关直接回复帮助菜单）**：
 - 无参数的 `/start`（以及 `/help`）仍然由网关直接回复动态帮助菜单。
 - 带参数的 `/start <payload>`（如 `https://t.me/<bot>?start=<payload>` 或群聊 `?startgroup=<payload>`）：网关按 Worker Manifest 中的可选字段 **`startPrefixes: ["arc", ...]`** 匹配。规则：`<payload>` 以 `<prefix>_` 或 `<prefix>-` 开头（如 `arc_token123`），且该 Worker 在当前 Bot 与当前场景下存在生效的 Grant、启用了 `endpointUrl`。
   - 若多个前缀都能匹配，优先选择**最长前缀**（避免 `blog` 与 `blog_auth` 歧义），其次按 Grant `priority`。
   - 匹配成功时投递给该 Worker：`command = { "name": "start", "args": [...], "rawArgs": "<payload>", "matchedRoute": "/start" }`。
-  - **安全隔离**：如果没有匹配的 `startPrefixes`，网关**不会**把深链参数交给 `default`/`exclusive` 兜底 Worker（避免绑定 token 泄漏给无关服务），而是回复普通帮助菜单。
+  - **场景与命令约束**：若 Worker Manifest 显式声明了 `name: "start"` 且其 `scenes` 不包含当前场景（例如 `start.scenes = ["c2c"]` 仅限私聊绑定），则群聊深链同样不会触发该 Worker，而是回退为本地帮助菜单（帮助回复也会携带原消息的 `threadId` 留在原话题内）。
+  - **寻址格式严格校验**：仅对 `/start` 或格式合法的 `/start@<username>`（`@` 后 3–32 位字母/数字/下划线）匹配深链；畸形地址（如 `/start@`）只回本地帮助。
+  - **安全隔离**：如果没有匹配的 `startPrefixes`（或全部候选均被场景限制排除），网关**不会**把深链参数交给 `default`/`exclusive` 兜底 Worker（避免绑定 token 泄漏给无关服务），而是回复普通帮助菜单。仅配置 `startPrefixes` 且深链在当前场景可用的 Worker 在路由诊断中视为有可用入口，不会误报 `NO_EFFECTIVE_ROUTES`。
   - `startPrefixes` 元素须匹配 `/^[A-Za-z0-9][A-Za-z0-9_-]{0,29}$/`（大小写敏感匹配；符合 Telegram 深链参数字符集 `[A-Za-z0-9_-]`）。
 
 **`manifest` 字段约束**：

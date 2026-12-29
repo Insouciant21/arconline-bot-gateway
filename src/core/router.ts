@@ -7,6 +7,7 @@ import type { ReplyTokenSigner } from "../protocol/signing.js";
 import {
   normalizeCommandToken,
   type CanonicalEventEnvelope,
+  type Platform,
   type ReplyTokenPayload,
   type Scene,
   type WorkerCommandSpec,
@@ -51,6 +52,44 @@ function isCommandAllowedInScene(spec: WorkerCommandSpec | undefined, scene: Sce
   return spec.scenes.includes(scene);
 }
 
+const TELEGRAM_START_HEAD = /^\/start(?:@[a-z0-9_]{3,32})?$/i;
+
+/**
+ * Shared selector for Telegram `/start <payload>` deep-link Workers declared via `startPrefixes`.
+ * Enforces grant enablement/scenes/inboundMode, `exclusive` boundaries, AND command-level `scenes`
+ * restrictions on the declared `start` command so deep-links never bypass `scenes: ["c2c"]` on `start`.
+ */
+export function resolveStartDeeplinkWorker(
+  grants: GrantRecord[],
+  workersById: Map<string, WorkerRecord>,
+  scene: Scene,
+  rest: string,
+  platform: Platform,
+): WorkerRecord | null {
+  if (platform !== "telegram" || !rest) return null;
+  const resolvedForStart = resolveSceneRouting(grants, workersById, scene);
+  const candidates: Array<{ worker: WorkerRecord; prefix: string; priority: number }> = [];
+  for (const grant of grants) {
+    if (!grant.enabled || grant.inboundMode === "disabled" || !grant.allowedScenes.includes(scene)) continue;
+    if (resolvedForStart.exclusiveWorkerId && resolvedForStart.exclusiveWorkerId !== grant.workerId) continue;
+    const worker = workersById.get(grant.workerId);
+    if (!worker || !worker.enabled || !worker.endpointUrl || !worker.manifest?.startPrefixes?.length) continue;
+    const declaredStart = findDeclaredCommand(worker.manifest, "start");
+    if (!isCommandAllowedInScene(declaredStart, scene)) continue;
+    for (const p of worker.manifest.startPrefixes) {
+      if (rest.startsWith(`${p}_`) || rest.startsWith(`${p}-`)) {
+        candidates.push({ worker, prefix: p, priority: grant.priority });
+      }
+    }
+  }
+  candidates.sort((a, b) =>
+    b.prefix.length - a.prefix.length ||
+    a.priority - b.priority ||
+    a.worker.id.localeCompare(b.worker.id),
+  );
+  return candidates[0]?.worker ?? null;
+}
+
 /**
  * Find a declared manifest command by canonical name OR by one of its declared aliases.
  * Allows callers to enforce scene restrictions on both `/ops bind` and `/ops <alias>`.
@@ -76,6 +115,7 @@ function resolveSceneRouting(
   grants: GrantRecord[],
   workersById: Map<string, WorkerRecord>,
   scene: Scene,
+  platform?: Platform,
 ): {
   routes: ResolvedCommandRoute[];
   defaultWorkerId: string | null;
@@ -165,6 +205,16 @@ function resolveSceneRouting(
     const hasRoute = routes.some((route) => route.workerId === worker.id);
     if (hasRoute) continue;
 
+    // Deep-link-only Workers (Telegram `/start <prefix>_...` via startPrefixes) DO have a reachable
+    // entry point in this scene when `start` is allowed in this scene.
+    if (
+      platform === "telegram" &&
+      worker.manifest?.startPrefixes?.length &&
+      isCommandAllowedInScene(findDeclaredCommand(worker.manifest, "start"), scene)
+    ) {
+      continue;
+    }
+
     const prefix = grant.commandPrefix || (worker.manifest?.namespace ? `/${worker.manifest.namespace}` : null);
     const shadowedByConflict = conflicts.some((c) => c.scene === scene && c.shadowedWorkerId === worker.id);
 
@@ -201,6 +251,7 @@ export function resolveBotRouting(
   grants: GrantRecord[],
   workersById: Map<string, WorkerRecord>,
   sceneFilter?: Scene,
+  platform?: Platform,
 ): BotRoutingPreview {
   const scenesToResolve = sceneFilter ? [sceneFilter] : ALL_SCENES;
   const mergedRoutes = new Map<string, ResolvedCommandRoute>();
@@ -209,7 +260,7 @@ export function resolveBotRouting(
   let defaultWorkerId: string | null = null;
 
   for (const scene of scenesToResolve) {
-    const resolved = resolveSceneRouting(grants, workersById, scene);
+    const resolved = resolveSceneRouting(grants, workersById, scene, platform);
     if (!defaultWorkerId && resolved.defaultWorkerId) {
       defaultWorkerId = resolved.defaultWorkerId;
     }
@@ -367,7 +418,7 @@ export class GatewayRouter {
       const worker = this.deps.repo.getWorker(grant.workerId);
       if (worker) workersById.set(worker.id, worker);
     }
-    return resolveBotRouting(grants, workersById, scene);
+    return resolveBotRouting(grants, workersById, scene, this.deps.repo.getBot(botId)?.platform);
   }
 
   async handleInboundMessage(bot: BotRecord, inbound: NormalizedInboundMessage): Promise<void> {
@@ -387,6 +438,7 @@ export class GatewayRouter {
           conversationId: inbound.conversationId,
           replyToMessageId: inbound.messageId,
           msgSeq: 1,
+          ...(inbound.threadId !== undefined ? { threadId: inbound.threadId } : {}),
         },
         { type: "text", text },
         {
@@ -398,35 +450,17 @@ export class GatewayRouter {
 
     const { head, rest } = splitFirstToken(inbound.text);
     const lowerHead = head.toLowerCase();
-    const isStartCommand = lowerHead === "/start" || lowerHead.startsWith("/start@");
+    // Accept bare `/start` or properly formed `/start@<username>` only.
+    // Malformed addresses like `/start@` or `/start@OtherBot!` must never leak payload to fallback Workers.
+    const isWellFormedStart = TELEGRAM_START_HEAD.test(lowerHead);
+    const isMalformedStart = lowerHead.startsWith("/start@") && !isWellFormedStart;
 
-    let deeplinkWorker: WorkerRecord | null = null;
-    if (isStartCommand && rest) {
-      // Deep-link `/start <payload>` (e.g. Telegram `t.me/bot?start=<payload>` or group `?startgroup=<payload>`).
-      // Only dispatch to Workers that explicitly declare a matching `startPrefixes` entry in their manifest,
-      // so sensitive binding tokens are never leaked to unrelated default/fallback Workers.
-      const resolvedForStart = resolveSceneRouting(grants, workersById, inbound.scene);
-      const candidates: Array<{ worker: WorkerRecord; prefix: string; priority: number }> = [];
-      for (const grant of grants) {
-        if (!grant.enabled || grant.inboundMode === "disabled" || !grant.allowedScenes.includes(inbound.scene)) continue;
-        if (resolvedForStart.exclusiveWorkerId && resolvedForStart.exclusiveWorkerId !== grant.workerId) continue;
-        const worker = workersById.get(grant.workerId);
-        if (!worker || !worker.enabled || !worker.endpointUrl || !worker.manifest?.startPrefixes?.length) continue;
-        for (const p of worker.manifest.startPrefixes) {
-          if (rest.startsWith(`${p}_`) || rest.startsWith(`${p}-`)) {
-            candidates.push({ worker, prefix: p, priority: grant.priority });
-          }
-        }
-      }
-      candidates.sort((a, b) =>
-        b.prefix.length - a.prefix.length ||
-        a.priority - b.priority ||
-        a.worker.id.localeCompare(b.worker.id),
-      );
-      deeplinkWorker = candidates[0]?.worker ?? null;
-    }
+    const deeplinkWorker = isWellFormedStart
+      ? resolveStartDeeplinkWorker(grants, workersById, inbound.scene, rest, bot.platform)
+      : null;
 
-    if (lowerHead === "/help" || lowerHead === "help" || (isStartCommand && !deeplinkWorker)) {
+    const isTelegramStartForm = bot.platform === "telegram" && (isWellFormedStart || isMalformedStart);
+    if (lowerHead === "/help" || lowerHead === "help" || ((lowerHead === "/start" || isTelegramStartForm) && !deeplinkWorker)) {
       await sendDirectText(buildBotHelpText(bot, grants, workersById, inbound.scene));
       return;
     }

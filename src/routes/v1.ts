@@ -271,7 +271,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
       return c.json({ error: `Proactive push to scene "${scene}" is not permitted`, code: "SCENE_FORBIDDEN" }, 403);
     }
     let threadId: number | undefined;
-    if (body.threadId !== undefined && body.threadId !== null) {
+    if (body.threadId !== undefined) {
       if (typeof body.threadId !== "number" || !Number.isSafeInteger(body.threadId) || body.threadId <= 0 || bot.platform !== "telegram") {
         return c.json({ error: "threadId must be a positive integer on Telegram bots", code: "INVALID_PAYLOAD" }, 400);
       }

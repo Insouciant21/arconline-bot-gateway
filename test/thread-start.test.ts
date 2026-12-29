@@ -254,4 +254,130 @@ describe("Telegram forum topic and /start deep links", () => {
       gw.db.close();
     }
   });
+
+  it("PR #22 review regressions: start.scenes restriction, QQ unchanged, null threadId rejected, topic help, malformed head, NO_EFFECTIVE_ROUTES", async () => {
+    const h = makeHarness();
+
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "tg", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: SECRET, botUsername: "mybot" } }),
+      });
+      await addWorkerAndGrant(h, "bind", {
+        startPrefixes: ["bind"],
+        commands: [{ name: "start", scenes: ["c2c"] }, { name: "status", scenes: ["group"] }],
+      }, { inboundMode: "commands", allowedScenes: ["c2c", "group"] });
+      // set commandPrefix so /ops start bind_test is a normal prefixed route
+      h.repo.upsertGrant({ botId: "tg", workerId: "bind", commandPrefix: "/ops", inboundMode: "commands", allowedScenes: ["c2c", "group"] });
+      await addWorkerAndGrant(h, "deep-only", {
+        startPrefixes: ["deep"],
+        commands: [],
+      }, { inboundMode: "commands", allowedScenes: ["c2c", "group"] });
+      h.repo.upsertGrant({ botId: "tg", workerId: "deep-only", exposeAliases: false, inboundMode: "commands", allowedScenes: ["c2c", "group"] });
+
+      // Also add a QQ bot sharing `bind` Worker manifest
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+      });
+      h.repo.upsertGrant({ botId: "qq", workerId: "bind", inboundMode: "default", allowedScenes: ["c2c"] });
+
+      // 1. P1: group `/ops start bind_test` blocked by start.scenes=['c2c'], and `/start@mybot bind_test` MUST also be blocked
+      await h.sendTg({ text: "/ops start bind_test", chat: { id: -100777, type: "supergroup" } });
+      expect(h.envelopes).toHaveLength(0);
+      const beforeCalls = h.tgCalls.length;
+      await h.sendTg({ text: "/start@mybot bind_test", chat: { id: -100777, type: "supergroup" } });
+      expect(h.envelopes).toHaveLength(0); // still NOT delivered to Worker in group!
+      expect(h.tgCalls.length).toBeGreaterThan(beforeCalls); // local help replied
+      const helpInGroup = h.tgCalls[h.tgCalls.length - 1]!;
+      expect(helpInGroup.body.text).toContain("可用指令");
+
+      // Private `/start@mybot bind_test` IS allowed
+      await h.sendTg({ text: "/start@mybot bind_test", chat: { id: 7, type: "private" } });
+      expect(h.envelopes).toHaveLength(1);
+      expect(h.envelopes[0]!.event.scene).toBe("c2c");
+      expect(h.envelopes[0]!.event.command?.name).toBe("start");
+
+      // 2. P3: malformed `/start@ bind_t` and `/start@OtherBot! bind_t` never trigger deep-link nor default
+      await h.sendTg({ text: "/start@ bind_test", chat: { id: 7, type: "private" } });
+      await h.sendTg({ text: "/start@OtherBot! bind_test", chat: { id: 7, type: "private" } });
+      expect(h.envelopes).toHaveLength(1); // unchanged
+
+      // 3. P2: topic 42 `/start unknown_...` / `/start` / `/help` all pass message_thread_id=42
+      const beforeTg = h.tgCalls.length;
+      await h.sendTg({ text: "/start unknown_xyz", message_thread_id: 42, is_topic_message: true });
+      await h.sendTg({ text: "/start", message_thread_id: 42, is_topic_message: true });
+      await h.sendTg({ text: "/help", message_thread_id: 42, is_topic_message: true });
+      const helpCalls = h.tgCalls.slice(beforeTg);
+      expect(helpCalls).toHaveLength(3);
+      for (const c of helpCalls) {
+        expect(c.body.message_thread_id).toBe(42);
+      }
+
+      // 4. P3: deep-only Worker does not report NO_EFFECTIVE_ROUTES on Telegram (but still does for non-deep-link-only)
+      const preview = h.gatewayRouter.getRoutingPreview("tg", "group");
+      expect(preview.warnings.some((w) => w.workerId === "deep-only")).toBe(false);
+
+      // 5. P2: threadId: null in proactive push -> 400 INVALID_PAYLOAD on Telegram AND QQ
+      const wRes = await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "push", name: "push" }),
+      });
+      const pushToken = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+      h.repo.upsertGrant({ botId: "tg", workerId: "push", allowProactive: true, proactiveScenes: ["group"] });
+      h.repo.upsertGrant({ botId: "qq", workerId: "push", allowProactive: true, proactiveScenes: ["group"] });
+      for (const botId of ["tg", "qq"]) {
+        const r = await h.app.request(`http://localhost/v1/bots/${botId}/messages`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${pushToken}`, "content-type": "application/json" },
+          body: JSON.stringify({ scene: "group", targetId: "-100777", threadId: null, message: { type: "text", text: "x" } }),
+        });
+        expect(r.status).toBe(400);
+        expect((await r.json() as { code: string }).code).toBe("INVALID_PAYLOAD");
+      }
+
+      // 6. P2: QQ `/start bind_test` stays local help and never routes to deep-link Worker even though manifest shared
+      let qqSentTexts: string[] = [];
+      const h2 = createGatewayApp({
+        config: testConfig(),
+        fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+          if (url.includes("api.bot.qq.com")) {
+            qqSentTexts.push(JSON.parse(String(init?.body || "{}")).content);
+            return Response.json({ id: "qqmsg" });
+          }
+          return Response.json({ action: "ignore" });
+        }) as typeof fetch,
+      });
+      try {
+        await h2.app.request("http://localhost/admin/bots", {
+          method: "POST",
+          headers: ADMIN_AUTH,
+          body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+        });
+        await h2.app.request("http://localhost/admin/workers", {
+          method: "POST",
+          headers: ADMIN_AUTH,
+          body: JSON.stringify({ id: "dl", name: "DL", endpointUrl: "https://dl.example.com/hook", manifest: { startPrefixes: ["bind"] } }),
+        });
+        h2.repo.upsertGrant({ botId: "qq", workerId: "dl", inboundMode: "default", allowedScenes: ["c2c"] });
+        await h2.gatewayRouter.handleInboundMessage(h2.repo.getBot("qq")!, {
+          eventId: "e-qq", scene: "c2c", messageId: "qq-m1", sender: { id: "u1" }, conversationId: "u1",
+          text: "/start bind_test", attachments: [], maxReplyMessages: 4,
+        });
+        expect(qqSentTexts).toHaveLength(1);
+        expect(qqSentTexts[0]).toContain("可用指令"); // QQ help, NOT deep-link Worker!
+      } finally {
+        h2.dispose();
+        h2.db.close();
+      }
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
 });
