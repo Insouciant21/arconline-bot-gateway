@@ -722,15 +722,30 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
           group: previewGroup.platformCommands,
         },
       });
+      let writebackSkipped = false;
       if (result.updatedCredentials) {
-        deps.repo.updateBot(bot.id, { credentials: result.updatedCredentials });
+        // Guard against overwriting credentials rotated/edited while sync was in flight.
+        const freshBot = deps.repo.getBot(bot.id);
+        if (
+          freshBot &&
+          freshBot.platform === bot.platform &&
+          JSON.stringify(freshBot.credentials) === JSON.stringify(bot.credentials)
+        ) {
+          deps.repo.updateBot(bot.id, { credentials: result.updatedCredentials });
+        } else {
+          writebackSkipped = true;
+        }
       }
+      const detailParts = [
+        ...(result.detail ? [result.detail] : []),
+        ...(writebackSkipped ? ["同步期间 Bot 凭据已变更，已跳过用户名回写以避免覆盖新凭据，请重新点击同步。"] : []),
+      ];
       return c.json({
         ok: true,
         webhookSynced: result.webhookSynced,
         commandsSynced: result.commandsSynced,
         ...(result.privacyEnabled !== undefined ? { privacyEnabled: result.privacyEnabled } : {}),
-        ...(result.detail ? { detail: result.detail } : {}),
+        ...(detailParts.length > 0 ? { detail: detailParts.join(" ") } : {}),
       });
     } catch (error) {
       return c.json({

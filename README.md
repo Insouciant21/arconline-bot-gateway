@@ -166,7 +166,7 @@ bot.example.com {
    - `Bot Token`
    - `Webhook Secret Token`（8–256 位随机字符串，仅含 `A-Za-z0-9_-`）
    - `Bot Username`（可选，用于群聊中正确识别 `/cmd@Bot` 或 `@Bot /cmd`；留空时点击「同步 TG」会通过 `getMe` 自动回填）
-3. **群聊消息可见性（Privacy Mode）**：Telegram 机器人默认开启 **Privacy Mode**，在群里只会收到 `/` 命令、回复给机器人的消息以及明确的 @Bot 消息，**收不到普通闲聊文本**。如果需要群里的 `default` / `exclusive` Worker 接收自然语言消息：
+3. **群聊消息可见性（Privacy Mode）**：Telegram 机器人默认开启 **Privacy Mode**，在群里只会收到**明确发给它的命令**（如 `/cmd@Bot`）、**回复给机器人的消息**以及平台判定符合投递条件的通用命令，**收不到普通闲聊文本**（注意：前置 `@Bot` 的普通文本并不保证在 Privacy Mode 下被平台投递；网关收到消息后支持解析 `/cmd@Bot`、`@Bot /cmd` 等格式，但前提是 Telegram 已将该消息推送给 Bot）。如果需要群里的 `default` / `exclusive` Worker 接收自然语言消息：
    - 在 `@BotFather` 用 `/setprivacy` 设为 `Disable`，或把机器人设为群管理员；
    - 修改 Privacy Mode 后，若群里仍收不到普通消息，请将机器人**移出群后重新拉入群**（Telegram 客户端会缓存群权限）。
 4. 在「可见性策略」中配置好该 Bot 可见的 Workers。

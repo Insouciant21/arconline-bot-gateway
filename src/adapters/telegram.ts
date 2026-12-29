@@ -79,7 +79,7 @@ function normalizeTelegramText(
       const known = (botUsernames ?? []).map((u) => u.toLowerCase());
       if (known.length > 0 && known.includes(mentionedUser)) {
         trimmed = (mentionPrefix[3] ?? "").trim();
-        if (!trimmed) return { ignore: true, text: "" };
+        if (!trimmed) return { ignore: false, text: "" };
       } else if (known.length === 0) {
         return { ignore: true, text: "" };
       } else {
@@ -150,9 +150,19 @@ export class TelegramAdapter implements ChannelAdapter {
       ? obj.webhookSecret.trim()
       : prev?.webhookSecret ?? "";
     const tokenChanged = Boolean(prev?.botToken && prev.botToken !== botToken);
-    const botUsernameRaw = typeof obj.botUsername === "string"
+    const submittedUsername = typeof obj.botUsername === "string"
       ? obj.botUsername.trim().replace(/^@/, "")
-      : (tokenChanged ? undefined : prev?.botUsername);
+      : undefined;
+    let botUsernameRaw: string | undefined;
+    if (tokenChanged) {
+      // Keep a newly typed username, but ignore an unchanged username merely pre-filled by an edit form.
+      const unchangedPrefill = Boolean(
+        submittedUsername && prev?.botUsername && submittedUsername.toLowerCase() === prev.botUsername.toLowerCase(),
+      );
+      botUsernameRaw = !submittedUsername || unchangedPrefill ? undefined : submittedUsername;
+    } else {
+      botUsernameRaw = submittedUsername !== undefined ? submittedUsername || undefined : prev?.botUsername;
+    }
     const prevUsernames = tokenChanged ? undefined : prev?.botUsernames;
 
     if (!botToken || !/^\d+:[A-Za-z0-9_-]{20,}$/.test(botToken)) {
@@ -211,7 +221,6 @@ export class TelegramAdapter implements ChannelAdapter {
     if (normalized.ignore) {
       return { response: ack };
     }
-    const text = normalized.text;
 
     const attachments: NonNullable<AdapterWebhookResult["inbound"]>["attachments"] = [];
     if (msg.document) {
@@ -224,11 +233,20 @@ export class TelegramAdapter implements ChannelAdapter {
       attachments.push({ type: "image" });
     }
 
-    // Prefer real human `from` when present; when `sender_chat` is present alongside the
-    // anonymous-bot placeholder (or represents the chat itself), surface chat identity with kind="chat"
-    // so Workers never confuse a virtual account with a real user.
+    const text = normalized.text;
+    // Only ignore a post-mention-stripped empty text when it also carries no supported attachments.
+    if (!text && attachments.length === 0) {
+      return { response: ack };
+    }
+
+    // Prefer real human `from` when present; when `sender_chat` is present alongside a Telegram
+    // service placeholder `from` (GroupAnonymousBot 1087968824, Channel 136817688, Telegram 777000)
+    // or the chat itself, surface chat identity with kind="chat" so Workers never bind to a fake user ID.
+    const SERVICE_PLACEHOLDER_USER_IDS = new Set([1087968824, 136817688, 777000]);
     const useSenderChat = Boolean(msg.sender_chat) && (
-      !msg.from || msg.from.id === 1087968824 || String(msg.from.id) === String(msg.sender_chat!.id)
+      !msg.from ||
+      SERVICE_PLACEHOLDER_USER_IDS.has(msg.from.id) ||
+      String(msg.from.id) === String(msg.sender_chat!.id)
     );
     const sender: NormalizedInboundMessage["sender"] = useSenderChat
       ? {
@@ -311,24 +329,28 @@ export class TelegramAdapter implements ChannelAdapter {
     let privacyEnabled: boolean | undefined;
     try {
       const me = await this.callJson<TelegramBotIdentity>(creds.botToken, "getMe", {});
-      if (me && typeof me === "object" && typeof me.username === "string" && me.username) {
-        const mainUsername = me.username.replace(/^@/, "");
-        const usernames = [mainUsername, ...(me.active_usernames ?? [])]
-          .map((u) => u.replace(/^@/, ""))
-          .filter((u, idx, arr) => u && arr.findIndex((x) => x.toLowerCase() === u.toLowerCase()) === idx);
-        if (creds.botUsername && creds.botUsername.toLowerCase() !== mainUsername.toLowerCase()) {
-          details.push(`配置的 botUsername "${creds.botUsername}" 与 getMe 实际用户名 "${mainUsername}" 不一致，已自动更正。`);
-        }
-        updatedCredentials = {
-          ...creds,
-          botUsername: mainUsername,
-          ...(usernames.length > 1 ? { botUsernames: usernames } : {}),
-        };
+      if (me && typeof me === "object") {
         if (typeof me.can_read_all_group_messages === "boolean") {
           privacyEnabled = !me.can_read_all_group_messages;
           if (privacyEnabled) {
             details.push("注意：Bot 当前开启了 Privacy Mode（未开启「接收群内所有消息」），群里的普通文本消息不会推送给网关；若需群聊 default/自然语言交互，请在 @BotFather 关闭 Privacy Mode 或赋予管理员权限。");
           }
+        }
+        if (typeof me.username === "string" && me.username) {
+          const mainUsername = me.username.replace(/^@/, "");
+          const usernames = [mainUsername, ...(me.active_usernames ?? [])]
+            .map((u) => u.replace(/^@/, ""))
+            .filter((u, idx, arr) => u && arr.findIndex((x) => x.toLowerCase() === u.toLowerCase()) === idx);
+          if (creds.botUsername && creds.botUsername.toLowerCase() !== mainUsername.toLowerCase()) {
+            details.push(`配置的 botUsername "${creds.botUsername}" 与 getMe 实际用户名 "${mainUsername}" 不一致，已自动更正。`);
+          }
+          // Rebuild without spreading `creds.botUsernames` so removed active_usernames don't linger.
+          const baseCreds: TelegramCredentials = { botToken: creds.botToken, webhookSecret: creds.webhookSecret };
+          updatedCredentials = {
+            ...baseCreds,
+            botUsername: mainUsername,
+            ...(usernames.length > 1 ? { botUsernames: usernames } : {}),
+          };
         }
       }
     } catch (error) {
@@ -370,9 +392,10 @@ export class TelegramAdapter implements ChannelAdapter {
       scope: { type: "all_private_chats" },
     });
 
+    const distinctSentCommands = new Set([...privateCommands, ...groupCommands].map((c) => c.command));
     return {
       webhookSynced,
-      commandsSynced: merged.length,
+      commandsSynced: distinctSentCommands.size,
       ...(details.length > 0 ? { detail: details.join(" ") } : {}),
       ...(updatedCredentials ? { updatedCredentials } : {}),
       ...(privacyEnabled !== undefined ? { privacyEnabled } : {}),

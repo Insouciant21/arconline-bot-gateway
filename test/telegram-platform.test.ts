@@ -189,3 +189,123 @@ describe("Telegram platform improvements", () => {
     }
   });
 });
+
+describe("Telegram PR review round 1 regressions", () => {
+  it("does not overwrite rotated credentials when sync finishes after a PATCH", async () => {
+    let releaseCommands!: () => void;
+    const gate = new Promise<void>((r) => { releaseCommands = r; });
+    let signalReachedLastCommands!: () => void;
+    const reached = new Promise<void>((r) => { signalReachedLastCommands = r; });
+    let commandsCalls = 0;
+
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/getMe")) {
+        return Response.json({ ok: true, result: { id: 123456, username: "MyRealBot", can_read_all_group_messages: true } });
+      }
+      if (url.startsWith("https://api.telegram.org/")) {
+        if (url.endsWith("/setMyCommands")) {
+          commandsCalls++;
+          if (commandsCalls === 3) {
+            signalReachedLastCommands();
+            await gate;
+          }
+        }
+        return Response.json({ ok: true, result: true });
+      }
+      throw new Error(url);
+    }) as typeof fetch;
+
+    const h = createGatewayApp({ config: testConfig(), fetchImpl });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          id: "tg1",
+          platform: "telegram",
+          credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: SECRET },
+        }),
+      });
+      const syncPromise = h.app.request("http://localhost/admin/bots/tg1/sync", { method: "POST", headers: ADMIN_AUTH });
+      await reached;
+
+      // Rotate token & secret while sync is blocked
+      const newToken = "654321:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvu";
+      const patchRes = await h.app.request("http://localhost/admin/bots/tg1", {
+        method: "PATCH",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ credentials: { botToken: newToken, webhookSecret: "new-secret-999999" } }),
+      });
+      expect(patchRes.status).toBe(200);
+      releaseCommands();
+
+      const syncRes = await syncPromise;
+      expect(syncRes.status).toBe(200);
+      const body = await syncRes.json() as { detail?: string };
+      expect(body.detail).toContain("已跳过用户名回写");
+
+      // New credentials remain intact — old secret rejected, new secret accepted
+      const creds = h.repo.getBot("tg1")?.credentials as { botToken: string; webhookSecret: string };
+      expect(creds.botToken).toBe(newToken);
+      expect(creds.webhookSecret).toBe("new-secret-999999");
+      const oldHook = await h.app.request("http://localhost/webhooks/telegram/tg1", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": SECRET },
+        body: "{}",
+      });
+      expect(oldHook.status).toBe(401);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+
+  it("removes stale botUsernames after getMe change, keeps attachments when caption is only @Bot, and handles form token change", async () => {
+    const h = makeHarness({ getMeResult: { id: 1, username: "MyRealBot", active_usernames: ["MyRealBot", "AliasBot"], can_read_all_group_messages: true } });
+    try {
+      await setup(h, { botUsername: "MyRealBot" }, { namespace: "ops", commands: [{ name: "ping", aliases: ["/ping"] }] });
+      await h.app.request("http://localhost/admin/bots/tg1/sync", { method: "POST", headers: ADMIN_AUTH });
+      expect(h.repo.getBot("tg1")?.credentials).toMatchObject({ botUsernames: ["MyRealBot", "AliasBot"] });
+
+      // Now getMe returns only main username (no active_usernames) -> old AliasBot removed
+      const h2 = makeHarness({ getMeResult: { id: 1, username: "MyRealBot", can_read_all_group_messages: true } });
+      try {
+        await setup(h2, { botUsername: "MyRealBot", botUsernames: ["MyRealBot", "AliasBot"] }, { namespace: "ops", commands: [{ name: "ping", aliases: ["/ping"] }] }, "default");
+        await h2.app.request("http://localhost/admin/bots/tg1/sync", { method: "POST", headers: ADMIN_AUTH });
+        const creds = h2.repo.getBot("tg1")?.credentials as { botUsername?: string; botUsernames?: string[] };
+        expect(creds.botUsername).toBe("MyRealBot");
+        expect(creds.botUsernames).toBeUndefined();
+
+        await h2.postUpdate({ from: { id: 7 }, text: "/ping@AliasBot" });
+        expect(h2.envelopes).toHaveLength(0);
+
+        // Photo with caption only `@MyRealBot` is NOT dropped
+        await h2.postUpdate({
+          from: { id: 7 },
+          caption: "@MyRealBot",
+          photo: [{ file_id: "p1", width: 100, height: 100 }],
+        });
+        expect(h2.envelopes).toHaveLength(1);
+        expect(h2.envelopes[0]!.event.attachments).toHaveLength(1);
+
+        // Token change via admin PATCH with form pre-filled old botUsername: unchanged prefill dropped, new explicit username kept
+        const newTok = "654321:ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvu";
+        await h2.app.request("http://localhost/admin/bots/tg1", {
+          method: "PATCH",
+          headers: ADMIN_AUTH,
+          body: JSON.stringify({ credentials: { botToken: newTok, webhookSecret: SECRET, botUsername: "MyRealBot" } }),
+        });
+        const afterTok = h2.repo.getBot("tg1")?.credentials as { botToken: string; botUsername?: string };
+        expect(afterTok.botToken).toBe(newTok);
+        expect(afterTok.botUsername).toBeUndefined();
+      } finally {
+        h2.dispose();
+        h2.db.close();
+      }
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+});
