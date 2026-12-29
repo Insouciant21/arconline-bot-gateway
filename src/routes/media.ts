@@ -1,16 +1,16 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { MediaStore } from "../media/store.js";
 
 export function createMediaRoutes(deps: { mediaStore: MediaStore }) {
   const router = new Hono();
 
-  const handle = (c: { req: { param: (k: string) => string; method: string }; json: (b: unknown, s?: number) => Response }) => {
+  const handle = async (c: Context<{}, "/media/:token">) => {
     const token = c.req.param("token");
     const verified = deps.mediaStore.verifyDownloadToken(token);
     if (!verified) {
       return c.json({ error: "Invalid or expired media token" }, 401);
     }
-    const stored = deps.mediaStore.get(verified.mediaId);
+    const stored = await deps.mediaStore.openDownload(verified.mediaId, c.req.method === "HEAD");
     if (!stored) {
       return c.json({ error: "Media expired or not found" }, 404);
     }
@@ -20,10 +20,7 @@ export function createMediaRoutes(deps: { mediaStore: MediaStore }) {
       "cache-control": "private, no-store",
       "x-content-type-options": "nosniff",
     });
-    if (c.req.method === "HEAD") {
-      return new Response(null, { status: 200, headers });
-    }
-    return new Response(new Uint8Array(stored.buffer), { status: 200, headers });
+    return new Response(stored.body, { status: 200, headers });
   };
 
   router.get("/media/:token", handle);

@@ -1,4 +1,7 @@
 import { sign } from "node:crypto";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { createGatewayApp } from "../src/app.js";
@@ -60,6 +63,58 @@ function makeHarness(
 const ADMIN_AUTH = { authorization: "Bearer test-admin-secret", "content-type": "application/json" };
 
 describe("Bot Gateway Protocol v1 & Multi-Platform Routing", () => {
+  it("streams the disk media cache and cleans up incomplete uploads", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "gateway-media-test-"));
+    const gateway = makeHarness(async () => { throw new Error("Unexpected fetch"); }, { mediaDir: directory, mediaMaxBytes: 16 });
+    const { apiToken } = gateway.repo.createWorker({ id: "media-worker", name: "Media worker" });
+    const { mediaStore } = gateway;
+    const upload = (body: Uint8Array) => gateway.app.request("/v1/media", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/zip" },
+      body,
+    });
+    try {
+      const bytes = Uint8Array.of(1, 3, 5, 7, 9);
+      const [accepted, tooLarge, empty] = await Promise.all([
+        upload(bytes), upload(new Uint8Array(17)), upload(new Uint8Array()),
+      ]);
+      expect(accepted.status).toBe(201);
+      expect(tooLarge.status).toBe(413);
+      expect(empty.status).toBe(400);
+      const { mediaId } = await accepted.json() as { mediaId: string };
+      expect(await readdir(directory)).toEqual([mediaId]);
+
+      const interrupted = new ReadableStream<Uint8Array>({
+        start(controller) { controller.enqueue(bytes); },
+        pull(controller) { controller.error(new Error("interrupted upload")); },
+      });
+      await expect(mediaStore.putStream({
+        workerId: "media-worker", contentType: "application/zip", stream: interrupted,
+      })).rejects.toThrow("interrupted upload");
+      expect(await readdir(directory)).toEqual([mediaId]);
+      expect(await mediaStore.getForWorker(mediaId, "other-worker")).toBeNull();
+
+      const url = `/media/${mediaStore.signDownloadToken(mediaId)}`;
+      const head = await gateway.app.request(url, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(head.headers.get("content-length")).toBe(String(bytes.byteLength));
+      expect(head.body).toBeNull();
+      const download = await gateway.app.request(url);
+      expect(download.headers.get("cache-control")).toBe("private, no-store");
+      expect(new Uint8Array(await download.arrayBuffer())).toEqual(bytes);
+
+      const canceled = await gateway.app.request(url);
+      await canceled.body?.cancel();
+      await rm(join(directory, mediaId));
+      expect((await gateway.app.request(url, { method: "HEAD" })).status).toBe(404);
+      expect((await gateway.app.request(url)).status).toBe(404);
+    } finally {
+      gateway.dispose();
+      gateway.db.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("handles QQ op=13 validation challenge, C2C & Group routing, HMAC signing, and sync replies", async () => {
     const qqMessages: Array<{ url: string; body: Record<string, unknown> }> = [];
     const receivedEnvelopes: CanonicalEventEnvelope[] = [];
