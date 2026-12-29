@@ -172,7 +172,14 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
       }
     }
 
-    const scenes = Array.isArray(rec.scenes) ? parseScenes(rec.scenes, []) : undefined;
+    let scenes: Scene[] | undefined;
+    if (rec.scenes !== undefined) {
+      // Explicit `scenes` must be a non-empty subset of c2c/group; never silently widen
+      // an empty or misspelled list (e.g. ["private"]) to "all scenes".
+      if (!Array.isArray(rec.scenes) || rec.scenes.length === 0) return null;
+      scenes = parseScenes(rec.scenes, []);
+      if (scenes.length !== rec.scenes.length) return null;
+    }
     commands.push({
       name,
       ...(aliases.length > 0 ? { aliases } : {}),
@@ -182,7 +189,7 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
       ...(typeof rec.usage === "string" && rec.usage.trim()
         ? { usage: rec.usage.trim().slice(0, 120) }
         : {}),
-      ...(scenes && scenes.length > 0 ? { scenes } : {}),
+      ...(scenes ? { scenes } : {}),
     });
   }
 

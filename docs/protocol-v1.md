@@ -105,7 +105,11 @@ Worker 返回 `HTTP 200` 合法 JSON：
 
 **`manifest` 字段约束**：
 - `namespace` 与每个 `commands[].name` 须满足 `/^[a-z0-9][a-z0-9_-]{0,31}$/`（注意：若希望命令同时出现在 Telegram `/` 菜单中，建议仅使用 `[a-z0-9_]`，不含连字符 `-`）。
-- `commands[].scenes` 可选，取值为 `["c2c"]`、`["group"]` 或 `["c2c", "group"]`；省略时表示跟随 Grant 的 `allowedScenes`。网关会在顶层别名、前缀调用（如 `/demo bind`）和兜底调用上统一强制执行此场景限制。
+- `commands[].scenes` 可选，取值为 `["c2c"]`、`["group"]` 或 `["c2c", "group"]`；省略时表示跟随 Grant 的 `allowedScenes`。若显式提供 `scenes`，必须是非空合法场景数组——空数组或非法场景值会导致整个 Manifest 被判定为无效（防止拼写错误把命令扩大为全场景可见），`ping` 返回无效 Manifest 时网关保留上一份有效缓存。
+- 网关会在顶层别名、前缀调用和兜底调用上统一强制执行 `scenes` 场景限制：
+  - 前缀调用（如 `/demo bind`）同样支持使用声明的子命令别名（如 `/demo <alias>`），但 Worker 收到的 `event.command.name` 始终是规范化后的主命令名（`bind`），且别名与主命令名共享同一 `scenes` 限制；
+  - 当 Grant 关闭 `exposeAliases` 时，即使该 Worker 是 `default` / `exclusive` 兜底，也不会通过兜底重新暴露隐藏的顶层命令（隐藏命令只能走 `commandPrefix` + 子命令触发）。
+- `GET /admin/bots/:id/routes` 额外返回 `warnings` 数组：当 `inboundMode: "commands"` 的 Grant 因缺少前缀且关闭别名（或无可暴露别名）而不产生任何可用路由时，返回 `code: "NO_EFFECTIVE_ROUTES"` 诊断提示（不阻止保存，允许先建授权后补 Manifest）。
 
 ### 3.2 聊天事件投递：`X-Gateway-Action: event`
 
