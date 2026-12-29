@@ -7,6 +7,7 @@ import type { ReplyTokenSigner } from "../protocol/signing.js";
 import {
   normalizeCommandToken,
   type CanonicalEventEnvelope,
+  type Platform,
   type ReplyTokenPayload,
   type Scene,
   type WorkerCommandSpec,
@@ -51,6 +52,44 @@ function isCommandAllowedInScene(spec: WorkerCommandSpec | undefined, scene: Sce
   return spec.scenes.includes(scene);
 }
 
+const TELEGRAM_START_HEAD = /^\/start(?:@[a-z0-9_]{3,32})?$/i;
+
+/**
+ * Shared selector for Telegram `/start <payload>` deep-link Workers declared via `startPrefixes`.
+ * Enforces grant enablement/scenes/inboundMode, `exclusive` boundaries, AND command-level `scenes`
+ * restrictions on the declared `start` command so deep-links never bypass `scenes: ["c2c"]` on `start`.
+ */
+export function resolveStartDeeplinkWorker(
+  grants: GrantRecord[],
+  workersById: Map<string, WorkerRecord>,
+  scene: Scene,
+  rest: string,
+  platform: Platform,
+): WorkerRecord | null {
+  if (platform !== "telegram" || !rest) return null;
+  const resolvedForStart = resolveSceneRouting(grants, workersById, scene);
+  const candidates: Array<{ worker: WorkerRecord; prefix: string; priority: number }> = [];
+  for (const grant of grants) {
+    if (!grant.enabled || grant.inboundMode === "disabled" || !grant.allowedScenes.includes(scene)) continue;
+    if (resolvedForStart.exclusiveWorkerId && resolvedForStart.exclusiveWorkerId !== grant.workerId) continue;
+    const worker = workersById.get(grant.workerId);
+    if (!worker || !worker.enabled || !worker.endpointUrl || !worker.manifest?.startPrefixes?.length) continue;
+    const declaredStart = findDeclaredCommand(worker.manifest, "start");
+    if (!isCommandAllowedInScene(declaredStart, scene)) continue;
+    for (const p of worker.manifest.startPrefixes) {
+      if (rest.startsWith(`${p}_`) || rest.startsWith(`${p}-`)) {
+        candidates.push({ worker, prefix: p, priority: grant.priority });
+      }
+    }
+  }
+  candidates.sort((a, b) =>
+    b.prefix.length - a.prefix.length ||
+    a.priority - b.priority ||
+    a.worker.id.localeCompare(b.worker.id),
+  );
+  return candidates[0]?.worker ?? null;
+}
+
 /**
  * Find a declared manifest command by canonical name OR by one of its declared aliases.
  * Allows callers to enforce scene restrictions on both `/ops bind` and `/ops <alias>`.
@@ -72,10 +111,38 @@ export function findDeclaredCommand(
 
 const RESERVED_PREFIXES = new Set(["/help", "/start"]);
 
+function workerWinsAnyStartPrefix(
+  grants: GrantRecord[],
+  workersById: Map<string, WorkerRecord>,
+  scene: Scene,
+  worker: WorkerRecord,
+): boolean {
+  const resolvedForStart = resolveSceneRouting(grants, workersById, scene);
+  const eligible = grants.filter((g) => {
+    if (!g.enabled || g.inboundMode === "disabled" || !g.allowedScenes.includes(scene)) return false;
+    if (resolvedForStart.exclusiveWorkerId && resolvedForStart.exclusiveWorkerId !== g.workerId) return false;
+    const w = workersById.get(g.workerId);
+    if (!w || !w.enabled || !w.endpointUrl || !w.manifest?.startPrefixes?.length) return false;
+    return isCommandAllowedInScene(findDeclaredCommand(w.manifest, "start"), scene);
+  });
+  for (const prefix of worker.manifest?.startPrefixes ?? []) {
+    const owners: Array<{ workerId: string; priority: number }> = [];
+    for (const g of eligible) {
+      if (g.workerId === worker.id || workersById.get(g.workerId)?.manifest?.startPrefixes?.includes(prefix)) {
+        owners.push({ workerId: g.workerId, priority: g.priority });
+      }
+    }
+    owners.sort((a, b) => a.priority - b.priority || a.workerId.localeCompare(b.workerId));
+    if (owners[0]?.workerId === worker.id) return true;
+  }
+  return false;
+}
+
 function resolveSceneRouting(
   grants: GrantRecord[],
   workersById: Map<string, WorkerRecord>,
   scene: Scene,
+  platform?: Platform,
 ): {
   routes: ResolvedCommandRoute[];
   defaultWorkerId: string | null;
@@ -165,6 +232,18 @@ function resolveSceneRouting(
     const hasRoute = routes.some((route) => route.workerId === worker.id);
     if (hasRoute) continue;
 
+    // Deep-link-only Workers (Telegram `/start <prefix>_...` via startPrefixes) DO have a reachable
+    // entry point in this scene when `start` is allowed in this scene AND the Worker can win at least
+    // one of its declared `startPrefixes` (not fully shadowed by a higher-priority / lower-id competitor).
+    if (
+      platform === "telegram" &&
+      worker.manifest?.startPrefixes?.length &&
+      isCommandAllowedInScene(findDeclaredCommand(worker.manifest, "start"), scene) &&
+      workerWinsAnyStartPrefix(grants, workersById, scene, worker)
+    ) {
+      continue;
+    }
+
     const prefix = grant.commandPrefix || (worker.manifest?.namespace ? `/${worker.manifest.namespace}` : null);
     const shadowedByConflict = conflicts.some((c) => c.scene === scene && c.shadowedWorkerId === worker.id);
 
@@ -201,6 +280,7 @@ export function resolveBotRouting(
   grants: GrantRecord[],
   workersById: Map<string, WorkerRecord>,
   sceneFilter?: Scene,
+  platform?: Platform,
 ): BotRoutingPreview {
   const scenesToResolve = sceneFilter ? [sceneFilter] : ALL_SCENES;
   const mergedRoutes = new Map<string, ResolvedCommandRoute>();
@@ -209,7 +289,7 @@ export function resolveBotRouting(
   let defaultWorkerId: string | null = null;
 
   for (const scene of scenesToResolve) {
-    const resolved = resolveSceneRouting(grants, workersById, scene);
+    const resolved = resolveSceneRouting(grants, workersById, scene, platform);
     if (!defaultWorkerId && resolved.defaultWorkerId) {
       defaultWorkerId = resolved.defaultWorkerId;
     }
@@ -367,7 +447,7 @@ export class GatewayRouter {
       const worker = this.deps.repo.getWorker(grant.workerId);
       if (worker) workersById.set(worker.id, worker);
     }
-    return resolveBotRouting(grants, workersById, scene);
+    return resolveBotRouting(grants, workersById, scene, this.deps.repo.getBot(botId)?.platform);
   }
 
   async handleInboundMessage(bot: BotRecord, inbound: NormalizedInboundMessage): Promise<void> {
@@ -387,6 +467,7 @@ export class GatewayRouter {
           conversationId: inbound.conversationId,
           replyToMessageId: inbound.messageId,
           msgSeq: 1,
+          ...(inbound.threadId !== undefined ? { threadId: inbound.threadId } : {}),
         },
         { type: "text", text },
         {
@@ -398,19 +479,36 @@ export class GatewayRouter {
 
     const { head, rest } = splitFirstToken(inbound.text);
     const lowerHead = head.toLowerCase();
+    // Accept bare `/start` or properly formed `/start@<username>` only.
+    // Malformed addresses like `/start@` or `/start@OtherBot!` must never leak payload to fallback Workers.
+    const isWellFormedStart = TELEGRAM_START_HEAD.test(lowerHead);
+    const isMalformedStart = lowerHead.startsWith("/start@") && !isWellFormedStart;
 
-    if (lowerHead === "/help" || lowerHead === "help" || lowerHead === "/start") {
+    const deeplinkWorker = isWellFormedStart
+      ? resolveStartDeeplinkWorker(grants, workersById, inbound.scene, rest, bot.platform)
+      : null;
+
+    const isTelegramStartForm = bot.platform === "telegram" && (isWellFormedStart || isMalformedStart);
+    if (lowerHead === "/help" || lowerHead === "help" || ((lowerHead === "/start" || isTelegramStartForm) && !deeplinkWorker)) {
       await sendDirectText(buildBotHelpText(bot, grants, workersById, inbound.scene));
       return;
     }
 
     const resolved = resolveSceneRouting(grants, workersById, inbound.scene);
-    const matched = resolved.routes.find((route) => route.trigger === lowerHead);
+    const matched = deeplinkWorker ? undefined : resolved.routes.find((route) => route.trigger === lowerHead);
 
     let targetWorker: WorkerRecord | null = null;
     let command: CanonicalEventEnvelope["event"]["command"] = null;
 
-    if (matched) {
+    if (deeplinkWorker) {
+      targetWorker = deeplinkWorker;
+      command = {
+        name: "start",
+        args: rest ? rest.split(/\s+/) : [],
+        rawArgs: rest,
+        matchedRoute: "/start",
+      };
+    } else if (matched) {
       targetWorker = workersById.get(matched.workerId) ?? null;
       if (matched.kind === "prefix") {
         const sub = splitFirstToken(rest);
@@ -509,6 +607,7 @@ export class GatewayRouter {
       replyToMessageId: inbound.messageId,
       exp: expiresAt,
       maxMessages: inbound.maxReplyMessages,
+      ...(inbound.threadId !== undefined ? { threadId: inbound.threadId } : {}),
     };
 
     // Pre-register the reply session before calling the worker so a fast async callback
@@ -530,7 +629,10 @@ export class GatewayRouter {
         scene: inbound.scene,
         messageId: inbound.messageId,
         sender: inbound.sender,
-        conversation: { id: inbound.conversationId },
+        conversation: {
+          id: inbound.conversationId,
+          ...(inbound.threadId !== undefined ? { threadId: inbound.threadId } : {}),
+        },
         text: inbound.text,
         command,
         attachments: inbound.attachments,

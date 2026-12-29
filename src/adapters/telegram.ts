@@ -33,6 +33,8 @@ interface TelegramChat {
 
 interface TelegramMessage {
   message_id: number;
+  message_thread_id?: number;
+  is_topic_message?: boolean;
   from?: TelegramUser;
   sender_chat?: TelegramChat;
   chat: TelegramChat;
@@ -99,6 +101,11 @@ function normalizeTelegramText(
   const match = trimmed.match(/^(\/[a-zA-Z0-9_]+)@([a-zA-Z0-9_]+)(\s[\s\S]*)?$/);
   if (!match) return { ignore: false, text: trimmed };
   const targetUser = match[2]!.toLowerCase();
+  // Telegram usernames are 5-32 chars; conservatively accept 3-32 for @cmd@ suffixes and never strip
+  // malformed addressing (e.g. `/start@ab` or 33+ chars) into bare `/start`.
+  if (!/^[a-z0-9_]{3,32}$/.test(targetUser)) {
+    return { ignore: false, text: trimmed };
+  }
   const ownUsernames = (botUsernames ?? []).map((u) => u.toLowerCase().replace(/^@/, ""));
   if (ownUsernames.length > 0) {
     if (!ownUsernames.includes(targetUser)) {
@@ -274,6 +281,12 @@ export class TelegramAdapter implements ChannelAdapter {
         messageId: String(msg.message_id),
         sender,
         conversationId: String(msg.chat.id),
+        // Only treat `message_thread_id` as a topic target when Telegram marks it as a topic message
+        // (forum supergroups and private chats with forum topic mode enabled). Regular reply-thread IDs
+        // in non-forum groups must not be forwarded as topic targets.
+        ...(msg.is_topic_message === true && typeof msg.message_thread_id === "number" && msg.message_thread_id > 0
+          ? { threadId: msg.message_thread_id }
+          : {}),
         text,
         attachments,
         maxReplyMessages: this.maxReplyMessages,
@@ -420,6 +433,7 @@ export class TelegramAdapter implements ChannelAdapter {
       : undefined;
     const result = await this.callJson<{ message_id?: number }>(creds.botToken, "sendMessage", {
       chat_id: target.conversationId,
+      ...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
       text,
       ...(replyId !== undefined
         ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } }
@@ -447,6 +461,7 @@ export class TelegramAdapter implements ChannelAdapter {
     if ("url" in message.media) {
       const res = await this.callJson<{ message_id?: number }>(creds.botToken, method, {
         chat_id: target.conversationId,
+        ...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
         [field]: message.media.url,
         ...(caption ? { caption } : {}),
         ...(replyId !== undefined
@@ -463,6 +478,7 @@ export class TelegramAdapter implements ChannelAdapter {
       }
       const form = new FormData();
       form.set("chat_id", target.conversationId);
+      if (target.threadId !== undefined) form.set("message_thread_id", String(target.threadId));
       if (caption) form.set("caption", caption);
       if (replyId !== undefined) {
         form.set("reply_parameters", JSON.stringify({ message_id: replyId, allow_sending_without_reply: true }));

@@ -253,7 +253,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
       return c.json({ error: "Worker is not authorized for proactive messages on this bot", code: "FORBIDDEN" }, 403);
     }
 
-    let body: { scene?: unknown; targetId?: unknown; message?: unknown };
+    let body: { scene?: unknown; targetId?: unknown; threadId?: unknown; message?: unknown };
     try {
       body = await c.req.json();
     } catch {
@@ -270,6 +270,13 @@ export function createV1Routes(deps: V1RoutesDeps) {
     if (!grant.proactiveScenes.includes(scene)) {
       return c.json({ error: `Proactive push to scene "${scene}" is not permitted`, code: "SCENE_FORBIDDEN" }, 403);
     }
+    let threadId: number | undefined;
+    if (body.threadId !== undefined) {
+      if (typeof body.threadId !== "number" || !Number.isSafeInteger(body.threadId) || body.threadId <= 0 || bot.platform !== "telegram") {
+        return c.json({ error: "threadId must be a positive integer on Telegram bots", code: "INVALID_PAYLOAD" }, 400);
+      }
+      threadId = body.threadId;
+    }
     if (message.type === "text" && message.isWakeup && (bot.platform !== "qq" || scene !== "c2c")) {
       return c.json(
         { error: "`isWakeup` recall is only supported for QQ C2C proactive messages", code: "INVALID_PAYLOAD" },
@@ -281,12 +288,12 @@ export function createV1Routes(deps: V1RoutesDeps) {
       const outcome = await withIdempotency(
         c,
         worker,
-        { op: "proactive", botId: bot.id, scene, targetId, message },
+        { op: "proactive", botId: bot.id, scene, targetId, threadId, message },
         async () => {
           const adapter = deps.adapters.get(bot.platform);
           const sent = await adapter.sendMessage(
             bot,
-            { scene, conversationId: targetId },
+            { scene, conversationId: targetId, ...(threadId !== undefined ? { threadId } : {}) },
             message,
             {
               workerId: worker.id,
