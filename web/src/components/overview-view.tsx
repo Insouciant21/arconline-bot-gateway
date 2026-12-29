@@ -26,7 +26,7 @@ interface OverviewViewProps {
   onConnectPair: (botId: string, workerId: string) => void;
 }
 
-export function OverviewView({
+export const OverviewView = React.memo(function OverviewView({
   bots,
   workers,
   grants,
@@ -272,4 +272,4 @@ export function OverviewView({
       </section>
     </>
   );
-}
+});

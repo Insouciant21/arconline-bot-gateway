@@ -1,8 +1,5 @@
 import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
-import { M3eFilterChip, M3eFilterChipSet } from "@m3e/react/chips";
-import { M3eDialog } from "@m3e/react/dialog";
-import { M3eDivider } from "@m3e/react/divider";
 import { M3eFab } from "@m3e/react/fab";
 import { M3eFabMenu, M3eFabMenuItem, M3eFabMenuTrigger } from "@m3e/react/fab-menu";
 import { M3eHeading } from "@m3e/react/heading";
@@ -11,21 +8,12 @@ import { M3eIconButton } from "@m3e/react/icon-button";
 import { M3eMenu, M3eMenuItem, M3eMenuTrigger } from "@m3e/react/menu";
 import { M3eNavBar, M3eNavItem } from "@m3e/react/nav-bar";
 import { M3eNavRail } from "@m3e/react/nav-rail";
-import { M3eButtonSegment, M3eSegmentedButton } from "@m3e/react/segmented-button";
-import { M3eTextField } from "@m3e/react/text-field";
 import { M3eThemeIcon } from "@m3e/react/theme";
 import { M3eTooltip } from "@m3e/react/tooltip";
 import { BrandMark } from "@/components/brand-mark";
-import {
-  DEFAULT_THEME,
-  normalizeHex,
-  SEED_PRESETS,
-  VARIANT_OPTIONS,
-  type ColorScheme,
-  type ThemeSettings,
-  type ThemeVariant,
-} from "@/lib/theme";
+import ThemeStudioDialog from "@/components/theme-studio-dialog";
 import type { LiveSyncStatus } from "@/lib/live-sync";
+import type { ColorScheme, ThemeSettings } from "@/lib/theme";
 
 export type NavTab = "overview" | "bots" | "workers" | "grants";
 
@@ -72,7 +60,7 @@ const TAB_META: Record<NavTab, { label: string; title: string; icon: string }> =
 
 const NAV_ORDER: readonly NavTab[] = ["overview", "bots", "workers", "grants"];
 
-export function AppShell({
+export const AppShell = React.memo(function AppShell({
   activeTab,
   onSelectTab,
   botsCount,
@@ -97,22 +85,14 @@ export function AppShell({
     }
   });
   const [themeOpen, setThemeOpen] = React.useState(false);
-  const [hexDraft, setHexDraft] = React.useState(theme.color);
-  const hexFocusedRef = React.useRef(false);
-
-  React.useEffect(() => {
-    if (!hexFocusedRef.current) {
-      setHexDraft(theme.color);
-    }
-  }, [theme.color]);
 
   const currentMeta = TAB_META[activeTab];
 
-  const cycleScheme = () => {
+  const cycleScheme = React.useCallback(() => {
     const order: ColorScheme[] = ["auto", "light", "dark"];
     const next = order[(order.indexOf(theme.scheme) + 1) % order.length];
     onChangeTheme({ ...theme, scheme: next });
-  };
+  }, [onChangeTheme, theme]);
 
   const schemeIcon =
     theme.scheme === "dark" ? "dark_mode" : theme.scheme === "light" ? "light_mode" : "contrast";
@@ -125,34 +105,6 @@ export function AppShell({
     if (tab === "grants") return grantsCount;
     return null;
   };
-
-  const handleHexInput = (raw: string) => {
-    setHexDraft(raw);
-    const trimmed = raw.trim();
-    const withHash = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
-    // Only apply live preview on full 6-digit hex so typing #123456 doesn't expand #123 prematurely.
-    if (/^#[0-9a-fA-F]{6}$/.test(withHash)) {
-      onChangeTheme({ ...theme, color: withHash.toUpperCase() });
-    }
-  };
-
-  const handleHexBlur = () => {
-    hexFocusedRef.current = false;
-    const parsed = normalizeHex(hexDraft);
-    if (parsed) {
-      setHexDraft(parsed);
-      if (parsed !== theme.color) {
-        onChangeTheme({ ...theme, color: parsed });
-      }
-    } else {
-      setHexDraft(theme.color);
-    }
-  };
-
-  const hexInvalid =
-    Boolean(hexDraft.trim()) &&
-    !normalizeHex(hexDraft) &&
-    !/^#?[0-9a-fA-F]{0,6}$/.test(hexDraft.trim());
 
   return (
     <div className="gw-shell">
@@ -387,134 +339,18 @@ export function AppShell({
         </M3eNavBar>
       </div>
 
-      {/* Theme Studio Dialog (Custom Seed Color + Scheme + Variant) */}
-      <M3eDialog
-        className="gw-dialog"
-        open={themeOpen}
-        dismissible
-        closeLabel="关闭外观设置"
-        onClosed={() => setThemeOpen(false)}
-      >
-        <span slot="header">外观与主题</span>
-        <div className="gw-dialog-body">
-          <div className="gw-field-group">
-            <span className="gw-field-label">明暗外观</span>
-            <M3eSegmentedButton>
-              <M3eButtonSegment
-                checked={theme.scheme === "auto"}
-                onClick={() => onChangeTheme({ ...theme, scheme: "auto" })}
-              >
-                <M3eIcon slot="icon" variant="rounded" name="contrast" />
-                跟随系统
-              </M3eButtonSegment>
-              <M3eButtonSegment
-                checked={theme.scheme === "light"}
-                onClick={() => onChangeTheme({ ...theme, scheme: "light" })}
-              >
-                <M3eIcon slot="icon" variant="rounded" name="light_mode" />
-                浅色
-              </M3eButtonSegment>
-              <M3eButtonSegment
-                checked={theme.scheme === "dark"}
-                onClick={() => onChangeTheme({ ...theme, scheme: "dark" })}
-              >
-                <M3eIcon slot="icon" variant="rounded" name="dark_mode" />
-                深色
-              </M3eButtonSegment>
-            </M3eSegmentedButton>
-          </div>
-
-          <div className="gw-field-group">
-            <span className="gw-field-label">自定义种子色</span>
-            <div className="gw-custom-seed-row">
-              <label className="gw-color-picker-wrap" title="打开系统取色器">
-                <input
-                  type="color"
-                  className="gw-color-picker-input"
-                  value={theme.color}
-                  aria-label="选择自定义种子色"
-                  onChange={(e) => {
-                    const next = e.target.value.toUpperCase();
-                    setHexDraft(next);
-                    onChangeTheme({ ...theme, color: next });
-                  }}
-                />
-              </label>
-              <M3eTextField
-                style={{ flex: 1 }}
-                label="种子色 Hex"
-                value={hexDraft}
-                placeholder="#5B52D6"
-                error={hexInvalid}
-                errorText="请输入 6 位十六进制颜色，如 #5B52D6"
-                onFocus={() => { hexFocusedRef.current = true; }}
-                onBlur={handleHexBlur}
-                onInput={(e) => handleHexInput((e.currentTarget as unknown as { value: string }).value)}
-              />
-            </div>
-          </div>
-
-          <div className="gw-field-group">
-            <span className="gw-field-label">预设种子色</span>
-            <div className="gw-seed-grid">
-              {SEED_PRESETS.map((preset) => {
-                const active = theme.color.toUpperCase() === preset.hex.toUpperCase();
-                return (
-                  <button
-                    key={preset.hex}
-                    type="button"
-                    className={`gw-seed-btn${active ? " active" : ""}`}
-                    onClick={() => onChangeTheme({ ...theme, color: preset.hex })}
-                  >
-                    <M3eThemeIcon color={preset.hex} scheme={theme.scheme} variant={theme.variant} />
-                    <span>{preset.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="gw-field-group">
-            <span className="gw-field-label">色板风格</span>
-            <M3eFilterChipSet aria-label="选择色板派生风格">
-              {VARIANT_OPTIONS.map((opt) => (
-                <M3eFilterChip
-                  key={opt.value}
-                  selected={theme.variant === opt.value}
-                  onChange={(e) => {
-                    const el = e.currentTarget as unknown as { selected: boolean };
-                    if (el.selected) onChangeTheme({ ...theme, variant: opt.value as ThemeVariant });
-                    else if (theme.variant === opt.value) el.selected = true;
-                  }}
-                >
-                  {opt.label}
-                </M3eFilterChip>
-              ))}
-            </M3eFilterChipSet>
-          </div>
-
-          <M3eDivider />
-
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-            <M3eButton
-              variant="text"
-              onClick={() => onChangeTheme(DEFAULT_THEME)}
-            >
-              <M3eIcon slot="icon" variant="rounded" name="restart_alt" />
-              恢复默认
-            </M3eButton>
-            <M3eButton variant="tonal" onClick={onLogout}>
-              <M3eIcon slot="icon" variant="rounded" name="logout" />
-              退出登录
-            </M3eButton>
-          </div>
-        </div>
-        <div slot="actions" style={{ display: "flex", justifyContent: "flex-end", width: "100%" }}>
-          <M3eButton variant="filled" onClick={() => setThemeOpen(false)}>
-            完成
-          </M3eButton>
-        </div>
-      </M3eDialog>
+      {/* Theme Studio Dialog (mounted lazily only while open) */}
+      {themeOpen ? (
+        <ThemeStudioDialog
+          theme={theme}
+          onChangeTheme={onChangeTheme}
+          onLogout={() => {
+            setThemeOpen(false);
+            onLogout();
+          }}
+          onClose={() => setThemeOpen(false)}
+        />
+      ) : null}
     </div>
   );
-}
+});

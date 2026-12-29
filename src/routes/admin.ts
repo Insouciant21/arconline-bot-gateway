@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { brotliCompress, constants as zlibConstants, gzip } from "node:zlib";
 import { Hono, type Context } from "hono";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import {
@@ -79,6 +81,41 @@ const MIME_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
 };
 
+const COMPRESSIBLE_EXTS = new Set([".html", ".js", ".mjs", ".css", ".svg", ".json"]);
+const MIN_COMPRESS_BYTES = 1024;
+const MAX_STATIC_CACHE_ENTRIES = 64;
+
+const compressBrotli = promisify(brotliCompress);
+const compressGzip = promisify(gzip);
+type ContentEncoding = "br" | "gzip";
+
+interface CachedStaticAsset {
+  mtimeMs: number;
+  size: number;
+  body: Buffer;
+  contentType: string;
+  compressible: boolean;
+  encoded: Partial<Record<ContentEncoding, Promise<Buffer>>>;
+}
+
+const staticAssetCache = new Map<string, CachedStaticAsset>();
+
+function preferredEncoding(header: string | null): ContentEncoding | null {
+  if (!header) return null;
+  const weights = new Map<string, number>();
+  for (const part of header.toLowerCase().split(",")) {
+    const [name, parameter] = part.trim().split(/\s*;\s*/);
+    const weight = parameter === undefined ? 1 : Number(parameter.replace(/^q\s*=\s*/, ""));
+    weights.set(name, weight >= 0 && weight <= 1 ? weight : 0);
+  }
+  const fallback = weights.get("*") ?? 0;
+  const br = weights.get("br") ?? fallback;
+  const gzipWeight = weights.get("gzip") ?? fallback;
+  const best = Math.max(br, gzipWeight);
+  if (best <= 0 || (weights.get("identity") ?? 0) > best) return null;
+  return br >= gzipWeight ? "br" : "gzip";
+}
+
 interface AdminRoutesDeps {
   repo: GatewayRepository;
   adapters: AdapterRegistry;
@@ -106,12 +143,68 @@ function resolveAdminUiDir(): string | null {
   return null;
 }
 
-function readStaticAsset(baseDir: string, relativePath: string): { body: Buffer; contentType: string } | null {
+function readStaticAsset(baseDir: string, relativePath: string): CachedStaticAsset | null {
   const target = resolve(baseDir, relativePath);
   if (target !== baseDir && !target.startsWith(`${baseDir}${sep}`)) return null;
-  if (!existsSync(target) || !statSync(target).isFile()) return null;
-  const contentType = MIME_TYPES[extname(target).toLowerCase()] || "application/octet-stream";
-  return { body: readFileSync(target), contentType };
+  if (!existsSync(target)) return null;
+  const stats = statSync(target);
+  if (!stats.isFile()) return null;
+
+  const cached = staticAssetCache.get(target);
+  if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+    return cached;
+  }
+
+  const ext = extname(target).toLowerCase();
+  const contentType = MIME_TYPES[ext] || "application/octet-stream";
+  const body = readFileSync(target);
+  const entry: CachedStaticAsset = {
+    mtimeMs: stats.mtimeMs,
+    size: stats.size,
+    body,
+    contentType,
+    encoded: {},
+    compressible: COMPRESSIBLE_EXTS.has(ext) && body.length >= MIN_COMPRESS_BYTES,
+  };
+  if (!cached && staticAssetCache.size >= MAX_STATIC_CACHE_ENTRIES) {
+    const oldest = staticAssetCache.keys().next().value;
+    if (oldest) staticAssetCache.delete(oldest);
+  }
+  staticAssetCache.set(target, entry);
+  return entry;
+}
+
+async function buildStaticResponse(
+  req: Request,
+  asset: CachedStaticAsset,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    "content-type": asset.contentType,
+    ...extraHeaders,
+  };
+  let body = asset.body;
+  if (asset.compressible) {
+    headers.vary = "Accept-Encoding";
+    const encoding = preferredEncoding(req.headers.get("accept-encoding"));
+    if (encoding) {
+      // Share in-flight work without blocking the gateway event loop on a cold cache.
+      let compressed = asset.encoded[encoding];
+      if (!compressed) {
+        compressed = encoding === "br"
+          ? compressBrotli(body, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } })
+          : compressGzip(body);
+        asset.encoded[encoding] = compressed;
+      }
+      try {
+        body = await compressed;
+        headers["content-encoding"] = encoding;
+      } catch {
+        if (asset.encoded[encoding] === compressed) delete asset.encoded[encoding];
+      }
+    }
+  }
+  return new Response(new Uint8Array(body), { headers });
 }
 
 function parseCookie(header: string | undefined, name: string): string | null {
@@ -192,21 +285,17 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     }
   }
 
-  const serveIndex = () => {
+  const serveIndex = (c: Context<{ Variables: AdminVariables }>) => {
     const uiDir = resolveAdminUiDir();
     const asset = uiDir ? readStaticAsset(uiDir, "index.html") : null;
     if (!asset) {
       return new Response("Admin UI not built. Run `pnpm build` first.", { status: 503 });
     }
-    return new Response(new Uint8Array(asset.body), {
-      status: 200,
-      headers: {
-        "content-type": asset.contentType,
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        "x-frame-options": "DENY",
-        "content-security-policy": ADMIN_CSP,
-      },
+    return buildStaticResponse(c.req.raw, asset, {
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "content-security-policy": ADMIN_CSP,
     });
   };
 
@@ -281,17 +370,13 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
 
   router.get("/admin", serveIndex);
   router.get("/admin/", serveIndex);
-  router.get("/admin/favicon.svg", () => {
+  router.get("/admin/favicon.svg", (c) => {
     const uiDir = resolveAdminUiDir();
     const asset = uiDir ? readStaticAsset(uiDir, "favicon.svg") : null;
     if (!asset) return new Response("Not Found", { status: 404 });
-    return new Response(new Uint8Array(asset.body), {
-      status: 200,
-      headers: {
-        "content-type": asset.contentType,
-        "cache-control": "public, max-age=86400",
-        "x-content-type-options": "nosniff",
-      },
+    return buildStaticResponse(c.req.raw, asset, {
+      "cache-control": "public, max-age=86400",
+      "x-content-type-options": "nosniff",
     });
   });
 
@@ -303,13 +388,9 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     try { relPath = decodeURIComponent(rawPath); } catch { return new Response("Bad Request", { status: 400 }); }
     const asset = readStaticAsset(uiDir, relPath);
     if (!asset) return new Response("Not Found", { status: 404 });
-    return new Response(new Uint8Array(asset.body), {
-      status: 200,
-      headers: {
-        "content-type": asset.contentType,
-        "cache-control": "public, max-age=31536000, immutable",
-        "x-content-type-options": "nosniff",
-      },
+    return buildStaticResponse(c.req.raw, asset, {
+      "cache-control": "public, max-age=31536000, immutable",
+      "x-content-type-options": "nosniff",
     });
   });
 

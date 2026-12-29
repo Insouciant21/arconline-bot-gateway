@@ -1,6 +1,8 @@
 ---
 import "../styles/app.css";
 const { title = "Bot Gateway" } = Astro.props;
+const fontsHref =
+  "https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,wdth,wght,ROND@6..144,25..151,400..800,0..100&family=JetBrains+Mono:wght@400;500;600&display=swap";
 ---
 <!doctype html>
 <html lang="zh-CN">
@@ -12,10 +14,19 @@ const { title = "Bot Gateway" } = Astro.props;
     <link rel="icon" type="image/svg+xml" href="/admin/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,wdth,wght,ROND@6..144,25..151,400..800,0..100&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
+    <link id="gw-google-fonts" href={fontsHref} rel="stylesheet" media="print" />
+    <noscript><link href={fontsHref} rel="stylesheet" /></noscript>
+    <script is:inline>
+      (() => {
+        const link = document.getElementById("gw-google-fonts");
+        if (!link) return;
+        const activate = () => {
+          link.media = "all";
+        };
+        if (link.sheet) activate();
+        else link.addEventListener("load", activate, { once: true });
+      })();
+    </script>
   </head>
   <body>
     <m3e-theme id="gw-m3e-theme" color="#5B52D6" scheme="auto" variant="tonal-spot" motion="expressive">

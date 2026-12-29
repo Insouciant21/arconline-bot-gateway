@@ -33,7 +33,7 @@ interface WorkersViewProps {
   onDeleteWorker: (worker: WorkerItem) => void;
 }
 
-export function WorkersView({
+export const WorkersView = React.memo(function WorkersView({
   workers,
   grants,
   busyKey,
@@ -337,4 +337,4 @@ export function WorkersView({
       )}
     </>
   );
-}
+});

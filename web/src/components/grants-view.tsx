@@ -36,7 +36,7 @@ interface GrantsViewProps {
   onGoToWorkers: () => void;
 }
 
-export function GrantsView({
+export const GrantsView = React.memo(function GrantsView({
   bots,
   workers,
   grants,
@@ -337,4 +337,4 @@ export function GrantsView({
       )}
     </>
   );
-}
+});
