@@ -7,10 +7,11 @@ import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   accessLoginUrl,
   accessLogoutUrl,
-  checkAccess,
+  checkAccessDetail,
   type AccessConfig,
   type JwksResolver,
 } from "../auth/access.js";
+import type { AdminEventHub, AdminSnapshotEvent } from "../core/admin-events.js";
 import type { GatewayRouter } from "../core/router.js";
 import { isAllowedWorkerUrl, WorkerClient, WorkerClientError } from "../core/worker-client.js";
 import { constantTimeEqual } from "../crypto/aes.js";
@@ -36,6 +37,23 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 10;
 const MAX_TRACKED_LOGIN_IPS = 1000;
+const DEFAULT_SSE_HEARTBEAT_MS = 25_000;
+
+const SSE_ENCODER = new TextEncoder();
+const SSE_PING_FRAME = SSE_ENCODER.encode(": ping\n\n");
+
+function formatSseSnapshot(event: AdminSnapshotEvent): Uint8Array {
+  return SSE_ENCODER.encode(`event: snapshot\nid: ${event.version}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+type AdminAuthState =
+  | { kind: "bearer" }
+  | { kind: "session"; tokenHash: string }
+  | { kind: "access"; expiresAtMs: number };
+
+type AdminVariables = {
+  adminAuth?: AdminAuthState;
+};
 
 const ADMIN_CSP = [
   "default-src 'self'",
@@ -66,11 +84,13 @@ interface AdminRoutesDeps {
   adapters: AdapterRegistry;
   workerClient: WorkerClient;
   gatewayRouter: GatewayRouter;
+  adminEvents: AdminEventHub;
   adminSecret: string;
   publicBaseUrl: string | null;
   allowPrivateWorkerUrls: boolean;
   access?: AccessConfig;
   accessJwks?: JwksResolver;
+  sseHeartbeatMs?: number;
 }
 
 function resolveAdminUiDir(): string | null {
@@ -158,7 +178,7 @@ function renderAccessStatusPage(opts: {
 }
 
 export function createAdminRoutes(deps: AdminRoutesDeps) {
-  const router = new Hono();
+  const router = new Hono<{ Variables: AdminVariables }>();
   const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
   function pruneLoginFailures(now: number) {
@@ -190,13 +210,13 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     });
   };
 
-  const accessGuard = async (c: Context, next: () => Promise<void>) => {
+  const accessGuard = async (c: Context<{ Variables: AdminVariables }>, next: () => Promise<void>) => {
     if (!deps.access) {
       await next();
       return;
     }
-    const status = await checkAccess(c.req.raw, deps.access, deps.accessJwks);
-    if (status === "email-denied") {
+    const check = await checkAccessDetail(c.req.raw, deps.access, deps.accessJwks);
+    if (check.status === "email-denied") {
       const pathname = new URL(c.req.url).pathname;
       if (pathname === "/admin" || pathname === "/admin/") {
         const logoutUrl = accessLogoutUrl(c.req.raw, deps.publicBaseUrl);
@@ -218,7 +238,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
         { status: 403, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
       );
     }
-    if (status === "unavailable") {
+    if (check.status === "unavailable") {
       const pathname = new URL(c.req.url).pathname;
       if (pathname === "/admin" || pathname === "/admin/") {
         return new Response(
@@ -237,7 +257,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
         { status: 503, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
       );
     }
-    if (status !== "ok") {
+    if (check.status !== "ok") {
       const loginUrl = accessLoginUrl(deps.access, c.req.raw, deps.publicBaseUrl);
       const pathname = new URL(c.req.url).pathname;
       if (pathname === "/admin" || pathname === "/admin/") {
@@ -254,6 +274,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     if (c.req.method !== "GET" && c.req.method !== "HEAD" && !hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
       return c.json({ error: "Invalid origin" }, 403);
     }
+    c.set("adminAuth", { kind: "access", expiresAtMs: check.expiresAtMs });
     await next();
   };
   router.use("/admin/*", accessGuard);
@@ -341,7 +362,9 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     }
     const cookieToken = parseCookie(c.req.header("cookie"), SESSION_COOKIE);
     if (cookieToken && /^[a-f0-9]{64}$/.test(cookieToken)) {
-      deps.repo.deleteAdminSession(sha256Hex(cookieToken));
+      const tokenHash = sha256Hex(cookieToken);
+      deps.repo.deleteAdminSession(tokenHash);
+      deps.adminEvents.closeSession(tokenHash);
     }
     const secure = isHttpsRequest(c.req.raw, deps.publicBaseUrl);
     const headers = new Headers({
@@ -354,7 +377,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     );
   });
 
-  const api = new Hono();
+  const api = new Hono<{ Variables: AdminVariables }>();
   api.use("*", async (c, next) => {
     if (deps.access) {
       await next();
@@ -365,19 +388,19 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     const supplied = match?.[1]?.trim() ?? "";
     const bearerOk = Boolean(supplied && constantTimeEqual(supplied, deps.adminSecret));
 
-    if (!bearerOk) {
+    if (bearerOk) {
+      c.set("adminAuth", { kind: "bearer" });
+    } else {
       const cookieToken = parseCookie(c.req.header("cookie"), SESSION_COOKIE);
-      const cookieOk = Boolean(
-        cookieToken &&
-        /^[a-f0-9]{64}$/.test(cookieToken) &&
-        deps.repo.hasValidAdminSession(sha256Hex(cookieToken)),
-      );
-      if (!cookieOk) {
+      const tokenHash = cookieToken && /^[a-f0-9]{64}$/.test(cookieToken) ? sha256Hex(cookieToken) : null;
+      const cookieOk = Boolean(tokenHash && deps.repo.hasValidAdminSession(tokenHash));
+      if (!cookieOk || !tokenHash) {
         return c.json({ error: "Unauthorized" }, 401);
       }
       if (c.req.method !== "GET" && c.req.method !== "HEAD" && !hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
         return c.json({ error: "Invalid origin" }, 403);
       }
+      c.set("adminAuth", { kind: "session", tokenHash });
     }
     await next();
   });
@@ -388,6 +411,123 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     authMode: deps.access ? "access" : "password",
     platforms: deps.adapters.listPlatforms(),
   }));
+
+  api.get("/events", (c) => {
+    if (!hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
+      return c.json({ error: "Invalid origin" }, 403);
+    }
+    const auth = c.get("adminAuth");
+    if (!auth) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const isStillAuthorized = (): boolean => {
+      try {
+        if (auth.kind === "session") {
+          return deps.repo.hasValidAdminSession(auth.tokenHash);
+        }
+        if (auth.kind === "access") {
+          return Date.now() < auth.expiresAtMs;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (!isStillAuthorized()) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let closed = false;
+    let unsubscribe: (() => void) | null = null;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (unsubscribe) {
+        const fn = unsubscribe;
+        unsubscribe = null;
+        fn();
+      }
+      c.req.raw.signal.removeEventListener("abort", cleanup);
+      if (controller) {
+        const ctrl = controller;
+        controller = null;
+        try {
+          ctrl.close();
+        } catch {
+          // Stream already closed or cancelled.
+        }
+      }
+    };
+
+    const enqueueBytes = (bytes: Uint8Array) => {
+      if (closed || !controller) return;
+      if (!isStillAuthorized()) {
+        cleanup();
+        return;
+      }
+      try {
+        controller.enqueue(bytes);
+      } catch {
+        cleanup();
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        controller = ctrl;
+      },
+      cancel() {
+        controller = null;
+        cleanup();
+      },
+    });
+
+    unsubscribe = deps.adminEvents.subscribe({
+      ...(auth.kind === "session" ? { sessionTokenHash: auth.tokenHash } : {}),
+      send: (event) => enqueueBytes(formatSseSnapshot(event)),
+      close: cleanup,
+    });
+
+    if (!unsubscribe) {
+      cleanup();
+      return c.json({ error: "Too many active event streams" }, 429, { "retry-after": "5" });
+    }
+
+    if (c.req.raw.signal.aborted) {
+      cleanup();
+    } else {
+      c.req.raw.signal.addEventListener("abort", cleanup, { once: true });
+      try {
+        enqueueBytes(formatSseSnapshot(deps.adminEvents.snapshot("initial")));
+      } catch {
+        cleanup();
+      }
+      if (!closed) {
+        const heartbeatMs = deps.sseHeartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS;
+        heartbeatTimer = setInterval(() => {
+          enqueueBytes(SSE_PING_FRAME);
+        }, heartbeatMs);
+        heartbeatTimer.unref?.();
+      }
+    }
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-store, no-transform",
+        "x-accel-buffering": "no",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  });
 
   // --- Bots (Agents) ---
 

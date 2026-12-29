@@ -25,6 +25,7 @@ import {
   type ThemeSettings,
   type ThemeVariant,
 } from "@/lib/theme";
+import type { LiveSyncStatus } from "@/lib/live-sync";
 
 export type NavTab = "overview" | "bots" | "workers" | "grants";
 
@@ -34,11 +35,10 @@ interface AppShellProps {
   botsCount: number;
   workersCount: number;
   grantsCount: number;
-  refreshing: boolean;
+  syncStatus: LiveSyncStatus;
   authMode?: "access" | "password";
   theme: ThemeSettings;
   onChangeTheme: (next: ThemeSettings) => void;
-  onRefresh: () => void;
   onLogout: () => void;
   onCreateBot: () => void;
   onCreateWorker: () => void;
@@ -78,11 +78,10 @@ export function AppShell({
   botsCount,
   workersCount,
   grantsCount,
-  refreshing,
+  syncStatus,
   authMode,
   theme,
   onChangeTheme,
-  onRefresh,
   onLogout,
   onCreateBot,
   onCreateWorker,
@@ -298,44 +297,41 @@ export function AppShell({
             </div>
 
             <div className="gw-top-bar-actions">
-              <M3eButton
-                className="gw-refresh-desktop"
-                variant="tonal"
-                size="small"
-                loading={refreshing}
-                disabled={refreshing}
-                onClick={onRefresh}
-              >
-                <M3eIcon slot="icon" variant="rounded" name="refresh" />
-                刷新
-              </M3eButton>
-
-              <M3eIconButton
-                className="gw-refresh-mobile"
-                variant="tonal"
-                disabled={refreshing}
-                aria-label="刷新数据"
-                onClick={onRefresh}
-              >
-                <M3eIcon variant="rounded" name="refresh" />
+              <M3eIconButton id="gw-mobile-more-btn" aria-label="更多选项">
+                <M3eIcon variant="rounded" name="more_vert" />
+                <M3eMenuTrigger htmlFor="gw-mobile-more-menu" />
               </M3eIconButton>
-
-              <M3eIconButton
-                id="gw-topbar-theme-btn"
-                variant="outlined"
-                aria-label="主题工坊"
-                onClick={() => setThemeOpen(true)}
-              >
-                <M3eIcon variant="rounded" name="palette" />
-              </M3eIconButton>
-              <M3eTooltip htmlFor="gw-topbar-theme-btn">主题与自定义种子色</M3eTooltip>
+              <M3eMenu id="gw-mobile-more-menu" positionX="before" positionY="below">
+                <M3eMenuItem onClick={() => setThemeOpen(true)}>
+                  <M3eIcon slot="icon" variant="rounded" name="tune" />
+                  外观与种子色
+                </M3eMenuItem>
+                <M3eMenuItem onClick={cycleScheme}>
+                  <M3eIcon slot="icon" variant="rounded" name={schemeIcon} />
+                  {schemeLabel}
+                </M3eMenuItem>
+                <M3eMenuItem onClick={onLogout}>
+                  <M3eIcon slot="icon" variant="rounded" name="logout" />
+                  退出登录
+                </M3eMenuItem>
+              </M3eMenu>
             </div>
           </header>
 
           <main className="gw-content-scroll">{children}</main>
 
           <footer className="gw-footer-bar">
-            <span>Bot Gateway · Protocol v1</span>
+            <span className="gw-footer-left">
+              <span>Bot Gateway · Protocol v1</span>
+              <span className={`gw-sync-indicator ${syncStatus}`} aria-live="polite">
+                <span className="gw-sync-dot" aria-hidden="true" />
+                {syncStatus === "live"
+                  ? "实时同步"
+                  : syncStatus === "reconnecting"
+                    ? "正在重连…"
+                    : "连接同步中…"}
+              </span>
+            </span>
             <span>
               {authMode === "access" ? "Cloudflare Access" : "ADMIN_SECRET 会话"}
             </span>

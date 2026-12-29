@@ -38,6 +38,7 @@ import {
   type WorkerItem,
 } from "@/lib/api";
 import { applyThemeToRoot, loadThemeSettings, type ThemeSettings } from "@/lib/theme";
+import { startAdminEventStream, type LiveSyncStatus } from "@/lib/live-sync";
 
 interface RevealedSecretPayload {
   title: string;
@@ -68,7 +69,12 @@ export function AdminApp() {
   const [bots, setBots] = React.useState<BotItem[]>([]);
   const [workers, setWorkers] = React.useState<WorkerItem[]>([]);
   const [grants, setGrants] = React.useState<GrantItem[]>([]);
-  const [refreshing, setRefreshing] = React.useState(false);
+  const [liveSyncStatus, setLiveSyncStatus] = React.useState<LiveSyncStatus>("connecting");
+
+  const sseStampRef = React.useRef(0);
+  const sessionRef = React.useRef<SessionInfo | null>(null);
+  const routePreviewBotRef = React.useRef<BotItem | null>(null);
+  const routePreviewReqRef = React.useRef(0);
 
   const [loginSecret, setLoginSecret] = React.useState("");
   const [loginError, setLoginError] = React.useState("");
@@ -157,8 +163,16 @@ export function AdminApp() {
     }
   }, []);
 
+  React.useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
+  React.useEffect(() => {
+    routePreviewBotRef.current = routePreviewBot;
+  }, [routePreviewBot]);
+
   const loadDashboard = React.useCallback(async () => {
-    setRefreshing(true);
+    const stampBefore = sseStampRef.current;
     try {
       const sess = await apiFetch<SessionInfo>("/admin/session");
       const [botsRes, workersRes, grantsRes] = await Promise.all([
@@ -167,9 +181,11 @@ export function AdminApp() {
         apiFetch<{ grants: GrantItem[] }>("/admin/grants"),
       ]);
       setSession(sess);
-      setBots(botsRes.bots);
-      setWorkers(workersRes.workers);
-      setGrants(grantsRes.grants);
+      if (sseStampRef.current === stampBefore) {
+        setBots(botsRes.bots);
+        setWorkers(workersRes.workers);
+        setGrants(grantsRes.grants);
+      }
     } catch (error) {
       const status = (error as { status?: number }).status;
       if (status === 401) {
@@ -183,13 +199,67 @@ export function AdminApp() {
       }
     } finally {
       setCheckingSession(false);
-      setRefreshing(false);
     }
   }, []);
 
   React.useEffect(() => {
     void loadDashboard();
   }, [loadDashboard]);
+
+  const authenticated = Boolean(session?.authenticated);
+
+  React.useEffect(() => {
+    if (!authenticated) {
+      setLiveSyncStatus("connecting");
+      return;
+    }
+    return startAdminEventStream({
+      onStatusChange: setLiveSyncStatus,
+      onSnapshot: (snapshot) => {
+        sseStampRef.current += 1;
+        setBots(snapshot.bots);
+        setWorkers(snapshot.workers);
+        setGrants(snapshot.grants);
+
+        const openPreview = routePreviewBotRef.current;
+        if (openPreview && snapshot.reason !== "initial") {
+          const matchedBot = snapshot.bots.find((b) => b.id === openPreview.id);
+          if (!matchedBot) {
+            setRoutePreviewBot(null);
+            setRoutePreview(null);
+          } else {
+            setRoutePreviewBot(matchedBot);
+            const reqId = ++routePreviewReqRef.current;
+            void apiFetch<RoutingPreview>(`/admin/bots/${encodeURIComponent(matchedBot.id)}/routes`)
+              .then((data) => {
+                if (routePreviewReqRef.current === reqId && routePreviewBotRef.current?.id === matchedBot.id) {
+                  setRoutePreview(data);
+                }
+              })
+              .catch(() => {
+                // Keep existing preview if transient fetch fails.
+              });
+          }
+        }
+      },
+      onUnauthorized: (loginUrl) => {
+        if (loginUrl) {
+          if (loginUrl !== window.location.href) window.location.assign(loginUrl);
+          setRedirectingToLogin(true);
+          return;
+        }
+        if (sessionRef.current?.authMode === "access") {
+          setRedirectingToLogin(true);
+          window.location.reload();
+          return;
+        }
+        setSession(null);
+      },
+      onAccessForbidden: () => {
+        window.location.reload();
+      },
+    });
+  }, [authenticated]);
 
   async function handleLogin(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -352,14 +422,19 @@ export function AdminApp() {
   }
 
   async function openRoutePreview(bot: BotItem) {
+    const reqId = ++routePreviewReqRef.current;
     setRoutePreviewBot(bot);
     setRoutePreview(null);
     try {
       const data = await apiFetch<RoutingPreview>(`/admin/bots/${encodeURIComponent(bot.id)}/routes`);
-      setRoutePreview(data);
+      if (routePreviewReqRef.current === reqId) {
+        setRoutePreview(data);
+      }
     } catch (error) {
-      notify(error instanceof Error ? error.message : "加载指令表失败", 4000);
-      setRoutePreviewBot(null);
+      if (routePreviewReqRef.current === reqId) {
+        notify(error instanceof Error ? error.message : "加载指令表失败", 4000);
+        setRoutePreviewBot(null);
+      }
     }
   }
 
@@ -675,11 +750,10 @@ export function AdminApp() {
         botsCount={bots.length}
         workersCount={workers.length}
         grantsCount={grants.length}
-        refreshing={refreshing}
+        syncStatus={liveSyncStatus}
         authMode={session.authMode}
         theme={theme}
         onChangeTheme={setTheme}
-        onRefresh={() => void loadDashboard()}
         onLogout={() => void handleLogout()}
         onCreateBot={openNewBotModal}
         onCreateWorker={openNewWorkerModal}

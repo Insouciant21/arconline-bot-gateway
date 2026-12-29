@@ -120,7 +120,7 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
     expect(loc.searchParams.get("kid")).toBe(AUD);
     expect(loc.searchParams.get("redirect_url")).toBe("/admin");
 
-    for (const p of ["/admin/session", "/admin/bots", "/admin/_astro/app.js", "/admin/favicon.svg"]) {
+    for (const p of ["/admin/session", "/admin/bots", "/admin/events", "/admin/_astro/app.js", "/admin/favicon.svg"]) {
       const res = await app.request(`http://localhost${p}`);
       expect(res.status).toBe(401);
       const body = await res.json() as { code: string; loginUrl: string };
@@ -372,6 +372,46 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
       expect(spy.mock.calls.length).toBeGreaterThan(0);
     } finally {
       spy.mockRestore();
+      db.close();
+    }
+  });
+
+  it("authenticates /admin/events via Access JWT, streams snapshots, and blocks disallowed emails", async () => {
+    const { app, db, repo, adminEvents, dispose } = createGatewayApp({
+      config: accessConfig(),
+      accessJwks: localJwks,
+    });
+    try {
+      const outsider = await makeToken({ email: "outsider@example.com" });
+      const denied = await app.request("http://localhost/admin/events", {
+        headers: { "cf-access-jwt-assertion": outsider },
+      });
+      expect(denied.status).toBe(403);
+      expect((await denied.json() as { code: string }).code).toBe("ACCESS_FORBIDDEN");
+
+      const jwt = await makeToken();
+      const streamRes = await app.request("http://localhost/admin/events", {
+        headers: { cookie: `CF_Authorization=${jwt}` },
+      });
+      expect(streamRes.status).toBe(200);
+      expect(streamRes.headers.get("content-type")).toContain("text/event-stream");
+      expect(adminEvents.clientCount).toBe(1);
+
+      const reader = streamRes.body!.getReader();
+      const decoder = new TextDecoder();
+      const first = decoder.decode((await reader.read()).value);
+      expect(first).toContain("event: snapshot");
+      expect(first).toContain('"reason":"initial"');
+
+      repo.createWorker({ id: "access-wrk", name: "Access Worker" });
+      const second = decoder.decode((await reader.read()).value);
+      expect(second).toContain('"reason":"workers"');
+      expect(second).toContain('"access-wrk"');
+
+      await reader.cancel();
+      expect(adminEvents.clientCount).toBe(0);
+    } finally {
+      dispose();
       db.close();
     }
   });

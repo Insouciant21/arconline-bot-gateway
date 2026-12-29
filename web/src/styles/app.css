@@ -4,6 +4,7 @@
    ========================================================================== */
 
 :root {
+  color-scheme: light dark;
   --gw-font-sans: "Google Sans Flex", "Noto Sans SC", system-ui, -apple-system, sans-serif;
   --gw-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
@@ -452,14 +453,10 @@ samp,
 }
 
 .gw-top-bar-actions {
-  display: flex;
+  display: none;
   align-items: center;
   gap: 8px;
   flex: none;
-}
-
-.gw-refresh-mobile {
-  display: none;
 }
 
 .gw-mobile-brand {
@@ -486,6 +483,46 @@ samp,
   gap: 12px;
   font-size: 12px;
   color: var(--md-sys-color-on-surface-variant);
+}
+
+.gw-footer-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.gw-sync-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.gw-sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--md-sys-color-outline);
+  flex: none;
+}
+
+.gw-sync-indicator.live {
+  color: var(--gw-success-fg);
+}
+
+.gw-sync-indicator.live .gw-sync-dot {
+  background: var(--gw-success-fg);
+}
+
+.gw-sync-indicator.reconnecting {
+  color: var(--gw-warning-fg);
+}
+
+.gw-sync-indicator.reconnecting .gw-sync-dot {
+  background: var(--gw-warning-fg);
 }
 
 /* Mobile bottom nav & floating FAB */
@@ -1526,12 +1563,8 @@ samp,
     text-overflow: ellipsis;
   }
 
-  .gw-refresh-desktop {
-    display: none;
-  }
-
-  .gw-refresh-mobile {
-    display: inline-flex;
+  .gw-top-bar-actions {
+    display: flex;
   }
 
   .gw-mobile-brand {

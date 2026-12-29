@@ -113,6 +113,10 @@ export async function verifyAccessJwt(token: string, config: AccessConfig, jwks?
 
 export type AccessCheckResult = "ok" | "unauthenticated" | "email-denied" | "unavailable";
 
+export type AccessCheckDetail =
+  | { status: "ok"; expiresAtMs: number }
+  | { status: "unauthenticated" | "email-denied" | "unavailable" };
+
 /**
  * Distinguishes upstream JWKS availability failures (network/timeout/non-200/invalid keyset)
  * from client token failures (bad signature, wrong claims, unknown kid). Only upstream
@@ -128,17 +132,27 @@ function isJwksAvailabilityError(error: unknown): boolean {
   return false;
 }
 
-export async function checkAccess(req: Request, config: AccessConfig, jwks?: JwksResolver): Promise<AccessCheckResult> {
+export async function checkAccessDetail(
+  req: Request,
+  config: AccessConfig,
+  jwks?: JwksResolver,
+): Promise<AccessCheckDetail> {
   const token = extractAccessToken(req);
-  if (!token) return "unauthenticated";
+  if (!token) return { status: "unauthenticated" };
   try {
-    await verifyAccessJwt(token, config, jwks);
-    return "ok";
+    const payload = await verifyAccessJwt(token, config, jwks);
+    const expiresAtMs = typeof payload.exp === "number" ? payload.exp * 1000 : Date.now();
+    return { status: "ok", expiresAtMs };
   } catch (error) {
-    if (error instanceof AccessEmailDeniedError) return "email-denied";
-    if (isJwksAvailabilityError(error)) return "unavailable";
-    return "unauthenticated";
+    if (error instanceof AccessEmailDeniedError) return { status: "email-denied" };
+    if (isJwksAvailabilityError(error)) return { status: "unavailable" };
+    return { status: "unauthenticated" };
   }
+}
+
+export async function checkAccess(req: Request, config: AccessConfig, jwks?: JwksResolver): Promise<AccessCheckResult> {
+  const detail = await checkAccessDetail(req, config, jwks);
+  return detail.status;
 }
 
 function canonicalOrigin(req: Request, publicBaseUrl: string | null): string {
