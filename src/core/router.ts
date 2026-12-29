@@ -10,6 +10,7 @@ import {
   type ReplyTokenPayload,
   type Scene,
   type WorkerCommandSpec,
+  type WorkerManifest,
 } from "../protocol/types.js";
 import type { ReplyCoordinator } from "./reply-coordinator.js";
 import type { WorkerClient } from "./worker-client.js";
@@ -33,6 +34,7 @@ export interface BotRoutingPreview {
   routes: ResolvedCommandRoute[];
   defaultWorkerId: string | null;
   conflicts: Array<{ trigger: string; scene: Scene; winnerWorkerId: string; shadowedWorkerId: string }>;
+  warnings: Array<{ code: "NO_EFFECTIVE_ROUTES"; scene: Scene; workerId: string; message: string }>;
   platformCommands: PlatformCommandEntry[];
 }
 
@@ -49,6 +51,23 @@ function isCommandAllowedInScene(spec: WorkerCommandSpec | undefined, scene: Sce
   return spec.scenes.includes(scene);
 }
 
+/**
+ * Find a declared manifest command by canonical name OR by one of its declared aliases.
+ * Allows callers to enforce scene restrictions on both `/ops bind` and `/ops <alias>`.
+ */
+export function findDeclaredCommand(
+  manifest: WorkerManifest | null | undefined,
+  token: string,
+): WorkerCommandSpec | undefined {
+  if (!manifest) return undefined;
+  const normalized = normalizeCommandToken(token);
+  if (!normalized) return undefined;
+  const slash = `/${normalized}`;
+  return manifest.commands.find(
+    (c) => c.name === normalized || (c.aliases ?? []).some((a) => a.toLowerCase() === slash),
+  );
+}
+
 function resolveSceneRouting(
   grants: GrantRecord[],
   workersById: Map<string, WorkerRecord>,
@@ -58,6 +77,7 @@ function resolveSceneRouting(
   defaultWorkerId: string | null;
   exclusiveWorkerId: string | null;
   conflicts: BotRoutingPreview["conflicts"];
+  warnings: BotRoutingPreview["warnings"];
 } {
   const candidates = [...grants]
     .filter((grant) => {
@@ -74,6 +94,7 @@ function resolveSceneRouting(
   const routes: ResolvedCommandRoute[] = [];
   const claimed = new Map<string, string>();
   const conflicts: BotRoutingPreview["conflicts"] = [];
+  const warnings: BotRoutingPreview["warnings"] = [];
   let defaultWorkerId: string | null = exclusiveGrant ? exclusiveGrant.workerId : null;
 
   for (const grant of activeGrants) {
@@ -131,11 +152,31 @@ function resolveSceneRouting(
     }
   }
 
+  // Surface grants that cannot be triggered by any command in this scene (excluding
+  // intentional shadowing by an `exclusive` grant or priority conflicts reported above).
+  for (const grant of activeGrants) {
+    if (grant.inboundMode !== "commands") continue;
+    if (exclusiveGrant && exclusiveGrant.workerId !== grant.workerId) continue;
+    const worker = workersById.get(grant.workerId)!;
+    const hasRoute = routes.some((route) => route.workerId === worker.id);
+    if (!hasRoute) {
+      warnings.push({
+        code: "NO_EFFECTIVE_ROUTES",
+        scene,
+        workerId: worker.id,
+        message: grant.exposeAliases
+          ? "未配置 commandPrefix / namespace 且当前场景无可暴露别名，该 Worker 无法通过指令触发"
+          : "exposeAliases=false 且未配置有效 commandPrefix / namespace，该 Worker 在此场景下没有任何可用路由",
+      });
+    }
+  }
+
   return {
     routes,
     defaultWorkerId,
     exclusiveWorkerId: exclusiveGrant?.workerId ?? null,
     conflicts,
+    warnings,
   };
 }
 
@@ -151,6 +192,7 @@ export function resolveBotRouting(
   const scenesToResolve = sceneFilter ? [sceneFilter] : ALL_SCENES;
   const mergedRoutes = new Map<string, ResolvedCommandRoute>();
   const conflicts: BotRoutingPreview["conflicts"] = [];
+  const warnings: BotRoutingPreview["warnings"] = [];
   let defaultWorkerId: string | null = null;
 
   for (const scene of scenesToResolve) {
@@ -159,6 +201,7 @@ export function resolveBotRouting(
       defaultWorkerId = resolved.defaultWorkerId;
     }
     conflicts.push(...resolved.conflicts);
+    warnings.push(...resolved.warnings);
     for (const route of resolved.routes) {
       const key = `${route.trigger}:${route.workerId}:${route.kind}`;
       const existing = mergedRoutes.get(key);
@@ -187,7 +230,7 @@ export function resolveBotRouting(
     });
   }
 
-  return { routes, defaultWorkerId, conflicts, platformCommands };
+  return { routes, defaultWorkerId, conflicts, warnings, platformCommands };
 }
 
 function splitFirstToken(text: string): { head: string; rest: string } {
@@ -373,8 +416,9 @@ export class GatewayRouter {
           }
           return;
         }
-        // Enforce declared command scene constraints on prefixed commands too.
-        const declared = targetWorker?.manifest?.commands.find((c) => c.name === subName);
+        // Resolve aliases to canonical command names and enforce scene constraints
+        // uniformly on `/ops <name>` and `/ops <alias>`.
+        const declared = findDeclaredCommand(targetWorker?.manifest, subName);
         if (declared && !isCommandAllowedInScene(declared, inbound.scene)) {
           if (inbound.scene === "c2c") {
             await sendDirectText(`指令 ${matched.trigger} ${subName} 不支持在当前场景使用。`);
@@ -383,7 +427,7 @@ export class GatewayRouter {
         }
         const rawArgs = sub.rest;
         command = {
-          name: subName,
+          name: declared ? declared.name : subName,
           args: rawArgs ? rawArgs.split(/\s+/) : [],
           rawArgs,
           matchedRoute: matched.trigger,
@@ -398,13 +442,22 @@ export class GatewayRouter {
       }
     } else if (resolved.defaultWorkerId) {
       targetWorker = workersById.get(resolved.defaultWorkerId) ?? null;
+      const fallbackGrant = targetWorker
+        ? grants.find((g) => g.workerId === targetWorker?.id)
+        : undefined;
       if (lowerHead.startsWith("/")) {
         const parsedName = normalizeCommandToken(lowerHead);
         if (parsedName) {
+          // With exposeAliases=false, declared top-level commands/aliases are only reachable via
+          // commandPrefix; never let the default/exclusive fallback resurrect them.
+          if (fallbackGrant?.exposeAliases === false && findDeclaredCommand(targetWorker?.manifest, parsedName)) {
+            if (inbound.scene === "c2c") {
+              await sendDirectText("未识别的指令。发送 /help 查看当前机器人可用的命令。");
+            }
+            return;
+          }
           // Enforce declared command scene constraints when falling back to a default/exclusive worker.
-          const declared = targetWorker?.manifest?.commands.find(
-            (c) => c.name === parsedName || commandAliasesFor(c).includes(`/${parsedName}`),
-          );
+          const declared = findDeclaredCommand(targetWorker?.manifest, parsedName);
           if (declared && !isCommandAllowedInScene(declared, inbound.scene)) {
             if (inbound.scene === "c2c") {
               await sendDirectText(`指令 /${parsedName} 不支持在当前场景使用。`);
@@ -477,16 +530,32 @@ export class GatewayRouter {
       },
     };
 
+    const canDeliverReplyNow = (): boolean => {
+      const freshBot = this.deps.repo.getBot(bot.id);
+      const freshGrant = this.deps.repo.getGrant(bot.id, targetWorker.id);
+      return Boolean(
+        freshBot && freshBot.enabled &&
+        freshGrant && freshGrant.enabled &&
+        freshGrant.inboundMode !== "disabled" &&
+        freshGrant.allowedScenes.includes(inbound.scene),
+      );
+    };
+
     try {
       const outcome = await this.deps.workerClient.dispatchEvent(targetWorker, envelope);
       if (outcome.action === "ignore") return;
       if (outcome.action === "reply") {
         for (const msg of outcome.messages) {
+          if (!canDeliverReplyNow()) {
+            console.warn(`[gateway] skipping reply for bot "${bot.id}" worker "${targetWorker.id}": grant/scene no longer permitted`);
+            break;
+          }
           await this.deps.replyCoordinator.sendReply(bot, replyPayload, msg);
         }
         return;
       }
       if (outcome.action === "defer" && outcome.pendingNotice) {
+        if (!canDeliverReplyNow()) return;
         this.deps.replyCoordinator.schedulePendingNotice(
           bot,
           replyPayload,

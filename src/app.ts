@@ -59,7 +59,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
   adapters.register(new TelegramAdapter(options.fetchImpl));
 
   const replySigner = new ReplyTokenSigner(options.config.mediaSigningKey);
-  const replyCoordinator = new ReplyCoordinator(adapters, mediaStore, options.config.publicBaseUrl);
+  const replyCoordinator = new ReplyCoordinator(adapters, mediaStore, options.config.publicBaseUrl, repo);
   const workerClient = new WorkerClient({
     timeoutMs: options.config.workerTimeoutMs,
     fetchImpl: options.fetchImpl,

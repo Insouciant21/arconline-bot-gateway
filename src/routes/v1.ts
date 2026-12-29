@@ -1,6 +1,6 @@
 import { Hono, type Context } from "hono";
 import type { AdapterRegistry } from "../adapters/registry.js";
-import { ReplyCoordinator, ReplyLimitExceededError } from "../core/reply-coordinator.js";
+import { ReplyAuthorizationRevokedError, ReplyCoordinator, ReplyLimitExceededError } from "../core/reply-coordinator.js";
 import { sha256Hex, type GatewayRepository, type WorkerRecord } from "../db/repositories.js";
 import { MediaStore, MediaTooLargeError, UnsupportedMediaTypeError } from "../media/store.js";
 import type { ReplyTokenSigner } from "../protocol/signing.js";
@@ -183,6 +183,9 @@ export function createV1Routes(deps: V1RoutesDeps) {
     if (!grant || !grant.enabled) {
       return c.json({ error: "Worker grant for this bot was revoked", code: "GRANT_REVOKED" }, 403);
     }
+    if (!grant.allowedScenes.includes(payload.scene) || grant.inboundMode === "disabled") {
+      return c.json({ error: `Reply scene "${payload.scene}" is no longer permitted by grant`, code: "SCENE_FORBIDDEN" }, 403);
+    }
 
     try {
       const outcome = await withIdempotency(
@@ -205,6 +208,9 @@ export function createV1Routes(deps: V1RoutesDeps) {
     } catch (error) {
       if (error instanceof ReplyLimitExceededError) {
         return c.json({ error: error.message, code: "REPLY_LIMIT_EXCEEDED" }, 429);
+      }
+      if (error instanceof ReplyAuthorizationRevokedError) {
+        return c.json({ error: error.message, code: "SCENE_FORBIDDEN" }, 403);
       }
       const msg = error instanceof Error ? error.message : "Upstream delivery failed";
       return c.json({ error: msg, code: "DELIVERY_FAILED" }, 502);

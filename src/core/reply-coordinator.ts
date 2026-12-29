@@ -1,6 +1,6 @@
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { AdapterSendResult } from "../adapters/types.js";
-import type { BotRecord } from "../db/repositories.js";
+import type { BotRecord, GatewayRepository } from "../db/repositories.js";
 import type { MediaStore } from "../media/store.js";
 import type { OutboundMessage, ReplyTokenPayload } from "../protocol/types.js";
 
@@ -22,6 +22,13 @@ export class ReplyLimitExceededError extends Error {
   }
 }
 
+export class ReplyAuthorizationRevokedError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = "ReplyAuthorizationRevokedError";
+  }
+}
+
 export class ReplyCoordinator {
   private readonly sessions = new Map<string, ReplySession>();
 
@@ -29,6 +36,7 @@ export class ReplyCoordinator {
     private readonly adapters: AdapterRegistry,
     private readonly mediaStore: MediaStore,
     private readonly publicBaseUrl: string | null,
+    private readonly repo?: GatewayRepository,
   ) {}
 
   ensureSession(payload: Pick<ReplyTokenPayload, "sessionId" | "maxMessages" | "exp">): ReplySession {
@@ -109,6 +117,16 @@ export class ReplyCoordinator {
     const run = async (): Promise<{ seq: number; result: AdapterSendResult }> => {
       if (isNotice && session.hasRealReply) {
         return { seq: session.sentCount, result: {} };
+      }
+      if (this.repo) {
+        const freshBot = this.repo.getBot(bot.id);
+        const grant = this.repo.getGrant(bot.id, payload.workerId);
+        if (!freshBot || !freshBot.enabled || !grant || !grant.enabled) {
+          throw new ReplyAuthorizationRevokedError("Grant or bot for this reply is no longer enabled");
+        }
+        if (!grant.allowedScenes.includes(payload.scene) || grant.inboundMode === "disabled") {
+          throw new ReplyAuthorizationRevokedError(`Reply to scene "${payload.scene}" is no longer permitted by grant`);
+        }
       }
       if (session.sentCount >= session.maxMessages) {
         throw new ReplyLimitExceededError(session.maxMessages);
