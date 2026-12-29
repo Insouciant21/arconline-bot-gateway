@@ -312,7 +312,10 @@ export class QqApiClient {
         });
       }
     }
-    if (declaredLength > 0 && received !== declaredLength) {
+    // Note: Node fetch transparently decompresses gzip/br/deflate bodies while `Content-Length` still
+    // carries the COMPRESSED byte length — only compare lengths when the body is unencoded.
+    const contentEncoding = (response.headers.get("content-encoding") || "identity").trim().toLowerCase();
+    if (declaredLength > 0 && contentEncoding === "identity" && received !== declaredLength) {
       throw new PlatformApiError({
         platform: "qq",
         message: `Media URL body length mismatch (expected ${declaredLength}, got ${received} bytes)`,
