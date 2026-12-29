@@ -23,21 +23,27 @@ function shutdown() {
       server.closeIdleConnections();
     }
   };
-  server.close(() => {
+  let idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  let forceTimer: ReturnType<typeof setTimeout> | null = null;
+  const finish = () => {
+    if (idleSweepTimer !== null) clearInterval(idleSweepTimer);
+    if (forceTimer !== null) clearTimeout(forceTimer);
     db.close();
     process.exit(0);
-  });
+  };
+  server.close(finish);
   closeIdle();
-  // Re-sweep once SSE responses finish flushing EOF and transition to idle keep-alive sockets.
-  const idleSweepTimer = setTimeout(closeIdle, 100);
+  // Periodically close keep-alive sockets as SSE EOFs flush and in-flight requests complete.
+  idleSweepTimer = setInterval(closeIdle, 100);
   idleSweepTimer.unref();
-  const forceTimer = setTimeout(() => {
+  // Allow regular in-flight requests (e.g. worker pings) to drain within their configured timeout.
+  const drainTimeoutMs = Math.max(config.workerTimeoutMs + 5_000, 10_000);
+  forceTimer = setTimeout(() => {
     if ("closeAllConnections" in server && typeof server.closeAllConnections === "function") {
       server.closeAllConnections();
     }
-    db.close();
-    process.exit(0);
-  }, 3_000);
+    finish();
+  }, drainTimeoutMs);
   forceTimer.unref();
 }
 

@@ -38,7 +38,7 @@ import {
   type WorkerItem,
 } from "@/lib/api";
 import { applyThemeToRoot, loadThemeSettings, type ThemeSettings } from "@/lib/theme";
-import { startAdminEventStream, type LiveSyncStatus } from "@/lib/live-sync";
+import { broadcastAdminLogout, startAdminEventStream, type LiveSyncStatus } from "@/lib/live-sync";
 
 interface RevealedSecretPayload {
   title: string;
@@ -222,7 +222,7 @@ export function AdminApp() {
         setGrants(snapshot.grants);
 
         const openPreview = routePreviewBotRef.current;
-        if (openPreview && snapshot.reason !== "initial") {
+        if (openPreview) {
           const matchedBot = snapshot.bots.find((b) => b.id === openPreview.id);
           if (!matchedBot) {
             setRoutePreviewBot(null);
@@ -289,6 +289,7 @@ export function AdminApp() {
       const res = await apiFetch<{ ok: boolean; redirectTo?: string }>("/admin/logout", {
         method: "POST",
       });
+      broadcastAdminLogout();
       if (res.redirectTo) {
         window.location.assign(res.redirectTo);
         return;
@@ -384,13 +385,16 @@ export function AdminApp() {
   }
 
   async function handleToggleBot(bot: BotItem, enabled: boolean) {
+    const stampBefore = sseStampRef.current;
     setBusyKey(`toggle-bot:${bot.id}`);
     try {
       await apiFetch(`/admin/bots/${encodeURIComponent(bot.id)}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled }),
       });
-      setBots((prev) => prev.map((b) => (b.id === bot.id ? { ...b, enabled } : b)));
+      if (sseStampRef.current === stampBefore) {
+        setBots((prev) => prev.map((b) => (b.id === bot.id ? { ...b, enabled } : b)));
+      }
       notify(`已${enabled ? "启用" : "停用"} Bot「${bot.id}」`);
     } catch (error) {
       notify(error instanceof Error ? error.message : "更新状态失败", 4000);
@@ -523,13 +527,16 @@ export function AdminApp() {
   }
 
   async function handleToggleWorker(worker: WorkerItem, enabled: boolean) {
+    const stampBefore = sseStampRef.current;
     setBusyKey(`toggle-worker:${worker.id}`);
     try {
       await apiFetch(`/admin/workers/${encodeURIComponent(worker.id)}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled }),
       });
-      setWorkers((prev) => prev.map((w) => (w.id === worker.id ? { ...w, enabled } : w)));
+      if (sseStampRef.current === stampBefore) {
+        setWorkers((prev) => prev.map((w) => (w.id === worker.id ? { ...w, enabled } : w)));
+      }
       notify(`已${enabled ? "启用" : "停用"} Worker「${worker.name}」`);
     } catch (error) {
       notify(error instanceof Error ? error.message : "更新状态失败", 4000);
@@ -666,6 +673,7 @@ export function AdminApp() {
   }
 
   async function handleToggleGrant(grant: GrantItem, enabled: boolean) {
+    const stampBefore = sseStampRef.current;
     const key = `${grant.botId}:${grant.workerId}`;
     setBusyKey(`toggle-grant:${key}`);
     try {
@@ -685,9 +693,11 @@ export function AdminApp() {
           }),
         },
       );
-      setGrants((prev) =>
-        prev.map((g) => (g.botId === grant.botId && g.workerId === grant.workerId ? { ...g, enabled } : g)),
-      );
+      if (sseStampRef.current === stampBefore) {
+        setGrants((prev) =>
+          prev.map((g) => (g.botId === grant.botId && g.workerId === grant.workerId ? { ...g, enabled } : g)),
+        );
+      }
       notify(`已${enabled ? "启用" : "停用"}连线 ${grant.botId} ↔ ${grant.workerId}`);
     } catch (error) {
       notify(error instanceof Error ? error.message : "更新失败", 4000);

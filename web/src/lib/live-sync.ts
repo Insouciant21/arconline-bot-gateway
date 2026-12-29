@@ -22,9 +22,22 @@ export interface LiveStreamHandlers {
   onAccessForbidden: () => void;
 }
 
+const CHANNEL_NAME = "gw-admin-live-sync-v1";
+const LEADER_LOCK_NAME = "gw-admin-live-sync-leader-v1";
+const CONNECT_WATCHDOG_MS = 20_000;
 const STREAM_WATCHDOG_MS = 65_000;
 const BASE_RETRY_MS = 1_500;
 const MAX_RETRY_MS = 30_000;
+
+type SyncBroadcastMessage =
+  | { type: "hello" }
+  | { type: "state"; status: LiveSyncStatus; snapshot: LiveSnapshotPayload | null }
+  | { type: "status"; status: LiveSyncStatus }
+  | { type: "snapshot"; snapshot: LiveSnapshotPayload }
+  | { type: "unauthorized"; loginUrl: string | null }
+  | { type: "access-forbidden" }
+  | { type: "nudge-reconnect"; abortStalledHeaders?: boolean }
+  | { type: "logout" };
 
 function parseFieldValue(line: string, colonIndex: number): string {
   const raw = line.slice(colonIndex + 1);
@@ -38,14 +51,50 @@ function parseRetryAfterMs(header: string | null): number | null {
   return Math.min(MAX_RETRY_MS, Math.max(1_000, Math.round(seconds * 1_000)));
 }
 
+export function broadcastAdminLogout(): void {
+  if (typeof BroadcastChannel !== "function") return;
+  try {
+    const ch = new BroadcastChannel(CHANNEL_NAME);
+    ch.postMessage({ type: "logout" } satisfies SyncBroadcastMessage);
+    ch.close();
+  } catch {
+    // Ignore BroadcastChannel errors in restricted contexts.
+  }
+}
+
 export function startAdminEventStream(handlers: LiveStreamHandlers): () => void {
   let stopped = false;
+  let isLeader = false;
   let connected = false;
   let connecting = false;
+  let awaitingHeaders = false;
+  let immediateRetry = false;
   let retryAttempt = 0;
   let retryTimer: number | null = null;
   let watchdogTimer: number | null = null;
   let activeController: AbortController | null = null;
+
+  let latestStatus: LiveSyncStatus = "connecting";
+  let latestSnapshot: LiveSnapshotPayload | null = null;
+  let hasReceivedLiveSnapshot = false;
+
+  const supportsSharedLeader =
+    typeof BroadcastChannel === "function" &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.locks?.request === "function";
+
+  let channel: BroadcastChannel | null = null;
+  const lockAbort = new AbortController();
+  let releaseLeader: (() => void) | null = null;
+
+  const post = (msg: SyncBroadcastMessage) => {
+    if (!channel) return;
+    try {
+      channel.postMessage(msg);
+    } catch {
+      // Ignore closed channel races during teardown.
+    }
+  };
 
   const clearRetryTimer = () => {
     if (retryTimer !== null) {
@@ -61,21 +110,67 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
     }
   };
 
-  const bumpWatchdog = (controller: AbortController) => {
+  const armWatchdog = (controller: AbortController, timeoutMs: number) => {
     clearWatchdog();
     watchdogTimer = window.setTimeout(() => {
       if (!stopped && activeController === controller) {
         controller.abort();
       }
-    }, STREAM_WATCHDOG_MS);
+    }, timeoutMs);
+  };
+
+  const emitStatus = (status: LiveSyncStatus, broadcast = true) => {
+    if (stopped) return;
+    latestStatus = status;
+    handlers.onStatusChange(status);
+    if (broadcast && isLeader) {
+      post({ type: "status", status });
+    }
+  };
+
+  const emitSnapshot = (snapshot: LiveSnapshotPayload, broadcast = true) => {
+    if (stopped) return;
+    hasReceivedLiveSnapshot = true;
+    latestSnapshot = snapshot;
+    handlers.onSnapshot(snapshot);
+    if (broadcast && isLeader) {
+      post({ type: "snapshot", snapshot });
+    }
+  };
+
+  const haltAndRelease = () => {
+    stopped = true;
+    clearRetryTimer();
+    clearWatchdog();
+    lockAbort.abort();
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+    if (releaseLeader) {
+      const fn = releaseLeader;
+      releaseLeader = null;
+      fn();
+    }
+    window.removeEventListener("online", onOnline);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    if (channel) {
+      try {
+        channel.close();
+      } catch {
+        // Ignore close errors.
+      }
+      channel = null;
+    }
   };
 
   const scheduleReconnect = (delayOverrideMs?: number | null) => {
-    if (stopped || retryTimer !== null) return;
-    handlers.onStatusChange("reconnecting");
+    if (stopped || !isLeader || retryTimer !== null) return;
+    if (!supportsSharedLeader && document.hidden) return;
+    emitStatus("reconnecting");
     const exponential = Math.min(MAX_RETRY_MS, Math.round(BASE_RETRY_MS * Math.pow(1.8, Math.min(retryAttempt, 6))));
     const jitter = Math.floor(Math.random() * 350);
-    const delay = delayOverrideMs ?? exponential + jitter;
+    const delay = delayOverrideMs !== undefined && delayOverrideMs !== null ? delayOverrideMs : exponential + jitter;
     retryAttempt += 1;
     retryTimer = window.setTimeout(() => {
       retryTimer = null;
@@ -84,14 +179,20 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
   };
 
   const connect = async () => {
-    if (stopped || connecting || connected) return;
+    if (stopped || !isLeader || connecting || connected) return;
+    if (!supportsSharedLeader && document.hidden) return;
     clearRetryTimer();
     connecting = true;
-    handlers.onStatusChange(retryAttempt === 0 ? "connecting" : "reconnecting");
+    awaitingHeaders = true;
+    immediateRetry = false;
+    emitStatus(retryAttempt === 0 ? "connecting" : "reconnecting");
 
     const controller = new AbortController();
     activeController = controller;
     let customRetryMs: number | null = null;
+
+    // Cover both initial response-header stalls and idle mid-stream disconnects.
+    armWatchdog(controller, CONNECT_WATCHDOG_MS);
 
     try {
       const response = await fetch("/admin/events", {
@@ -106,10 +207,12 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
         signal: controller.signal,
       });
 
+      awaitingHeaders = false;
       if (stopped) return;
 
       if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-        stopped = true;
+        post({ type: "unauthorized", loginUrl: null });
+        haltAndRelease();
         handlers.onUnauthorized(null);
         return;
       }
@@ -117,8 +220,10 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
       if (response.status === 401) {
         const data = (await response.json().catch(() => ({}))) as { loginUrl?: unknown };
         if (stopped) return;
-        stopped = true;
-        handlers.onUnauthorized(safeAccessRedirectUrl(data.loginUrl));
+        const loginUrl = safeAccessRedirectUrl(data.loginUrl);
+        post({ type: "unauthorized", loginUrl });
+        haltAndRelease();
+        handlers.onUnauthorized(loginUrl);
         return;
       }
 
@@ -126,7 +231,8 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
         const data = (await response.json().catch(() => ({}))) as { code?: unknown };
         if (stopped) return;
         if (data.code === "ACCESS_FORBIDDEN") {
-          stopped = true;
+          post({ type: "access-forbidden" });
+          haltAndRelease();
           handlers.onAccessForbidden();
           return;
         }
@@ -146,8 +252,8 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
       connecting = false;
       connected = true;
       retryAttempt = 0;
-      handlers.onStatusChange("live");
-      bumpWatchdog(controller);
+      emitStatus("live");
+      armWatchdog(controller, STREAM_WATCHDOG_MS);
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -173,7 +279,7 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
               Array.isArray(parsed.workers) &&
               Array.isArray(parsed.grants)
             ) {
-              handlers.onSnapshot({
+              emitSnapshot({
                 version: typeof parsed.version === "number" ? parsed.version : 0,
                 reason: typeof parsed.reason === "string" ? parsed.reason : "snapshot",
                 bots: parsed.bots,
@@ -194,7 +300,7 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
           return;
         }
         if (line.startsWith(":")) {
-          // Heartbeat comment; keep-alive already bumped watchdog.
+          // Heartbeat comment; keep-alive already reset watchdog.
           return;
         }
         const colonIdx = line.indexOf(":");
@@ -210,7 +316,7 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
       while (!stopped) {
         const { done, value } = await reader.read();
         if (done) break;
-        bumpWatchdog(controller);
+        armWatchdog(controller, STREAM_WATCHDOG_MS);
         buffer += decoder.decode(value, { stream: true });
         let newlineIdx = buffer.indexOf("\n");
         while (newlineIdx !== -1) {
@@ -237,41 +343,134 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
       if (activeController === controller) {
         activeController = null;
       }
+      awaitingHeaders = false;
       connecting = false;
       connected = false;
     }
 
-    if (!stopped) {
-      scheduleReconnect(customRetryMs);
+    if (!stopped && isLeader) {
+      if (immediateRetry) {
+        immediateRetry = false;
+        retryAttempt = 0;
+        scheduleReconnect(0);
+      } else {
+        scheduleReconnect(customRetryMs);
+      }
     }
   };
 
-  const reconnectNow = () => {
-    if (stopped || connected || connecting) return;
+  const reconnectNow = (abortStalledHeaders = false) => {
+    if (stopped) return;
+    if (!isLeader) {
+      if (abortStalledHeaders || latestStatus !== "live") {
+        post({ type: "nudge-reconnect", abortStalledHeaders });
+      }
+      return;
+    }
+    if (abortStalledHeaders && awaitingHeaders && activeController) {
+      immediateRetry = true;
+      activeController.abort();
+      return;
+    }
+    if (connected || connecting) return;
     clearRetryTimer();
     retryAttempt = 0;
     void connect();
   };
 
+  const onOnline = () => {
+    reconnectNow(true);
+  };
+
   const onVisibilityChange = () => {
-    if (!document.hidden) {
-      reconnectNow();
+    if (document.hidden) {
+      // Fallback for browsers without shared leader locks: pause background streams so
+      // inactive tabs never hold HTTP/1.1 connection slots open.
+      if (!supportsSharedLeader) {
+        clearRetryTimer();
+        clearWatchdog();
+        if (activeController) {
+          activeController.abort();
+          activeController = null;
+        }
+      }
+      return;
     }
+    reconnectNow(false);
   };
 
-  window.addEventListener("online", reconnectNow);
+  window.addEventListener("online", onOnline);
   document.addEventListener("visibilitychange", onVisibilityChange);
-  void connect();
 
-  return () => {
-    stopped = true;
-    clearRetryTimer();
-    clearWatchdog();
-    window.removeEventListener("online", reconnectNow);
-    document.removeEventListener("visibilitychange", onVisibilityChange);
-    if (activeController) {
-      activeController.abort();
-      activeController = null;
-    }
-  };
+  if (supportsSharedLeader) {
+    channel = new BroadcastChannel(CHANNEL_NAME);
+    channel.onmessage = (event: MessageEvent<SyncBroadcastMessage>) => {
+      if (stopped) return;
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+      switch (msg.type) {
+        case "hello":
+          if (isLeader) {
+            post({ type: "state", status: latestStatus, snapshot: latestSnapshot });
+          }
+          break;
+        case "state":
+          if (!isLeader) {
+            emitStatus(msg.status, false);
+            if (msg.snapshot && !hasReceivedLiveSnapshot) {
+              emitSnapshot(msg.snapshot, false);
+            }
+          }
+          break;
+        case "status":
+          if (!isLeader) {
+            emitStatus(msg.status, false);
+          }
+          break;
+        case "snapshot":
+          if (!isLeader) {
+            emitSnapshot(msg.snapshot, false);
+          }
+          break;
+        case "unauthorized":
+          haltAndRelease();
+          handlers.onUnauthorized(msg.loginUrl);
+          break;
+        case "access-forbidden":
+          haltAndRelease();
+          handlers.onAccessForbidden();
+          break;
+        case "logout":
+          haltAndRelease();
+          handlers.onUnauthorized(null);
+          break;
+        case "nudge-reconnect":
+          if (isLeader) {
+            reconnectNow(Boolean(msg.abortStalledHeaders));
+          }
+          break;
+      }
+    };
+
+    post({ type: "hello" });
+
+    void navigator.locks
+      .request(LEADER_LOCK_NAME, { signal: lockAbort.signal }, async () => {
+        if (stopped) return;
+        isLeader = true;
+        const hold = new Promise<void>((resolve) => {
+          releaseLeader = resolve;
+        });
+        void connect();
+        await hold;
+      })
+      .catch(() => {
+        // Lock acquisition aborted on unmount/logout; ignore.
+      });
+  } else {
+    isLeader = true;
+    void connect();
+  }
+
+  return haltAndRelease;
 }

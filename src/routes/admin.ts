@@ -48,8 +48,8 @@ function formatSseSnapshot(event: AdminSnapshotEvent): Uint8Array {
 
 type AdminAuthState =
   | { kind: "bearer" }
-  | { kind: "session"; tokenHash: string }
-  | { kind: "access"; expiresAtMs: number };
+  | { kind: "session"; tokenHash: string; sessionKey: string }
+  | { kind: "access"; expiresAtMs: number; sessionKey: string };
 
 type AdminVariables = {
   adminAuth?: AdminAuthState;
@@ -274,7 +274,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     if (c.req.method !== "GET" && c.req.method !== "HEAD" && !hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
       return c.json({ error: "Invalid origin" }, 403);
     }
-    c.set("adminAuth", { kind: "access", expiresAtMs: check.expiresAtMs });
+    c.set("adminAuth", { kind: "access", expiresAtMs: check.expiresAtMs, sessionKey: check.sessionKey });
     await next();
   };
   router.use("/admin/*", accessGuard);
@@ -360,11 +360,17 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     if (!hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
       return c.json({ error: "Invalid origin" }, 403);
     }
+    if (deps.access) {
+      const auth = c.get("adminAuth");
+      if (auth?.kind === "access") {
+        deps.adminEvents.revokeSession(auth.sessionKey, auth.expiresAtMs);
+      }
+    }
     const cookieToken = parseCookie(c.req.header("cookie"), SESSION_COOKIE);
     if (cookieToken && /^[a-f0-9]{64}$/.test(cookieToken)) {
       const tokenHash = sha256Hex(cookieToken);
       deps.repo.deleteAdminSession(tokenHash);
-      deps.adminEvents.closeSession(tokenHash);
+      deps.adminEvents.closeSession(`session:${tokenHash}`);
     }
     const secure = isHttpsRequest(c.req.raw, deps.publicBaseUrl);
     const headers = new Headers({
@@ -400,7 +406,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       if (c.req.method !== "GET" && c.req.method !== "HEAD" && !hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
         return c.json({ error: "Invalid origin" }, 403);
       }
-      c.set("adminAuth", { kind: "session", tokenHash });
+      c.set("adminAuth", { kind: "session", tokenHash, sessionKey: `session:${tokenHash}` });
     }
     await next();
   });
@@ -426,7 +432,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
           return deps.repo.hasValidAdminSession(auth.tokenHash);
         }
         if (auth.kind === "access") {
-          return Date.now() < auth.expiresAtMs;
+          return Date.now() < auth.expiresAtMs && !deps.adminEvents.isSessionRevoked(auth.sessionKey);
         }
         return true;
       } catch {
@@ -434,6 +440,13 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       }
     };
     if (!isStillAuthorized()) {
+      if (deps.access) {
+        const loginUrl = accessLoginUrl(deps.access, c.req.raw, deps.publicBaseUrl);
+        return Response.json(
+          { error: "Unauthorized", code: "AUTH_REQUIRED", loginUrl },
+          { status: 401, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+        );
+      }
       return c.json({ error: "Unauthorized" }, 401);
     }
 
@@ -490,7 +503,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     });
 
     unsubscribe = deps.adminEvents.subscribe({
-      ...(auth.kind === "session" ? { sessionTokenHash: auth.tokenHash } : {}),
+      ...(auth.kind !== "bearer" ? { sessionKey: auth.sessionKey } : {}),
       send: (event) => enqueueBytes(formatSseSnapshot(event)),
       close: cleanup,
     });

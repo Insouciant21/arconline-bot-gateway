@@ -376,7 +376,7 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
     }
   });
 
-  it("authenticates /admin/events via Access JWT, streams snapshots, and blocks disallowed emails", async () => {
+  it("authenticates /admin/events via Access JWT, streams snapshots, blocks disallowed emails, and revokes on logout", async () => {
     const { app, db, repo, adminEvents, dispose } = createGatewayApp({
       config: accessConfig(),
       accessJwks: localJwks,
@@ -389,26 +389,76 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
       expect(denied.status).toBe(403);
       expect((await denied.json() as { code: string }).code).toBe("ACCESS_FORBIDDEN");
 
-      const jwt = await makeToken();
-      const streamRes = await app.request("http://localhost/admin/events", {
-        headers: { cookie: `CF_Authorization=${jwt}` },
-      });
-      expect(streamRes.status).toBe(200);
-      expect(streamRes.headers.get("content-type")).toContain("text/event-stream");
-      expect(adminEvents.clientCount).toBe(1);
+      const jwtA = await makeToken({ sub: "user-a", jti: "sess-a" });
+      const jwtB = await makeToken({ sub: "user-a", jti: "sess-b" });
 
-      const reader = streamRes.body!.getReader();
+      const streamA = await app.request("http://localhost/admin/events", {
+        headers: { cookie: `CF_Authorization=${jwtA}` },
+      });
+      expect(streamA.status).toBe(200);
+      expect(streamA.headers.get("content-type")).toContain("text/event-stream");
+
+      const streamB = await app.request("http://localhost/admin/events", {
+        headers: { cookie: `CF_Authorization=${jwtB}` },
+      });
+      expect(streamB.status).toBe(200);
+      expect(adminEvents.clientCount).toBe(2);
+
+      const readerA = streamA.body!.getReader();
+      const readerB = streamB.body!.getReader();
       const decoder = new TextDecoder();
-      const first = decoder.decode((await reader.read()).value);
-      expect(first).toContain("event: snapshot");
-      expect(first).toContain('"reason":"initial"');
+      const firstA = decoder.decode((await readerA.read()).value);
+      expect(firstA).toContain("event: snapshot");
+      expect(firstA).toContain('"reason":"initial"');
+      const firstB = decoder.decode((await readerB.read()).value);
+      expect(firstB).toContain('"reason":"initial"');
 
       repo.createWorker({ id: "access-wrk", name: "Access Worker" });
-      const second = decoder.decode((await reader.read()).value);
-      expect(second).toContain('"reason":"workers"');
-      expect(second).toContain('"access-wrk"');
+      const secondA = decoder.decode((await readerA.read()).value);
+      expect(secondA).toContain('"reason":"workers"');
+      expect(secondA).toContain('"access-wrk"');
+      const secondB = decoder.decode((await readerB.read()).value);
+      expect(secondB).toContain('"access-wrk"');
 
-      await reader.cancel();
+      // Logging out session A immediately closes A's stream and rejects reconnects for A,
+      // while leaving session B unaffected.
+      const logoutA = await app.request("http://localhost/admin/logout", {
+        method: "POST",
+        headers: { cookie: `CF_Authorization=${jwtA}`, origin: "https://bot-gw.example" },
+      });
+      expect(logoutA.status).toBe(200);
+      expect(adminEvents.clientCount).toBe(1);
+
+      repo.createWorker({ id: "after-logout-wrk", name: "After Logout" });
+
+      // Session A stream must reach EOF without receiving the post-logout worker snapshot.
+      let receivedPostLogout = false;
+      let endedA = false;
+      for (let i = 0; i < 10; i++) {
+        const chunk = await readerA.read();
+        if (chunk.done) {
+          endedA = true;
+          break;
+        }
+        if (decoder.decode(chunk.value).includes("after-logout-wrk")) {
+          receivedPostLogout = true;
+        }
+      }
+      expect(endedA).toBe(true);
+      expect(receivedPostLogout).toBe(false);
+
+      // Reconnecting with the logged-out Access JWT is rejected with 401 AUTH_REQUIRED.
+      const reconnectA = await app.request("http://localhost/admin/events", {
+        headers: { cookie: `CF_Authorization=${jwtA}` },
+      });
+      expect(reconnectA.status).toBe(401);
+      expect((await reconnectA.json() as { code: string }).code).toBe("AUTH_REQUIRED");
+
+      // Session B still receives live updates cleanly.
+      const thirdB = decoder.decode((await readerB.read()).value);
+      expect(thirdB).toContain("after-logout-wrk");
+
+      await readerB.cancel();
       expect(adminEvents.clientCount).toBe(0);
     } finally {
       dispose();

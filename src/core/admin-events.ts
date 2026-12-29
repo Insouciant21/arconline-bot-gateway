@@ -14,7 +14,7 @@ export interface AdminSnapshotEvent {
 
 interface AdminStreamClient {
   id: number;
-  sessionTokenHash?: string;
+  sessionKey?: string;
   send: (event: AdminSnapshotEvent) => void;
   close: () => void;
 }
@@ -23,8 +23,11 @@ export interface AdminEventHubOptions {
   maxClients?: number;
 }
 
+const MAX_REVOKED_SESSIONS = 1_000;
+
 export class AdminEventHub {
   private readonly clients = new Set<AdminStreamClient>();
+  private readonly revokedSessions = new Map<string, number>();
   private readonly maxClients: number;
   private version = 0;
   private nextClientId = 1;
@@ -60,7 +63,7 @@ export class AdminEventHub {
   }
 
   subscribe(opts: {
-    sessionTokenHash?: string;
+    sessionKey?: string;
     send: (event: AdminSnapshotEvent) => void;
     close: () => void;
   }): (() => void) | null {
@@ -69,7 +72,7 @@ export class AdminEventHub {
     }
     const client: AdminStreamClient = {
       id: this.nextClientId++,
-      ...(opts.sessionTokenHash ? { sessionTokenHash: opts.sessionTokenHash } : {}),
+      ...(opts.sessionKey ? { sessionKey: opts.sessionKey } : {}),
       send: opts.send,
       close: opts.close,
     };
@@ -98,9 +101,9 @@ export class AdminEventHub {
     }
   }
 
-  closeSession(sessionTokenHash: string): void {
+  closeSession(sessionKey: string): void {
     for (const client of Array.from(this.clients)) {
-      if (client.sessionTokenHash === sessionTokenHash) {
+      if (client.sessionKey === sessionKey) {
         this.clients.delete(client);
         try {
           client.close();
@@ -109,6 +112,31 @@ export class AdminEventHub {
         }
       }
     }
+  }
+
+  revokeSession(sessionKey: string, expiresAtMs: number, now = Date.now()): void {
+    this.closeSession(sessionKey);
+    for (const [key, exp] of this.revokedSessions) {
+      if (exp <= now) this.revokedSessions.delete(key);
+    }
+    if (expiresAtMs > now) {
+      while (this.revokedSessions.size >= MAX_REVOKED_SESSIONS) {
+        const oldest = this.revokedSessions.keys().next().value;
+        if (!oldest) break;
+        this.revokedSessions.delete(oldest);
+      }
+      this.revokedSessions.set(sessionKey, expiresAtMs);
+    }
+  }
+
+  isSessionRevoked(sessionKey: string, now = Date.now()): boolean {
+    const exp = this.revokedSessions.get(sessionKey);
+    if (exp === undefined) return false;
+    if (exp <= now) {
+      this.revokedSessions.delete(sessionKey);
+      return false;
+    }
+    return true;
   }
 
   dispose(): void {
@@ -121,5 +149,6 @@ export class AdminEventHub {
         // Ignore close failures.
       }
     }
+    this.revokedSessions.clear();
   }
 }

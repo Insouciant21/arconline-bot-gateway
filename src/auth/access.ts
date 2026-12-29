@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   createRemoteJWKSet,
   errors as joseErrors,
@@ -114,7 +115,7 @@ export async function verifyAccessJwt(token: string, config: AccessConfig, jwks?
 export type AccessCheckResult = "ok" | "unauthenticated" | "email-denied" | "unavailable";
 
 export type AccessCheckDetail =
-  | { status: "ok"; expiresAtMs: number }
+  | { status: "ok"; expiresAtMs: number; sessionKey: string }
   | { status: "unauthenticated" | "email-denied" | "unavailable" };
 
 /**
@@ -142,7 +143,8 @@ export async function checkAccessDetail(
   try {
     const payload = await verifyAccessJwt(token, config, jwks);
     const expiresAtMs = typeof payload.exp === "number" ? payload.exp * 1000 : Date.now();
-    return { status: "ok", expiresAtMs };
+    const sessionKey = `access:${createHash("sha256").update(token, "utf8").digest("hex")}`;
+    return { status: "ok", expiresAtMs, sessionKey };
   } catch (error) {
     if (error instanceof AccessEmailDeniedError) return { status: "email-denied" };
     if (isJwksAvailabilityError(error)) return { status: "unavailable" };
