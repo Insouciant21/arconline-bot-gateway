@@ -45,81 +45,111 @@ export function OverviewView({
   const unboundBots = bots.filter((b) => !grants.some((g) => g.botId === b.id && g.enabled));
   const unboundWorkers = workers.filter((w) => !grants.some((g) => g.workerId === w.id && g.enabled));
 
+  const parsedOrigin = React.useMemo(() => {
+    if (!publicBaseUrl) return null;
+    try {
+      const u = new URL(publicBaseUrl);
+      const pathSuffix = u.pathname && u.pathname !== "/" ? u.pathname : "";
+      return {
+        scheme: u.protocol.replace(":", "").toUpperCase(),
+        host: `${u.host}${pathSuffix}`,
+      };
+    } catch {
+      return { scheme: "ORIGIN", host: publicBaseUrl };
+    }
+  }, [publicBaseUrl]);
+
   return (
     <>
       {/* Expressive Bento KPI Grid */}
       <section className="gw-bento-kpi" aria-label="核心指标">
         <button type="button" className="gw-kpi-card" onClick={() => onSelectTab("bots")}>
-          <div className="gw-kpi-head">
+          <div className="gw-kpi-top">
             <span className="gw-kpi-label">BOTS</span>
+            <M3eIcon className="gw-kpi-cue" variant="rounded" name="chevron_right" />
+          </div>
+          <div className="gw-kpi-main">
+            <div className="gw-kpi-value">{bots.length}</div>
             <M3eShape className="gw-kpi-shape primary" name="4-leaf-clover">
               <span className="gw-shape-inner">
                 <M3eIcon variant="rounded" name="smart_toy" filled />
               </span>
             </M3eShape>
           </div>
-          <div className="gw-kpi-value">{bots.length}</div>
           <div className="gw-kpi-meta">
-            <span>{enabledBots} 启用</span>
-            <span>·</span>
-            <span>QQ {bots.filter((b) => b.platform === "qq").length} / TG {bots.filter((b) => b.platform === "telegram").length}</span>
+            <span className={`gw-kpi-badge ${enabledBots > 0 ? "on" : "off"}`}>{enabledBots} 启用</span>
+            <span>QQ {bots.filter((b) => b.platform === "qq").length} · TG {bots.filter((b) => b.platform === "telegram").length}</span>
           </div>
         </button>
 
         <button type="button" className="gw-kpi-card" onClick={() => onSelectTab("workers")}>
-          <div className="gw-kpi-head">
+          <div className="gw-kpi-top">
             <span className="gw-kpi-label">WORKERS</span>
+            <M3eIcon className="gw-kpi-cue" variant="rounded" name="chevron_right" />
+          </div>
+          <div className="gw-kpi-main">
+            <div className="gw-kpi-value">{workers.length}</div>
             <M3eShape className="gw-kpi-shape secondary" name="9-sided-cookie">
               <span className="gw-shape-inner">
                 <M3eIcon variant="rounded" name="dns" filled />
               </span>
             </M3eShape>
           </div>
-          <div className="gw-kpi-value">{workers.length}</div>
           <div className="gw-kpi-meta">
-            <span>{enabledWorkers} 启用</span>
-            <span>·</span>
+            <span className={`gw-kpi-badge ${enabledWorkers > 0 ? "on" : "off"}`}>{enabledWorkers} 启用</span>
             <span>{workers.filter((w) => Boolean(w.endpointUrl)).length} 交互式</span>
           </div>
         </button>
 
         <button type="button" className="gw-kpi-card" onClick={() => onSelectTab("grants")}>
-          <div className="gw-kpi-head">
+          <div className="gw-kpi-top">
             <span className="gw-kpi-label">GRANTS</span>
+            <M3eIcon className="gw-kpi-cue" variant="rounded" name="chevron_right" />
+          </div>
+          <div className="gw-kpi-main">
+            <div className="gw-kpi-value">{grants.length}</div>
             <M3eShape className="gw-kpi-shape tertiary" name="soft-burst">
               <span className="gw-shape-inner">
                 <M3eIcon variant="rounded" name="hub" filled />
               </span>
             </M3eShape>
           </div>
-          <div className="gw-kpi-value">{grants.length}</div>
           <div className="gw-kpi-meta">
-            <span>{activeGrants} 生效</span>
-            <span>·</span>
-            <span>{proactiveGrants} 允许推送</span>
+            <span className={`gw-kpi-badge ${activeGrants > 0 ? "on" : "off"}`}>{activeGrants} 生效</span>
+            <span>{proactiveGrants} 可推送</span>
           </div>
         </button>
 
         <button
           type="button"
-          className="gw-kpi-card"
+          className="gw-kpi-card gw-kpi-card-origin"
           onClick={() => {
             if (publicBaseUrl) void copyToClipboard(publicBaseUrl, "已复制 PUBLIC_BASE_URL");
           }}
         >
-          <div className="gw-kpi-head">
+          <div className="gw-kpi-top">
             <span className="gw-kpi-label">PUBLIC ORIGIN</span>
-            <M3eShape className="gw-kpi-shape surface" name="arch">
+            <M3eIcon className="gw-kpi-cue" variant="rounded" name="content_copy" />
+          </div>
+          <div className="gw-kpi-main">
+            <div className="gw-kpi-origin-host" title={publicBaseUrl ?? undefined}>
+              {parsedOrigin ? parsedOrigin.host : "未配置"}
+            </div>
+            <M3eShape className="gw-kpi-shape origin" name="arch">
               <span className="gw-shape-inner">
                 <M3eIcon variant="rounded" name="public" />
               </span>
             </M3eShape>
           </div>
-          <div className="gw-kpi-value origin" title={publicBaseUrl ?? undefined}>
-            {publicBaseUrl || "未配置 PUBLIC_BASE_URL"}
-          </div>
           <div className="gw-kpi-meta">
-            <span>{publicBaseUrl ? "点击复制" : "未配置"}</span>
+            {parsedOrigin ? (
+              <>
+                <span className="gw-kpi-badge on">{parsedOrigin.scheme}</span>
+                <span>点击复制</span>
+              </>
+            ) : (
+              <span className="gw-kpi-badge warn">待配置</span>
+            )}
           </div>
         </button>
       </section>

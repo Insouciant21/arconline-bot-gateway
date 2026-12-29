@@ -4,7 +4,7 @@
    ========================================================================== */
 
 :root {
-  --gw-font-sans: "Roboto Flex", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --gw-font-sans: "Google Sans Flex", "Noto Sans SC", system-ui, -apple-system, sans-serif;
   --gw-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Harmonized semantic tones for status pills (adapt to light/dark automatically) */
@@ -33,7 +33,15 @@
   box-sizing: border-box;
 }
 
-html,
+html {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  font-family: var(--gw-font-sans);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
 body {
   margin: 0;
   padding: 0;
@@ -43,6 +51,10 @@ body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
+}
+
+m3e-heading[emphasized] {
+  font-variation-settings: "ROND" 50;
 }
 
 m3e-theme {
@@ -491,8 +503,8 @@ samp,
 
 .gw-bento-kpi {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.35fr);
+  gap: 14px;
 }
 
 .gw-kpi-card {
@@ -500,47 +512,74 @@ samp,
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 16px;
-  padding: 20px;
-  border-radius: var(--gw-radius-xl);
-  background: var(--md-sys-color-surface-container-low);
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 45%, transparent);
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 26px;
+  background: var(--md-sys-color-surface-container);
+  border: 0;
   cursor: pointer;
-  transition: transform var(--gw-spring-fast), background-color var(--gw-effects-fast), border-color var(--gw-effects-fast);
+  transition:
+    transform var(--gw-spring-fast),
+    border-radius var(--gw-spring-fast),
+    background-color var(--gw-effects-fast);
   text-align: left;
   color: inherit;
-  font: inherit;
+  font-family: var(--gw-font-sans);
 }
 
 .gw-kpi-card:hover {
   transform: translateY(-2px);
-  background: var(--md-sys-color-surface-container);
-  border-color: color-mix(in srgb, var(--md-sys-color-primary) 40%, transparent);
+  background: var(--md-sys-color-surface-container-high);
+}
+
+.gw-kpi-card:hover .gw-kpi-cue {
+  opacity: 0.9;
+  transform: translateX(2px);
 }
 
 .gw-kpi-card:active {
   transform: scale(0.985);
+  border-radius: 20px;
 }
 
-.gw-kpi-head {
+.gw-kpi-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
 }
 
 .gw-kpi-label {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
   color: var(--md-sys-color-on-surface-variant);
+}
+
+.gw-kpi-cue {
+  --m3e-icon-size: 16px;
+  color: var(--md-sys-color-on-surface-variant);
+  opacity: 0.45;
+  transition: opacity var(--gw-effects-fast), transform var(--gw-spring-fast);
+}
+
+.gw-kpi-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
 }
 
 .gw-kpi-shape {
   flex: none;
   display: grid;
   place-items: center;
-  --m3e-shape-size: 46px;
+  --m3e-shape-size: 50px;
+}
+
+.gw-kpi-shape .gw-shape-inner m3e-icon {
+  --m3e-icon-size: 24px;
 }
 
 .gw-kpi-shape.primary {
@@ -558,38 +597,67 @@ samp,
   color: var(--md-sys-color-on-tertiary-container);
 }
 
-.gw-kpi-shape.surface {
-  --m3e-shape-container-color: var(--md-sys-color-surface-container-highest);
+.gw-kpi-shape.origin {
+  --m3e-shape-container-color: color-mix(in srgb, var(--md-sys-color-primary-container) 72%, var(--md-sys-color-surface));
   color: var(--md-sys-color-primary);
 }
 
 .gw-kpi-value {
-  font-size: clamp(28px, 3vw, 36px);
+  font-size: clamp(36px, 3vw, 46px);
   font-weight: 700;
-  font-variation-settings: "wght" 750, "wdth" 108;
-  line-height: 1.05;
-  letter-spacing: -0.02em;
+  font-variation-settings: "wght" 760, "wdth" 104, "ROND" 80, "opsz" 48;
+  line-height: 1;
+  letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
   color: var(--md-sys-color-on-surface);
 }
 
-.gw-kpi-value.origin {
-  font-size: 13.5px;
-  font-weight: 600;
-  font-variation-settings: normal;
-  line-height: 1.45;
+.gw-kpi-origin-host {
+  font-size: clamp(16px, 1.35vw, 19px);
+  font-weight: 700;
+  font-variation-settings: "wght" 700, "ROND" 40;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--md-sys-color-on-surface);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: var(--gw-font-mono);
+  min-width: 0;
 }
 
 .gw-kpi-meta {
   font-size: 12px;
   color: var(--md-sys-color-on-surface-variant);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+}
+
+.gw-kpi-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--gw-radius-pill);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.gw-kpi-badge.on {
+  background: var(--gw-success-bg);
+  color: var(--gw-success-fg);
+}
+
+.gw-kpi-badge.off {
+  background: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.gw-kpi-badge.warn {
+  background: var(--gw-warning-bg);
+  color: var(--gw-warning-fg);
 }
 
 .gw-overview-grid {
@@ -1383,12 +1451,33 @@ samp,
    Responsive Breakpoints
    ========================================================================== */
 
-@media (max-width: 1120px) {
-  .gw-bento-kpi {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (max-width: 1180px) {
+  .gw-kpi-card {
+    padding: 16px;
   }
+
+  .gw-kpi-shape {
+    --m3e-shape-size: 42px;
+  }
+
+  .gw-kpi-shape .gw-shape-inner m3e-icon {
+    --m3e-icon-size: 20px;
+  }
+
+  .gw-kpi-origin-host {
+    font-size: 15px;
+  }
+}
+
+@media (max-width: 1120px) {
   .gw-overview-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 960px) {
+  .gw-bento-kpi {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
@@ -1525,17 +1614,43 @@ samp,
     --md-sys-typescale-emphasized-headline-small-line-height: 1.35rem;
   }
 
+  .gw-kpi-card {
+    gap: 10px;
+    padding: 14px;
+    border-radius: 22px;
+  }
+
+  .gw-kpi-main {
+    min-height: 40px;
+  }
+
   .gw-kpi-shape {
-    --m3e-shape-size: 36px;
+    --m3e-shape-size: 38px;
   }
 
   .gw-kpi-shape .gw-shape-inner m3e-icon {
-    --m3e-icon-size: 18px;
+    --m3e-icon-size: 19px;
+  }
+
+  .gw-kpi-value {
+    font-size: 32px;
+  }
+
+  .gw-kpi-origin-host {
+    font-size: 13px;
+  }
+
+  .gw-kpi-card-origin .gw-kpi-shape {
+    --m3e-shape-size: 30px;
+  }
+
+  .gw-kpi-card-origin .gw-kpi-shape .gw-shape-inner m3e-icon {
+    --m3e-icon-size: 16px;
   }
 
   .gw-kpi-label {
     font-size: 11px;
-    letter-spacing: 0.02em;
+    letter-spacing: 0.04em;
   }
 }
 
