@@ -1,6 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { open, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { constantTimeEqual } from "../crypto/aes.js";
 
 const EXACT_ALLOWED_CONTENT_TYPES = new Set([
@@ -24,6 +27,7 @@ const EXACT_ALLOWED_CONTENT_TYPES = new Set([
 ]);
 
 const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+const FILE_STREAM_BUFFER_BYTES = 256 * 1024;
 const MIME_TOKEN_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
 
 export interface StoredMediaMeta {
@@ -35,7 +39,8 @@ export interface StoredMediaMeta {
   expiresAt: number;
 }
 
-interface InternalEntry extends StoredMediaMeta {
+interface InternalEntry {
+  meta: StoredMediaMeta;
   filePath?: string;
   buffer?: Buffer;
 }
@@ -117,119 +122,89 @@ export class MediaStore {
     ttlMs?: number;
   }): Promise<StoredMediaMeta> {
     const contentType = normalizeMediaContentType(input.contentType);
-    const reader = input.stream.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > this.maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new MediaTooLargeError(this.maxBytes);
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    if (size === 0) {
-      throw new Error("Empty media body");
-    }
-    return this.putBuffer({
-      workerId: input.workerId,
-      contentType,
-      buffer: Buffer.concat(chunks, size),
-      fileName: input.fileName,
-      ttlMs: input.ttlMs,
-    });
-  }
-
-  putBuffer(input: {
-    workerId: string;
-    contentType: string;
-    buffer: Buffer;
-    fileName?: string | null;
-    ttlMs?: number;
-  }): StoredMediaMeta {
-    const contentType = normalizeMediaContentType(input.contentType);
-    if (input.buffer.byteLength === 0) throw new Error("Empty media body");
-    if (input.buffer.byteLength > this.maxBytes) throw new MediaTooLargeError(this.maxBytes);
-
-    this.pruneExpired();
-    while (this.totalBytes + input.buffer.byteLength > this.maxTotalBytes && this.entries.size > 0) {
-      const oldestKey = this.entries.keys().next().value;
-      if (!oldestKey) break;
-      this.deleteEntry(oldestKey);
-    }
-
     const mediaId = `med_${randomBytes(16).toString("hex")}`;
-    const expiresAt = Date.now() + (input.ttlMs ?? this.ttlMs);
-    const safeName = input.fileName?.trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100) || null;
-
-    const entry: InternalEntry = {
-      mediaId,
-      workerId: input.workerId,
-      contentType,
-      fileName: safeName,
-      size: input.buffer.byteLength,
-      expiresAt,
-    };
-
-    if (this.options.mediaDir) {
-      const filePath = join(this.options.mediaDir, mediaId);
-      writeFileSync(filePath, input.buffer, { mode: 0o600 });
-      entry.filePath = filePath;
-    } else {
-      entry.buffer = input.buffer;
+    const filePath = this.options.mediaDir ? join(this.options.mediaDir, mediaId) : undefined;
+    const file = filePath ? await open(filePath, "wx", 0o600) : undefined;
+    const maxBytes = this.maxBytes;
+    let size = 0;
+    async function* countBytes(source: AsyncIterable<Uint8Array>) {
+      for await (const chunk of source) {
+        size += chunk.byteLength;
+        if (size > maxBytes) throw new MediaTooLargeError(maxBytes);
+        yield chunk;
+      }
     }
 
-    this.entries.set(mediaId, entry);
-    this.totalBytes += entry.size;
-    return {
-      mediaId: entry.mediaId,
-      workerId: entry.workerId,
-      contentType: entry.contentType,
-      fileName: entry.fileName,
-      size: entry.size,
-      expiresAt: entry.expiresAt,
-    };
+    try {
+      let storage: Pick<InternalEntry, "filePath" | "buffer">;
+      if (file) {
+        await pipeline(input.stream, countBytes, file.createWriteStream({ highWaterMark: FILE_STREAM_BUFFER_BYTES }));
+        storage = { filePath };
+      } else {
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of countBytes(input.stream)) chunks.push(chunk);
+        storage = { buffer: Buffer.concat(chunks, size) };
+      }
+      if (size === 0) throw new Error("Empty media body");
+
+      this.pruneExpired();
+      while (this.totalBytes + size > this.maxTotalBytes) {
+        const oldestKey = this.entries.keys().next().value;
+        if (!oldestKey) break;
+        this.deleteEntry(oldestKey);
+      }
+      const meta: StoredMediaMeta = {
+        mediaId,
+        workerId: input.workerId,
+        contentType,
+        fileName: input.fileName?.trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100) || null,
+        size,
+        expiresAt: Date.now() + (input.ttlMs ?? this.ttlMs),
+      };
+      this.entries.set(mediaId, { meta, ...storage });
+      this.totalBytes += size;
+      return { ...meta };
+    } catch (error) {
+      if (filePath) await rm(filePath, { force: true });
+      throw error;
+    }
   }
 
-  getForWorker(mediaId: string, workerId: string, now = Date.now()): { meta: StoredMediaMeta; buffer: Buffer } | null {
-    const loaded = this.get(mediaId, now);
-    if (!loaded || loaded.meta.workerId !== workerId) return null;
-    return loaded;
+  async getForWorker(mediaId: string, workerId: string, now = Date.now()) {
+    const entry = this.findEntry(mediaId, now);
+    return entry?.meta.workerId === workerId ? this.loadBuffer(entry) : null;
   }
 
-  get(mediaId: string, now = Date.now()): { meta: StoredMediaMeta; buffer: Buffer } | null {
-    const entry = this.entries.get(mediaId);
+  async get(mediaId: string, now = Date.now()) {
+    const entry = this.findEntry(mediaId, now);
+    return entry ? this.loadBuffer(entry) : null;
+  }
+
+  async openDownload(mediaId: string, headOnly: boolean): Promise<{
+    meta: StoredMediaMeta;
+    body: ReadableStream<Uint8Array> | Uint8Array<ArrayBuffer> | null;
+  } | null> {
+    const entry = this.findEntry(mediaId, Date.now());
     if (!entry) return null;
-    if (entry.expiresAt <= now) {
-      this.deleteEntry(mediaId);
-      return null;
-    }
-    let buffer: Buffer;
     if (entry.buffer) {
-      buffer = entry.buffer;
-    } else if (entry.filePath && existsSync(entry.filePath)) {
-      buffer = readFileSync(entry.filePath);
-    } else {
+      return { meta: { ...entry.meta }, body: headOnly ? null : new Uint8Array(entry.buffer) };
+    }
+    if (!entry.filePath) return null;
+    try {
+      const file = await open(entry.filePath);
+      if (headOnly) {
+        await file.close();
+        return { meta: { ...entry.meta }, body: null };
+      }
+      const stream = file.createReadStream({ highWaterMark: FILE_STREAM_BUFFER_BYTES });
+      // Node budgets bytes in its stream. The Web adapter can queue one extra chunk per response.
+      const body = Readable.toWeb(stream, { strategy: { highWaterMark: 1 } }) as ReadableStream<Uint8Array>;
+      return { meta: { ...entry.meta }, body };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       this.deleteEntry(mediaId);
       return null;
     }
-    return {
-      meta: {
-        mediaId: entry.mediaId,
-        workerId: entry.workerId,
-        contentType: entry.contentType,
-        fileName: entry.fileName,
-        size: entry.size,
-        expiresAt: entry.expiresAt,
-      },
-      buffer,
-    };
   }
 
   signDownloadToken(mediaId: string, ttlMs = this.ttlMs): string {
@@ -263,7 +238,7 @@ export class MediaStore {
 
   pruneExpired(now = Date.now()): void {
     for (const [key, entry] of this.entries) {
-      if (entry.expiresAt <= now) {
+      if (entry.meta.expiresAt <= now) {
         this.deleteEntry(key);
       }
     }
@@ -276,11 +251,31 @@ export class MediaStore {
     }
   }
 
+  private findEntry(mediaId: string, now: number): InternalEntry | undefined {
+    const entry = this.entries.get(mediaId);
+    if (entry && entry.meta.expiresAt <= now) {
+      this.deleteEntry(mediaId);
+      return undefined;
+    }
+    return entry;
+  }
+
+  private async loadBuffer(entry: InternalEntry): Promise<{ meta: StoredMediaMeta; buffer: Buffer } | null> {
+    try {
+      const buffer = entry.buffer ?? (entry.filePath ? await readFile(entry.filePath) : undefined);
+      return buffer ? { meta: { ...entry.meta }, buffer } : null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.deleteEntry(entry.meta.mediaId);
+      return null;
+    }
+  }
+
   private deleteEntry(mediaId: string): void {
     const entry = this.entries.get(mediaId);
     if (!entry) return;
     this.entries.delete(mediaId);
-    this.totalBytes = Math.max(0, this.totalBytes - entry.size);
+    this.totalBytes = Math.max(0, this.totalBytes - entry.meta.size);
     if (entry.filePath) {
       rmSync(entry.filePath, { force: true });
     }

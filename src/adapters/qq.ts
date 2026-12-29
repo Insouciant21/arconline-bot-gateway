@@ -422,9 +422,9 @@ export class QqAdapter implements ChannelAdapter {
       return this.uploadBufferChunked(creds, target, ft, buffer, resolvedName);
     }
 
-    const stored = ctx.workerId
+    const stored = await (ctx.workerId
       ? ctx.mediaStore.getForWorker(message.media.mediaId, ctx.workerId)
-      : ctx.mediaStore.get(message.media.mediaId);
+      : ctx.mediaStore.get(message.media.mediaId));
     if (!stored) {
       throw new Error("Media not found or expired");
     }

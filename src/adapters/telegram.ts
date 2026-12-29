@@ -603,9 +603,9 @@ export class TelegramAdapter implements ChannelAdapter {
       });
       sentId = res?.message_id !== undefined ? String(res.message_id) : undefined;
     } else {
-      const stored = ctx.workerId
+      const stored = await (ctx.workerId
         ? ctx.mediaStore.getForWorker(message.media.mediaId, ctx.workerId)
-        : ctx.mediaStore.get(message.media.mediaId);
+        : ctx.mediaStore.get(message.media.mediaId));
       if (!stored) {
         throw new Error("Media not found or expired");
       }
