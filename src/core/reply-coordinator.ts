@@ -6,9 +6,10 @@ import type { MediaStore } from "../media/store.js";
 import type { OutboundMessage, ReplyTokenPayload } from "../protocol/types.js";
 
 interface NoticeState {
-  dueAt: number;
   message: OutboundMessage;
   timer: ReturnType<typeof setTimeout> | null;
+  /** True while a fire task for this notice is queued on session.chain or executing. */
+  queued: boolean;
 }
 
 interface ReplySession {
@@ -50,16 +51,13 @@ function isUncertainOrThrottled(error: unknown): boolean {
 }
 
 /** Could this failure have consumed the platform's per-msg_id seq slot despite throwing?
- *  - Network timeout / connection reset (`status` undefined, `deliveryState === "unknown"`): yes.
- *  - HTTP 5xx / QQ 5xxxxxxx: yes.
- *  - HTTP 201 / 202 async acceptance: yes (QQ explicitly holds msg_seq for review).
- *  - HTTP 4xx / 429 (`rejected`): no — platform refused before processing.
+ *  Every send-stage failure with `deliveryState === "unknown"` may have reached QQ's pipeline —
+ *  including HTTP 200 headers followed by body disconnect (`status=200`), empty/invalid JSON 200 or 204
+ *  (`status=200`/`204`, missing `id`), HTTP 5xx, and 201/202 async review. (`/files` upload failures
+ *  are already classified `rejected`, so an `unknown` here is always from a message-send attempt.)
  */
 function mayHaveConsumedSeq(error: unknown): boolean {
-  if (!(error instanceof PlatformApiError)) return false;
-  if (error.deliveryState !== "unknown") return false;
-  if (error.status === undefined) return true;
-  return error.status === 201 || error.status === 202 || error.status >= 500;
+  return error instanceof PlatformApiError && error.deliveryState === "unknown";
 }
 
 export class ReplyCoordinator {
@@ -120,12 +118,20 @@ export class ReplyCoordinator {
     if (session.hasDeliveredReply || session.pendingNotice) return;
 
     const notice: NoticeState = {
-      dueAt: Date.now() + Math.max(0, delayMs),
       message,
       timer: null,
+      queued: false,
     };
     session.pendingNotice = notice;
-    this.armPendingNoticeTimer(session, bot, payload, notice);
+    this.armPendingNoticeTimer(session, bot, payload, notice, delayMs);
+  }
+
+  private clearPausedNotice(session: ReplySession, notice: NoticeState): void {
+    if (session.pendingNotice === notice) {
+      if (notice.timer) clearTimeout(notice.timer);
+      notice.timer = null;
+      session.pendingNotice = null;
+    }
   }
 
   private armPendingNoticeTimer(
@@ -133,31 +139,19 @@ export class ReplyCoordinator {
     bot: BotRecord,
     payload: ReplyTokenPayload,
     notice: NoticeState,
+    delayMs: number,
   ): void {
-    const delayMs = Math.max(0, notice.dueAt - Date.now());
+    if (notice.timer) clearTimeout(notice.timer);
     notice.timer = setTimeout(() => {
       notice.timer = null;
-      if (session.pendingNotice !== notice) return;
-      if (session.hasDeliveredReply) {
-        session.pendingNotice = null;
-        return;
-      }
-      void this.enqueueSend(session, bot, payload, notice.message, "pendingNotice")
-        .then((outcome) => {
-          if (session.pendingNotice !== notice) return;
-          if (outcome.result.noticeSkipped && session.pendingRealReplies > 0 && !session.hasDeliveredReply && session.expiresAt > Date.now()) {
-            // A real reply is still in flight ahead of us — check again once it should have settled.
-            notice.dueAt = Date.now() + 2_000;
-            this.armPendingNoticeTimer(session, bot, payload, notice);
-          } else {
-            session.pendingNotice = null;
-          }
-        })
+      if (session.pendingNotice !== notice || notice.queued) return;
+      notice.queued = true;
+      void this.enqueueSend(session, bot, payload, notice.message, "pendingNotice", notice)
         .catch((error) => {
-          if (session.pendingNotice === notice) session.pendingNotice = null;
+          this.clearPausedNotice(session, notice);
           console.warn("[gateway] pending notice failed:", error);
         });
-    }, delayMs);
+    }, Math.max(0, delayMs));
     notice.timer.unref();
   }
 
@@ -168,41 +162,15 @@ export class ReplyCoordinator {
   ): Promise<{ seq: number; result: AdapterSendResult }> {
     const session = this.ensureSession(payload);
     session.pendingRealReplies += 1;
-    // Pause any pending notice while a real reply is being attempted; restore it below if the
-    // real reply is definitively rejected and nothing else reached the user.
-    const savedNotice = session.pendingNotice;
-    if (savedNotice) {
-      if (savedNotice.timer) clearTimeout(savedNotice.timer);
-      savedNotice.timer = null;
-      session.pendingNotice = null;
+    // Pause (but do not drop) a pending notice while real replies are in flight. It stays in
+    // session.pendingNotice; the last settling realReply re-arms it inside session.chain's finally
+    // iff nothing was delivered and no attempt ended with unknown/throttled state.
+    const notice = session.pendingNotice;
+    if (notice?.timer) {
+      clearTimeout(notice.timer);
+      notice.timer = null;
     }
-
-    return this.enqueueSend(session, bot, payload, message, "realReply").catch(
-      (error: unknown) => {
-        if (
-          savedNotice &&
-          !session.hasDeliveredReply &&
-          !session.hasUnconfirmedRealAttempt &&
-          session.pendingRealReplies === 0 &&
-          session.expiresAt > Date.now() &&
-          session.sentCount < session.maxMessages
-        ) {
-          this.restoreNotice(session, bot, payload, savedNotice);
-        }
-        throw error;
-      },
-    );
-  }
-
-  private restoreNotice(
-    session: ReplySession,
-    bot: BotRecord,
-    payload: ReplyTokenPayload,
-    notice: NoticeState,
-  ): void {
-    notice.dueAt = Math.max(Date.now() + 100, notice.dueAt);
-    session.pendingNotice = notice;
-    this.armPendingNoticeTimer(session, bot, payload, notice);
+    return this.enqueueSend(session, bot, payload, message, "realReply");
   }
 
   /**
@@ -237,11 +205,13 @@ export class ReplyCoordinator {
     payload: ReplyTokenPayload,
     message: OutboundMessage,
     kind: "realReply" | "pendingNotice" | "failureNotice",
+    noticeRef?: NoticeState,
   ): Promise<{ seq: number; result: AdapterSendResult }> {
     const run = async (): Promise<{ seq: number; result: AdapterSendResult }> => {
       try {
         if (kind === "pendingNotice" || kind === "failureNotice") {
-          const skipPending = kind === "pendingNotice" && (session.hasUnconfirmedRealAttempt || session.pendingRealReplies > 0);
+          const skipPending = kind === "pendingNotice" &&
+            (session.hasUnconfirmedRealAttempt || session.pendingRealReplies > 0);
           const skipFailure = kind === "failureNotice" && (session.hasUnconfirmedRealAttempt || session.pendingRealReplies > 0);
           if (
             session.hasDeliveredReply ||
@@ -251,6 +221,9 @@ export class ReplyCoordinator {
           ) {
             return { seq: session.sentCount, result: { noticeSkipped: true } };
           }
+          // Actually delivering this notice now: detach it from recoverable state BEFORE awaiting
+          // adapter.sendMessage so an in-flight notice is never saved and replayed by a later failed reply.
+          if (noticeRef) this.clearPausedNotice(session, noticeRef);
         }
         if (this.repo) {
           const freshBot = this.repo.getBot(bot.id);
@@ -288,8 +261,9 @@ export class ReplyCoordinator {
           this.repo?.recordReplySessionSent(session.sessionId, seq, session.maxMessages, session.expiresAt, session.hasDeliveredReply);
           return { seq, result };
         } catch (error) {
-          // Reserve msg_seq whenever the request may have reached QQ's async pipeline / timed out after send,
-          // so a later reply never reuses (msg_id, msg_seq) for different content. Never set hasDeliveredReply here.
+          // Reserve msg_seq whenever delivery is unknown (request may have reached QQ, including
+          // HTTP 200 mid-body disconnect / empty body / 201-202 async review / 5xx), so a later reply
+          // never reuses (msg_id, msg_seq). Never mark hasDeliveredReply here.
           if (mayHaveConsumedSeq(error)) {
             session.sentCount = seq;
             this.repo?.recordReplySessionSent(session.sessionId, seq, session.maxMessages, session.expiresAt, session.hasDeliveredReply);
@@ -302,6 +276,19 @@ export class ReplyCoordinator {
       } finally {
         if (kind === "realReply") {
           session.pendingRealReplies = Math.max(0, session.pendingRealReplies - 1);
+        }
+        if (kind === "realReply" || kind === "pendingNotice") {
+          if (kind === "pendingNotice" && noticeRef) noticeRef.queued = false;
+          // Runs inside session.chain after decrementing pendingRealReplies: when N concurrent replies
+          // are all rejected, exactly the last one re-arms the notice (previously detached or paused).
+          const notice = session.pendingNotice;
+          if (notice) {
+            if (session.hasDeliveredReply || session.hasUnconfirmedRealAttempt || session.sentCount >= session.maxMessages || session.expiresAt <= Date.now()) {
+              this.clearPausedNotice(session, notice);
+            } else if (session.pendingRealReplies === 0 && !notice.queued && !notice.timer) {
+              this.armPendingNoticeTimer(session, bot, payload, notice, 100);
+            }
+          }
         }
       }
     };

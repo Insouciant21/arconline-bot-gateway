@@ -454,7 +454,7 @@ describe("Round 2 review regressions (PR #21)", () => {
       expect(res.status).toBe(503);
       expect(res.headers.get("retry-after")).toBe("10");
       await drainPromise;
-      expect(h.repo.recordWebhookEvent("tg", "501")).toBe(true); // eventId was NEVER recorded
+      expect((h.db.prepare("SELECT COUNT(*) as c FROM webhook_events WHERE bot_id = ?").get("tg") as { c: number }).c).toBe(0);
       expect(workerCalled).toBe(0);
     } finally {
       h.db.close();
@@ -876,6 +876,213 @@ describe("Round 2 review regressions (PR #21)", () => {
       expect(r2.status).toBe(200);
       expect(await r2.json()).toMatchObject({ ok: true, messageId: "m1" });
       expect(paths).toEqual(["upload", "upload", "send:7"]);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+  it("P1 (Round 2): QQ /v1/replies HTTP 200 mid-body disconnect / empty body / missing id / 5xxxxxxx consumes msg_seq [1, 2] across restarts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bot-gw-seq200-"));
+    const dbPath = join(dir, "gateway.db");
+    const cases: Array<{ name: string; makeFirst: () => Response | Promise<Response> }> = [
+      {
+        name: "200 mid-body disconnect",
+        makeFirst: () => {
+          const enc = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(enc.encode('{"id":"part'));
+              controller.error(new Error("socket closed mid-body"));
+            },
+          });
+          return new Response(stream, { status: 200, headers: { "x-tps-trace-id": "t-disc" } });
+        },
+      },
+      {
+        name: "204 empty body",
+        makeFirst: () => new Response("", { status: 204 }),
+      },
+      {
+        name: "200 JSON without id",
+        makeFirst: () => Response.json({ timestamp: "2026-12-29T00:00:00+08:00" }),
+      },
+      {
+        name: "200 with err_code 50000001 exhausted",
+        makeFirst: () => Response.json({ err_code: 50000001, message: "server busy" }, { status: 200 }),
+      },
+    ];
+
+    try {
+      for (const [idx, tc] of cases.entries()) {
+        const seqs: number[] = [];
+        let calls = 0;
+        const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = String(input);
+          if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+          if (url.endsWith("/messages")) {
+            calls++;
+            const b = JSON.parse(String(init?.body || "{}")) as { msg_seq?: number };
+            seqs.push(b.msg_seq!);
+            if (calls === 1 || tc.name.includes("50000001") && calls <= 3) {
+              return tc.makeFirst();
+            }
+            return Response.json({ id: "ok-second" });
+          }
+          return new Response(null, { status: 204 });
+        }) as typeof fetch;
+
+        const h1 = createGatewayApp({ config: testConfig({ dbPath }), fetchImpl });
+        await h1.app.request("http://localhost/admin/bots", {
+          method: "POST",
+          headers: ADMIN_AUTH,
+          body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+        });
+        const wRes = await h1.app.request("http://localhost/admin/workers", {
+          method: "POST",
+          headers: ADMIN_AUTH,
+          body: JSON.stringify({ id: `w-${idx}`, name: `W${idx}` }),
+        });
+        expect(wRes.status).toBe(201);
+        const apiToken = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+        h1.repo.upsertGrant({ botId: "qq", workerId: `w-${idx}`, inboundMode: "default", allowedScenes: ["c2c"] });
+
+        const payload = {
+          v: 1 as const, sessionId: `qq:c2c:u1:seq200-${idx}`, botId: "qq", platform: "qq" as const, workerId: `w-${idx}`,
+          scene: "c2c" as const, conversationId: "u1", senderId: "u1", replyToMessageId: "abc",
+          exp: Date.now() + 120_000, maxMessages: 4,
+        };
+        const token = h1.replySigner.sign(payload);
+        const r1 = await h1.app.request("http://localhost/v1/replies", {
+          method: "POST",
+          headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json", "idempotency-key": `k1-${idx}` },
+          body: JSON.stringify({ replyToken: token, message: { type: "text", text: `A-${idx}` } }),
+        });
+        expect(r1.status, tc.name).toBe(502);
+        expect(await r1.json(), tc.name).toMatchObject({ code: "DELIVERY_UNKNOWN", deliveryState: "unknown" });
+        expect(h1.replyCoordinator.hasReplied(payload.sessionId), tc.name).toBe(false);
+        // Same key replay must NOT hit platform again
+        const r1Replay = await h1.app.request("http://localhost/v1/replies", {
+          method: "POST",
+          headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json", "idempotency-key": `k1-${idx}` },
+          body: JSON.stringify({ replyToken: token, message: { type: "text", text: `A-${idx}` } }),
+        });
+        expect(r1Replay.status).toBe(502);
+        h1.dispose(); // restart before k2
+
+        const h2 = createGatewayApp({ config: testConfig({ dbPath }), fetchImpl });
+        try {
+          const r2 = await h2.app.request("http://localhost/v1/replies", {
+            method: "POST",
+            headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json", "idempotency-key": `k2-${idx}` },
+            body: JSON.stringify({ replyToken: h2.replySigner.sign(payload), message: { type: "text", text: `B-${idx}` } }),
+          });
+          expect(r2.status, tc.name).toBe(200);
+          expect(seqs, tc.name).toEqual(tc.name.includes("50000001") ? [1, 1, 1, 2] : [1, 2]);
+        } finally {
+          h2.dispose();
+          h2.db.close();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("P2: in-flight pendingNotice that already started sending is never saved and replayed when real reply gets 400", async () => {
+    const platformTexts: string[] = [];
+    let releaseNotice!: () => void;
+    const noticeGate = new Promise<void>((r) => { releaseNotice = r; });
+    let noticeStarted!: () => void;
+    const noticeStartedP = new Promise<void>((r) => { noticeStarted = r; });
+    const h = createGatewayApp({
+      config: testConfig(),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("https://api.telegram.org/")) {
+          const body = JSON.parse(String(init?.body || "{}")) as { text?: string };
+          platformTexts.push(body.text || "");
+          if (body.text === "working...") {
+            noticeStarted();
+            await noticeGate;
+            return Response.json({ ok: true, result: { message_id: 1 } });
+          }
+          return Response.json({ ok: false, error_code: 400, description: "Bad Request" }, { status: 400 });
+        }
+        return Response.json({ action: "ignore" });
+      }) as typeof fetch,
+    });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "tg", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: "secret-12345678" } }),
+      });
+      await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      h.repo.upsertGrant({ botId: "tg", workerId: "w", inboundMode: "default", allowedScenes: ["c2c"] });
+      const bot = h.repo.getBot("tg")!;
+      const payload = {
+        v: 1 as const, sessionId: "tg:c2c:1:p-notice-inflight", botId: "tg", platform: "telegram" as const, workerId: "w",
+        scene: "c2c" as const, conversationId: "1", senderId: "1", replyToMessageId: "n1", exp: Date.now() + 60_000, maxMessages: 5,
+      };
+      h.replyCoordinator.schedulePendingNotice(bot, payload, 5, { type: "text", text: "working..." });
+      await noticeStartedP; // pendingNotice is now in flight inside adapter.sendMessage
+      const failedReply = h.replyCoordinator.sendReply(bot, payload, { type: "text", text: "real that fails 400" });
+      releaseNotice();
+      await expect(failedReply).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 180));
+      expect(platformTexts).toEqual(["working...", "real that fails 400"]); // notice sent ONCE, not replayed
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+
+  it("P2: two concurrent early replies both rejected with 400 still deliver the paused pendingNotice once", async () => {
+    const platformTexts: string[] = [];
+    const h = createGatewayApp({
+      config: testConfig(),
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("https://api.telegram.org/")) {
+          const body = JSON.parse(String(init?.body || "{}")) as { text?: string };
+          platformTexts.push(body.text || "");
+          if (body.text === "notice text") {
+            return Response.json({ ok: true, result: { message_id: 2 } });
+          }
+          // Brief async delay so both real replies are concurrently in-flight at platform
+          await new Promise((r) => setTimeout(r, 15));
+          return Response.json({ ok: false, error_code: 400, description: "Bad Request" }, { status: 400 });
+        }
+        return Response.json({ action: "ignore" });
+      }) as typeof fetch,
+    });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "tg", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: "secret-12345678" } }),
+      });
+      await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      h.repo.upsertGrant({ botId: "tg", workerId: "w", inboundMode: "default", allowedScenes: ["c2c"] });
+      const bot = h.repo.getBot("tg")!;
+      const payload = {
+        v: 1 as const, sessionId: "tg:c2c:1:concurrent-400", botId: "tg", platform: "telegram" as const, workerId: "w",
+        scene: "c2c" as const, conversationId: "1", senderId: "1", replyToMessageId: "n2", exp: Date.now() + 60_000, maxMessages: 5,
+      };
+      h.replyCoordinator.schedulePendingNotice(bot, payload, 250, { type: "text", text: "notice text" });
+      const p1 = h.replyCoordinator.sendReply(bot, payload, { type: "text", text: "reply A" }).catch((e) => e);
+      const p2 = h.replyCoordinator.sendReply(bot, payload, { type: "text", text: "reply B" }).catch((e) => e);
+      await Promise.all([p1, p2]);
+      await new Promise((r) => setTimeout(r, 360)); // past 250ms original timer window + restore delay
+      expect(platformTexts).toEqual(["reply A", "reply B", "notice text"]);
     } finally {
       h.dispose();
       h.db.close();
