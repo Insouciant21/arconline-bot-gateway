@@ -2,6 +2,7 @@ import { Hono, type Context } from "hono";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { PlatformApiError } from "../adapters/errors.js";
 import { ReplyAuthorizationRevokedError, ReplyCoordinator, ReplyLimitExceededError } from "../core/reply-coordinator.js";
+import type { RequestMonitor } from "../core/request-monitor.js";
 import { sha256Hex, type GatewayRepository, type WorkerRecord } from "../db/repositories.js";
 import { MediaStore, MediaTooLargeError, UnsupportedMediaTypeError } from "../media/store.js";
 import type { ReplyTokenSigner } from "../protocol/signing.js";
@@ -15,6 +16,7 @@ interface V1RoutesDeps {
   mediaStore: MediaStore;
   replyCoordinator: ReplyCoordinator;
   replySigner: ReplyTokenSigner;
+  requestMonitor: RequestMonitor;
   publicBaseUrl: string | null;
 }
 
@@ -48,6 +50,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
       return c.json({ error: "Invalid or disabled worker token", code: "UNAUTHORIZED" }, 401);
     }
     c.set("worker", worker);
+    deps.requestMonitor.tag({ workerId: worker.id });
     await next();
   });
 
@@ -187,6 +190,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
     if (!bot || !bot.enabled || bot.platform !== payload.platform) {
       return c.json({ error: "Target bot is unavailable", code: "BOT_UNAVAILABLE" }, 404);
     }
+    deps.requestMonitor.tag({ botId: bot.id, platform: bot.platform });
 
     const grant = deps.repo.getGrant(bot.id, worker.id);
     if (!grant || !grant.enabled) {
@@ -248,6 +252,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
     if (!bot || !bot.enabled) {
       return c.json({ error: "Bot not found or disabled", code: "BOT_NOT_FOUND" }, 404);
     }
+    deps.requestMonitor.tag({ botId: bot.id, platform: bot.platform });
     const grant = deps.repo.getGrant(bot.id, worker.id);
     if (!grant || !grant.enabled || !grant.allowProactive) {
       return c.json({ error: "Worker is not authorized for proactive messages on this bot", code: "FORBIDDEN" }, 403);
@@ -290,8 +295,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
         worker,
         { op: "proactive", botId: bot.id, scene, targetId, threadId, message },
         async () => {
-          const adapter = deps.adapters.get(bot.platform);
-          const sent = await adapter.sendMessage(
+          const sent = await deps.adapters.sendMessage(
             bot,
             { scene, conversationId: targetId, ...(threadId !== undefined ? { threadId } : {}) },
             message,

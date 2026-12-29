@@ -14,6 +14,7 @@ import {
   type JwksResolver,
 } from "../auth/access.js";
 import type { AdminEventHub, AdminSnapshotEvent } from "../core/admin-events.js";
+import { REQUEST_KINDS, type RequestMonitor } from "../core/request-monitor.js";
 import type { GatewayRouter } from "../core/router.js";
 import { isAllowedWorkerUrl, WorkerClient, WorkerClientError } from "../core/worker-client.js";
 import { constantTimeEqual } from "../crypto/aes.js";
@@ -122,6 +123,7 @@ interface AdminRoutesDeps {
   workerClient: WorkerClient;
   gatewayRouter: GatewayRouter;
   adminEvents: AdminEventHub;
+  requestMonitor: RequestMonitor;
   adminSecret: string;
   publicBaseUrl: string | null;
   allowPrivateWorkerUrls: boolean;
@@ -498,6 +500,15 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     authMode: deps.access ? "access" : "password",
     platforms: deps.adapters.listPlatforms(),
   }));
+
+  api.get("/requests", (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(deps.requestMonitor.snapshot({
+      kind: REQUEST_KINDS.find((value) => value === c.req.query("kind")),
+      requestId: c.req.query("requestId"),
+      errorsOnly: c.req.query("errorsOnly") === "1",
+    }));
+  });
 
   api.get("/events", (c) => {
     if (!hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {

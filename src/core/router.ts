@@ -501,8 +501,7 @@ export class GatewayRouter {
     }
 
     const sendDirectText = async (text: string) => {
-      const adapter = this.deps.adapters.get(bot.platform);
-      await adapter.sendMessage(
+      await this.deps.adapters.sendMessage(
         bot,
         {
           scene: inbound.scene,

@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { AdapterRegistry } from "../adapters/registry.js";
+import type { RequestMonitor } from "../core/request-monitor.js";
 import type { GatewayRouter } from "../core/router.js";
 import type { GatewayRepository } from "../db/repositories.js";
 
@@ -7,6 +8,7 @@ interface WebhookRoutesDeps {
   repo: GatewayRepository;
   adapters: AdapterRegistry;
   router: GatewayRouter;
+  requestMonitor: RequestMonitor;
   scheduleBackground?: (task: Promise<void>) => void;
   trackWebhookTask?: (task: Promise<unknown>) => void;
   isShuttingDown?: () => boolean;
@@ -34,6 +36,7 @@ export function createWebhookRoutes(deps: WebhookRoutesDeps) {
     if (!bot || !bot.enabled || bot.platform !== platform) {
       return c.json({ error: "Bot not found" }, 404);
     }
+    deps.requestMonitor.tag({ botId: bot.id, platform: bot.platform });
 
     const adapter = deps.adapters.get(platform);
 

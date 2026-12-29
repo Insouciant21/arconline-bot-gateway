@@ -1,4 +1,5 @@
 import { Hono } from "hono";
+import { routePath } from "hono/route";
 import type { DatabaseSync } from "node:sqlite";
 import { QqAdapter } from "./adapters/qq.js";
 import { AdapterRegistry } from "./adapters/registry.js";
@@ -7,6 +8,7 @@ import type { JwksResolver } from "./auth/access.js";
 import type { GatewayConfig } from "./config.js";
 import { AdminEventHub } from "./core/admin-events.js";
 import { ReplyCoordinator } from "./core/reply-coordinator.js";
+import { RequestMonitor } from "./core/request-monitor.js";
 import { GatewayRouter } from "./core/router.js";
 import { WorkerClient } from "./core/worker-client.js";
 import { openDatabase } from "./db/client.js";
@@ -55,13 +57,15 @@ export function createGatewayApp(options: GatewayAppOptions) {
 
   const tokenManager = new QqTokenManager(options.fetchImpl);
   const qqClient = new QqApiClient(tokenManager, options.fetchImpl);
-  const adapters = new AdapterRegistry();
+  const requestMonitor = new RequestMonitor();
+  const adapters = new AdapterRegistry(requestMonitor);
   adapters.register(new QqAdapter(qqClient));
   adapters.register(new TelegramAdapter(options.fetchImpl));
 
   const replySigner = new ReplyTokenSigner(options.config.mediaSigningKey);
   const replyCoordinator = new ReplyCoordinator(adapters, mediaStore, options.config.publicBaseUrl, repo);
   const workerClient = new WorkerClient({
+    requestMonitor,
     timeoutMs: options.config.workerTimeoutMs,
     fetchImpl: options.fetchImpl,
     nowSeconds: options.nowSeconds,
@@ -77,6 +81,16 @@ export function createGatewayApp(options: GatewayAppOptions) {
   });
 
   const app = new Hono();
+  app.use("*", async (c, next) => {
+    if (!/^\/(?:webhooks|v1|media)(?:\/|$)/.test(c.req.path)) return next();
+    const matchedPath = routePath(c, -1);
+    const operation = `${c.req.method} ${!matchedPath || matchedPath.includes("*") ? "(unmatched)" : matchedPath}`;
+    await requestMonitor.observe({ kind: "incoming", operation }, async (record) => {
+      await next();
+      record.httpStatus = c.res.status;
+      c.header("x-request-id", record.requestId);
+    });
+  });
   const inflightBackground = new Set<Promise<void>>();
   let shuttingDown = false;
 
@@ -123,6 +137,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     repo,
     adapters,
     router: gatewayRouter,
+    requestMonitor,
     scheduleBackground: trackAndSchedule,
     trackWebhookTask: (task) => {
       trackTask(task);
@@ -137,6 +152,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     mediaStore,
     replyCoordinator,
     replySigner,
+    requestMonitor,
     publicBaseUrl: options.config.publicBaseUrl,
   }));
   app.route("/", createAdminRoutes({
@@ -145,6 +161,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     workerClient,
     gatewayRouter,
     adminEvents,
+    requestMonitor,
     adminSecret: options.config.adminSecret,
     publicBaseUrl: options.config.publicBaseUrl,
     allowPrivateWorkerUrls: options.config.allowPrivateWorkerUrls,
