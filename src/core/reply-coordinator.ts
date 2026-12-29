@@ -248,6 +248,7 @@ export class ReplyCoordinator {
               conversationId: payload.conversationId,
               replyToMessageId: payload.replyToMessageId,
               msgSeq: seq,
+              ...(payload.threadId !== undefined ? { threadId: payload.threadId } : {}),
             },
             message,
             {

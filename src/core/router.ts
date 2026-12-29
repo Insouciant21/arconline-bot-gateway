@@ -398,19 +398,54 @@ export class GatewayRouter {
 
     const { head, rest } = splitFirstToken(inbound.text);
     const lowerHead = head.toLowerCase();
+    const isStartCommand = lowerHead === "/start" || lowerHead.startsWith("/start@");
 
-    if (lowerHead === "/help" || lowerHead === "help" || lowerHead === "/start") {
+    let deeplinkWorker: WorkerRecord | null = null;
+    if (isStartCommand && rest) {
+      // Deep-link `/start <payload>` (e.g. Telegram `t.me/bot?start=<payload>` or group `?startgroup=<payload>`).
+      // Only dispatch to Workers that explicitly declare a matching `startPrefixes` entry in their manifest,
+      // so sensitive binding tokens are never leaked to unrelated default/fallback Workers.
+      const resolvedForStart = resolveSceneRouting(grants, workersById, inbound.scene);
+      const candidates: Array<{ worker: WorkerRecord; prefix: string; priority: number }> = [];
+      for (const grant of grants) {
+        if (!grant.enabled || grant.inboundMode === "disabled" || !grant.allowedScenes.includes(inbound.scene)) continue;
+        if (resolvedForStart.exclusiveWorkerId && resolvedForStart.exclusiveWorkerId !== grant.workerId) continue;
+        const worker = workersById.get(grant.workerId);
+        if (!worker || !worker.enabled || !worker.endpointUrl || !worker.manifest?.startPrefixes?.length) continue;
+        for (const p of worker.manifest.startPrefixes) {
+          if (rest.startsWith(`${p}_`) || rest.startsWith(`${p}-`)) {
+            candidates.push({ worker, prefix: p, priority: grant.priority });
+          }
+        }
+      }
+      candidates.sort((a, b) =>
+        b.prefix.length - a.prefix.length ||
+        a.priority - b.priority ||
+        a.worker.id.localeCompare(b.worker.id),
+      );
+      deeplinkWorker = candidates[0]?.worker ?? null;
+    }
+
+    if (lowerHead === "/help" || lowerHead === "help" || (isStartCommand && !deeplinkWorker)) {
       await sendDirectText(buildBotHelpText(bot, grants, workersById, inbound.scene));
       return;
     }
 
     const resolved = resolveSceneRouting(grants, workersById, inbound.scene);
-    const matched = resolved.routes.find((route) => route.trigger === lowerHead);
+    const matched = deeplinkWorker ? undefined : resolved.routes.find((route) => route.trigger === lowerHead);
 
     let targetWorker: WorkerRecord | null = null;
     let command: CanonicalEventEnvelope["event"]["command"] = null;
 
-    if (matched) {
+    if (deeplinkWorker) {
+      targetWorker = deeplinkWorker;
+      command = {
+        name: "start",
+        args: rest ? rest.split(/\s+/) : [],
+        rawArgs: rest,
+        matchedRoute: "/start",
+      };
+    } else if (matched) {
       targetWorker = workersById.get(matched.workerId) ?? null;
       if (matched.kind === "prefix") {
         const sub = splitFirstToken(rest);
@@ -509,6 +544,7 @@ export class GatewayRouter {
       replyToMessageId: inbound.messageId,
       exp: expiresAt,
       maxMessages: inbound.maxReplyMessages,
+      ...(inbound.threadId !== undefined ? { threadId: inbound.threadId } : {}),
     };
 
     // Pre-register the reply session before calling the worker so a fast async callback
@@ -530,7 +566,10 @@ export class GatewayRouter {
         scene: inbound.scene,
         messageId: inbound.messageId,
         sender: inbound.sender,
-        conversation: { id: inbound.conversationId },
+        conversation: {
+          id: inbound.conversationId,
+          ...(inbound.threadId !== undefined ? { threadId: inbound.threadId } : {}),
+        },
         text: inbound.text,
         command,
         attachments: inbound.attachments,

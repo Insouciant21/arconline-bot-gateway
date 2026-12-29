@@ -103,6 +103,14 @@ Worker 返回 `HTTP 200` 合法 JSON：
 
 - **仅健康检查**：如果返回 `{"ok": true}`（不含 `manifest` 和 `commands` 字段），网关会**保留此前已缓存的 Manifest** 而不会将其清空；如果返回非 200、非法 JSON 或 `{"ok": false}` 则视为探测失败。
 
+**深链启动参数（Telegram `/start <payload>`）**：
+- 无参数的 `/start`（以及 `/help`）仍然由网关直接回复动态帮助菜单。
+- 带参数的 `/start <payload>`（如 `https://t.me/<bot>?start=<payload>` 或群聊 `?startgroup=<payload>`）：网关按 Worker Manifest 中的可选字段 **`startPrefixes: ["arc", ...]`** 匹配。规则：`<payload>` 以 `<prefix>_` 或 `<prefix>-` 开头（如 `arc_token123`），且该 Worker 在当前 Bot 与当前场景下存在生效的 Grant、启用了 `endpointUrl`。
+  - 若多个前缀都能匹配，优先选择**最长前缀**（避免 `blog` 与 `blog_auth` 歧义），其次按 Grant `priority`。
+  - 匹配成功时投递给该 Worker：`command = { "name": "start", "args": [...], "rawArgs": "<payload>", "matchedRoute": "/start" }`。
+  - **安全隔离**：如果没有匹配的 `startPrefixes`，网关**不会**把深链参数交给 `default`/`exclusive` 兜底 Worker（避免绑定 token 泄漏给无关服务），而是回复普通帮助菜单。
+  - `startPrefixes` 元素须匹配 `/^[A-Za-z0-9][A-Za-z0-9_-]{0,29}$/`（大小写敏感匹配；符合 Telegram 深链参数字符集 `[A-Za-z0-9_-]`）。
+
 **`manifest` 字段约束**：
 - `namespace` 与每个 `commands[].name` 须满足 `/^[a-z0-9][a-z0-9_-]{0,31}$/`（注意：若希望命令同时出现在 Telegram `/` 菜单中，建议仅使用 `[a-z0-9_]`，不含连字符 `-`）。
 - `commands[].scenes` 可选，取值为 `["c2c"]`、`["group"]` 或 `["c2c", "group"]`；省略时表示跟随 Grant 的 `allowedScenes`。若显式提供 `scenes`，必须是非空合法场景数组——空数组或非法场景值会导致整个 Manifest 被判定为无效（防止拼写错误把命令扩大为全场景可见），`ping` 返回无效 Manifest 时网关保留上一份有效缓存。
@@ -160,6 +168,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 - `bot.platform`：`"qq"` 或 `"telegram"`（未来可扩展）。
 - `event.scene`：`"c2c"`（私聊）或 `"group"`（群聊）。
 - `event.conversation.id`：私聊时为用户对话 ID（QQ `user_openid` / Telegram `chat.id`），群聊时为群 ID（QQ `group_openid` / Telegram 负数 `chat.id`）。
+- `event.conversation.threadId`（可选，仅 Telegram）：当消息来自开启了话题模式（Forum）的超级群话题或开启了话题模式的私聊（`is_topic_message: true`）时，包含 `message_thread_id`。网关回复（同步、`/v1/replies` 异步回调、长任务 `pendingNotice`）会自动携带该 `threadId`，将回复发回原话题。
 - `event.sender.id`：平台内稳定发送者标识（QQ `user_openid` / `member_openid`，Telegram `from.id`）。
 - `event.command`：
   - 命中前缀（如 `/demo report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/demo"`；
@@ -324,12 +333,15 @@ Worker 返回 `HTTP 200` 合法 JSON：
 {
   "scene": "c2c",
   "targetId": "user_openid_or_tg_chat_id",
+  "threadId": 42,
   "message": {
     "type": "text",
     "text": "[Alert] 备份任务已完成"
   }
 }
 ```
+
+- `threadId`（可选，仅 Telegram）：要推送到的 Forum 话题 `message_thread_id`（正整数）。不传时推送到会话默认位置。
 
 - **响应（`200 OK`）**：`{ "ok": true, "messageId": "..." }`。
 

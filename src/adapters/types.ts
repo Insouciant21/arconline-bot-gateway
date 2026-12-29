@@ -14,6 +14,8 @@ export interface NormalizedInboundMessage {
     kind?: "user" | "chat";
   };
   conversationId: string;
+  /** Forum topic ID (Telegram `message_thread_id` when the message is in a forum topic). */
+  threadId?: number;
   text: string;
   attachments: Array<{
     type: string;
@@ -46,6 +48,8 @@ export interface DeliveryTarget {
   conversationId: string;
   replyToMessageId?: string;
   msgSeq?: number;
+  /** Forum topic ID (Telegram `message_thread_id` for forum supergroups / topic-mode chats). */
+  threadId?: number;
 }
 
 export interface AdapterSendContext {

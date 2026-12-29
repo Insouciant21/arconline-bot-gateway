@@ -34,6 +34,12 @@ export interface WorkerManifest {
   description?: string;
   namespace?: string;
   commands: WorkerCommandSpec[];
+  /**
+   * Deep-link prefixes for Telegram `/start <payload>` (allowed chars: A-Za-z0-9_-).
+   * `/start <prefix>_<token>` (or `<prefix>-<token>`) routes to the matching Worker
+   * instead of the gateway's local `/start` help message.
+   */
+  startPrefixes?: string[];
 }
 
 export interface OutboundTextMessage {
@@ -82,6 +88,8 @@ export interface CanonicalEventEnvelope {
     };
     conversation: {
       id: string;
+      /** Forum topic ID (Telegram `message_thread_id` when `is_topic_message` is true). */
+      threadId?: number;
     };
     text: string;
     command: {
@@ -129,10 +137,26 @@ export interface ReplyTokenPayload {
   replyToMessageId: string;
   exp: number;
   maxMessages: number;
+  /** Forum topic ID for replies targeting a specific Telegram forum topic. */
+  threadId?: number;
 }
 
 const VALID_CMD_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const VALID_ALIAS = /^\/?[a-z0-9][a-z0-9_-]{0,31}$/;
+const VALID_START_PREFIX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,29}$/;
+
+export function validateStartPrefixes(raw: unknown): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!VALID_START_PREFIX.test(trimmed)) continue;
+    if (!out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
 
 export function normalizeCommandToken(raw: string): string | null {
   const trimmed = raw.trim().toLowerCase().replace(/^\/+/, "");
@@ -209,6 +233,7 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
   }
 
   const namespace = typeof obj.namespace === "string" ? normalizeCommandToken(obj.namespace) ?? undefined : undefined;
+  const startPrefixes = validateStartPrefixes(obj.startPrefixes);
   return {
     ...(typeof obj.name === "string" && obj.name.trim() ? { name: obj.name.trim().slice(0, 64) } : {}),
     ...(typeof obj.description === "string" && obj.description.trim()
@@ -216,6 +241,7 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
       : {}),
     ...(namespace ? { namespace } : {}),
     commands,
+    ...(startPrefixes && startPrefixes.length > 0 ? { startPrefixes } : {}),
   };
 }
 
