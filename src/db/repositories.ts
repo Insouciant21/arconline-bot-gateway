@@ -166,10 +166,13 @@ function parseJsonScenes(raw: string, fallback: Scene[]): Scene[] {
   }
 }
 
+export type RepositoryChangeReason = "bots" | "workers" | "grants";
+
 export class GatewayRepository {
   constructor(
     private readonly db: DatabaseSync,
     private readonly masterKey: string,
+    private readonly onChange?: (reason: RepositoryChangeReason) => void,
   ) {}
 
   private mapBot(row: RawBotRow): BotRecord {
@@ -254,7 +257,9 @@ export class GatewayRepository {
       now,
       now,
     );
-    return this.getBot(input.id)!;
+    const saved = this.getBot(input.id)!;
+    this.onChange?.("bots");
+    return saved;
   }
 
   getBot(id: string): BotRecord | null {
@@ -288,7 +293,9 @@ export class GatewayRepository {
 
   deleteBot(id: string): boolean {
     const result = this.db.prepare("DELETE FROM bots WHERE id = ?").run(id);
-    return Number(result.changes) > 0;
+    const removed = Number(result.changes) > 0;
+    if (removed) this.onChange?.("bots");
+    return removed;
   }
 
   // --- Workers ---
@@ -325,7 +332,9 @@ export class GatewayRepository {
       now,
       now,
     );
-    return { worker: this.getWorker(input.id)!, apiToken, signingSecret };
+    const worker = this.getWorker(input.id)!;
+    this.onChange?.("workers");
+    return { worker, apiToken, signingSecret };
   }
 
   getWorker(id: string): WorkerRecord | null {
@@ -384,7 +393,9 @@ export class GatewayRepository {
       now,
       id,
     );
-    return this.getWorker(id);
+    const updated = this.getWorker(id);
+    if (updated) this.onChange?.("workers");
+    return updated;
   }
 
   rotateWorkerApiToken(id: string): { worker: WorkerRecord; apiToken: string } | null {
@@ -395,12 +406,16 @@ export class GatewayRepository {
     this.db.prepare(
       "UPDATE workers SET api_token_hash = ?, updated_at = ? WHERE id = ?",
     ).run(sha256Hex(apiToken), now, id);
-    return { worker: this.getWorker(id)!, apiToken };
+    const worker = this.getWorker(id)!;
+    this.onChange?.("workers");
+    return { worker, apiToken };
   }
 
   deleteWorker(id: string): boolean {
     const result = this.db.prepare("DELETE FROM workers WHERE id = ?").run(id);
-    return Number(result.changes) > 0;
+    const removed = Number(result.changes) > 0;
+    if (removed) this.onChange?.("workers");
+    return removed;
   }
 
   // --- Grants (Bot <-> Worker Visibility & Routing Matrix) ---
@@ -453,7 +468,9 @@ export class GatewayRepository {
       now,
       now,
     );
-    return this.getGrant(input.botId, input.workerId)!;
+    const grant = this.getGrant(input.botId, input.workerId)!;
+    this.onChange?.("grants");
+    return grant;
   }
 
   getGrant(botId: string, workerId: string): GrantRecord | null {
@@ -496,7 +513,9 @@ export class GatewayRepository {
     const result = this.db.prepare(
       "DELETE FROM grants WHERE bot_id = ? AND worker_id = ?",
     ).run(botId, workerId);
-    return Number(result.changes) > 0;
+    const removed = Number(result.changes) > 0;
+    if (removed) this.onChange?.("grants");
+    return removed;
   }
 
   // --- Idempotency & Sessions ---

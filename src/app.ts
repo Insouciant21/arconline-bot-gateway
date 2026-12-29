@@ -5,6 +5,7 @@ import { AdapterRegistry } from "./adapters/registry.js";
 import { TelegramAdapter } from "./adapters/telegram.js";
 import type { JwksResolver } from "./auth/access.js";
 import type { GatewayConfig } from "./config.js";
+import { AdminEventHub } from "./core/admin-events.js";
 import { ReplyCoordinator } from "./core/reply-coordinator.js";
 import { GatewayRouter } from "./core/router.js";
 import { WorkerClient } from "./core/worker-client.js";
@@ -26,11 +27,24 @@ interface GatewayAppOptions {
   scheduleBackground?: (task: Promise<void>) => void;
   nowSeconds?: () => number;
   accessJwks?: JwksResolver;
+  sseHeartbeatMs?: number;
+  maxSseClients?: number;
 }
 
 export function createGatewayApp(options: GatewayAppOptions) {
   const db = options.db ?? openDatabase(options.config.dbPath);
-  const repo = new GatewayRepository(db, options.config.masterKey);
+  let adminEvents: AdminEventHub | undefined;
+  const repo = new GatewayRepository(db, options.config.masterKey, (reason) => {
+    adminEvents?.notify(reason);
+  });
+  adminEvents = new AdminEventHub(
+    () => ({
+      bots: repo.listBots(),
+      workers: repo.listWorkers(),
+      grants: repo.listGrants(),
+    }),
+    options.maxSseClients !== undefined ? { maxClients: options.maxSseClients } : undefined,
+  );
   const mediaStore = new MediaStore({
     signingKey: options.config.mediaSigningKey,
     mediaDir: options.config.mediaDir,
@@ -85,17 +99,20 @@ export function createGatewayApp(options: GatewayAppOptions) {
     adapters,
     workerClient,
     gatewayRouter,
+    adminEvents,
     adminSecret: options.config.adminSecret,
     publicBaseUrl: options.config.publicBaseUrl,
     allowPrivateWorkerUrls: options.config.allowPrivateWorkerUrls,
     ...(options.config.access ? { access: options.config.access } : {}),
     ...(options.accessJwks ? { accessJwks: options.accessJwks } : {}),
+    ...(options.sseHeartbeatMs !== undefined ? { sseHeartbeatMs: options.sseHeartbeatMs } : {}),
   }));
 
   const dispose = () => {
+    adminEvents.dispose();
     replyCoordinator.dispose();
     mediaStore.dispose();
   };
 
-  return { app, db, repo, mediaStore, adapters, replySigner, gatewayRouter, dispose };
+  return { app, db, repo, adminEvents, mediaStore, adapters, replySigner, gatewayRouter, dispose };
 }

@@ -990,4 +990,176 @@ describe("Bot Gateway Protocol v1 & Multi-Platform Routing", () => {
       harness.db.close();
     }
   });
+
+  it("streams live admin snapshots over SSE on mutations, emits heartbeats, enforces stream cap, and closes on logout/dispose", async () => {
+    const gateway = createGatewayApp({
+      config: testConfig(),
+      sseHeartbeatMs: 40,
+      maxSseClients: 2,
+    });
+    const decoder = new TextDecoder();
+
+    async function readNextChunk(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> {
+      const result = await reader.read();
+      if (result.done) return "";
+      return decoder.decode(result.value, { stream: true });
+    }
+
+    function parseSnapshotEvent(raw: string): {
+      version: number;
+      reason: string;
+      bots: Array<{ id: string }>;
+      workers: Array<{ id: string }>;
+      grants: Array<{ botId: string; workerId: string }>;
+    } {
+      const dataLine = raw
+        .split("\n")
+        .find((line) => line.startsWith("data: "));
+      expect(dataLine).toBeTruthy();
+      return JSON.parse(dataLine!.slice("data: ".length));
+    }
+
+    try {
+      // Unauthenticated and cross-site SSE requests are rejected.
+      const unauth = await gateway.app.request("http://localhost/admin/events");
+      expect(unauth.status).toBe(401);
+
+      const crossSite = await gateway.app.request("http://localhost/admin/events", {
+        headers: { ...ADMIN_AUTH, "sec-fetch-site": "cross-site" },
+      });
+      expect(crossSite.status).toBe(403);
+
+      // Login with cookie session and open SSE stream.
+      const loginRes = await gateway.app.request("http://localhost/admin/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ secret: "test-admin-secret" }),
+      });
+      expect(loginRes.status).toBe(200);
+      const cookie = loginRes.headers.get("set-cookie")!.split(";")[0];
+
+      const sseRes = await gateway.app.request("http://localhost/admin/events", {
+        headers: { cookie, accept: "text/event-stream" },
+      });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      expect(sseRes.headers.get("x-accel-buffering")).toBe("no");
+      expect(sseRes.headers.get("cache-control")).toContain("no-transform");
+      expect(gateway.adminEvents.clientCount).toBe(1);
+
+      const reader = sseRes.body!.getReader();
+      const initialChunk = await readNextChunk(reader);
+      expect(initialChunk).toContain("event: snapshot");
+      const initial = parseSnapshotEvent(initialChunk);
+      expect(initial.reason).toBe("initial");
+      expect(initial.bots).toEqual([]);
+
+      // Wait for at least one heartbeat comment frame.
+      const hbChunk = await readNextChunk(reader);
+      expect(hbChunk).toContain(": ping");
+
+      // Helper to read until next snapshot frame (skipping heartbeat pings).
+      async function readNextSnapshot() {
+        for (let i = 0; i < 20; i++) {
+          const chunk = await readNextChunk(reader);
+          if (chunk.includes("event: snapshot")) {
+            return parseSnapshotEvent(chunk);
+          }
+        }
+        throw new Error("Timed out waiting for snapshot event");
+      }
+
+      // Create Bot -> triggers live snapshot.
+      const botRes = await gateway.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          id: "live-qq",
+          platform: "qq",
+          credentials: { appId: "123", clientSecret: "secret-1234567890" },
+        }),
+      });
+      expect(botRes.status).toBe(201);
+      const afterBot = await readNextSnapshot();
+      expect(afterBot.reason).toBe("bots");
+      expect(afterBot.bots.map((b) => b.id)).toEqual(["live-qq"]);
+
+      // Create Worker -> triggers live snapshot.
+      const workerRes = await gateway.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "live-wrk", name: "Live Worker" }),
+      });
+      expect(workerRes.status).toBe(201);
+      const afterWorker = await readNextSnapshot();
+      expect(afterWorker.reason).toBe("workers");
+      expect(afterWorker.workers.map((w) => w.id)).toEqual(["live-wrk"]);
+
+      // Upsert Grant -> triggers live snapshot.
+      const grantRes = await gateway.app.request("http://localhost/admin/grants/live-qq/live-wrk", {
+        method: "PUT",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ enabled: true, inboundMode: "commands", allowedScenes: ["c2c"] }),
+      });
+      expect(grantRes.status).toBe(200);
+      const afterGrant = await readNextSnapshot();
+      expect(afterGrant.reason).toBe("grants");
+      expect(afterGrant.grants).toHaveLength(1);
+
+      // Delete Bot -> cascades grant removal in the same snapshot.
+      const delBot = await gateway.app.request("http://localhost/admin/bots/live-qq", {
+        method: "DELETE",
+        headers: ADMIN_AUTH,
+      });
+      expect(delBot.status).toBe(200);
+      const afterDelete = await readNextSnapshot();
+      expect(afterDelete.reason).toBe("bots");
+      expect(afterDelete.bots).toEqual([]);
+      expect(afterDelete.grants).toEqual([]);
+
+      // Enforce maxSseClients cap (2 allowed, 3rd gets 429).
+      const bearerStream = await gateway.app.request("http://localhost/admin/events", { headers: ADMIN_AUTH });
+      expect(bearerStream.status).toBe(200);
+      expect(gateway.adminEvents.clientCount).toBe(2);
+
+      const overflow = await gateway.app.request("http://localhost/admin/events", { headers: ADMIN_AUTH });
+      expect(overflow.status).toBe(429);
+      expect(overflow.headers.get("retry-after")).toBe("5");
+
+      // Logout immediately closes the cookie-session SSE stream without affecting the bearer stream.
+      const logoutRes = await gateway.app.request("http://localhost/admin/logout", {
+        method: "POST",
+        headers: { cookie },
+      });
+      expect(logoutRes.status).toBe(200);
+      expect(gateway.adminEvents.clientCount).toBe(1);
+      // Drain until EOF on logged-out stream.
+      let ended = false;
+      for (let i = 0; i < 10; i++) {
+        const res = await reader.read();
+        if (res.done) {
+          ended = true;
+          break;
+        }
+      }
+      expect(ended).toBe(true);
+
+      // Disposing closes remaining bearer stream cleanly.
+      const bearerReader = bearerStream.body!.getReader();
+      gateway.dispose();
+      expect(gateway.adminEvents.clientCount).toBe(0);
+      let bearerEnded = false;
+      for (let i = 0; i < 10; i++) {
+        const res = await bearerReader.read();
+        if (res.done) {
+          bearerEnded = true;
+          break;
+        }
+      }
+      expect(bearerEnded).toBe(true);
+    } finally {
+      gateway.dispose();
+      gateway.db.close();
+    }
+  });
 });
