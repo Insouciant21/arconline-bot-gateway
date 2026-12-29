@@ -28,6 +28,12 @@ const CONNECT_WATCHDOG_MS = 20_000;
 const STREAM_WATCHDOG_MS = 65_000;
 const BASE_RETRY_MS = 1_500;
 const MAX_RETRY_MS = 30_000;
+const TAB_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+let activeStreamTeardown: (() => void) | null = null;
 
 type SyncBroadcastMessage =
   | { type: "hello" }
@@ -37,7 +43,7 @@ type SyncBroadcastMessage =
   | { type: "unauthorized"; loginUrl: string | null }
   | { type: "access-forbidden" }
   | { type: "nudge-reconnect"; abortStalledHeaders?: boolean }
-  | { type: "logout" };
+  | { type: "logout"; senderId: string };
 
 function parseFieldValue(line: string, colonIndex: number): string {
   const raw = line.slice(colonIndex + 1);
@@ -52,10 +58,16 @@ function parseRetryAfterMs(header: string | null): number | null {
 }
 
 export function broadcastAdminLogout(): void {
+  // Tear down the initiating tab's own stream silently before notifying siblings so
+  // an Access logout redirect in this tab is never cancelled by a self-triggered reload.
+  const teardown = activeStreamTeardown;
+  activeStreamTeardown = null;
+  teardown?.();
+
   if (typeof BroadcastChannel !== "function") return;
   try {
     const ch = new BroadcastChannel(CHANNEL_NAME);
-    ch.postMessage({ type: "logout" } satisfies SyncBroadcastMessage);
+    ch.postMessage({ type: "logout", senderId: TAB_ID } satisfies SyncBroadcastMessage);
     ch.close();
   } catch {
     // Ignore BroadcastChannel errors in restricted contexts.
@@ -140,6 +152,9 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
 
   const haltAndRelease = () => {
     stopped = true;
+    if (activeStreamTeardown === haltAndRelease) {
+      activeStreamTeardown = null;
+    }
     clearRetryTimer();
     clearWatchdog();
     lockAbort.abort();
@@ -346,6 +361,7 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
       awaitingHeaders = false;
       connecting = false;
       connected = false;
+      latestSnapshot = null;
     }
 
     if (!stopped && isLeader) {
@@ -411,7 +427,11 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
       switch (msg.type) {
         case "hello":
           if (isLeader) {
-            post({ type: "state", status: latestStatus, snapshot: latestSnapshot });
+            post({
+              type: "state",
+              status: latestStatus,
+              snapshot: connected ? latestSnapshot : null,
+            });
           }
           break;
         case "state":
@@ -441,6 +461,7 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
           handlers.onAccessForbidden();
           break;
         case "logout":
+          if (msg.senderId === TAB_ID) break;
           haltAndRelease();
           handlers.onUnauthorized(null);
           break;
@@ -472,5 +493,6 @@ export function startAdminEventStream(handlers: LiveStreamHandlers): () => void 
     void connect();
   }
 
+  activeStreamTeardown = haltAndRelease;
   return haltAndRelease;
 }
