@@ -1,5 +1,5 @@
 ---
-import "../styles/global.css";
+import "../styles/app.css";
 const { title = "Bot Gateway" } = Astro.props;
 ---
 <!doctype html>
@@ -9,11 +9,37 @@ const { title = "Bot Gateway" } = Astro.props;
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content="Multi-platform Bot Gateway 管理控制台（Bots · Workers · Visibility）" />
-    <link rel="icon" href="/admin/favicon.svg" />
+    <link rel="icon" type="image/svg+xml" href="/admin/favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Roboto+Flex:opsz,wdth,wght@8..144,75..125,400..800&display=swap"
+      rel="stylesheet"
+    />
   </head>
   <body>
-    <slot />
+    <m3e-theme id="gw-m3e-theme" color="#5B52D6" scheme="auto" variant="expressive" motion="expressive">
+      <slot />
+    </m3e-theme>
+    <script is:inline>
+      (() => {
+        try {
+          const raw = localStorage.getItem("gw_m3e_theme_v1");
+          if (!raw) return;
+          const cfg = JSON.parse(raw);
+          const el = document.getElementById("gw-m3e-theme");
+          if (!el) return;
+          if (typeof cfg.color === "string" && /^#[0-9a-fA-F]{6}$/.test(cfg.color)) {
+            el.setAttribute("color", cfg.color);
+          }
+          if (cfg.scheme === "light" || cfg.scheme === "dark" || cfg.scheme === "auto") {
+            el.setAttribute("scheme", cfg.scheme);
+          }
+          if (typeof cfg.variant === "string" && cfg.variant) {
+            el.setAttribute("variant", cfg.variant);
+          }
+        } catch {}
+      })();
+    </script>
   </body>
 </html>

@@ -1,0 +1,821 @@
+import * as React from "react";
+import { M3eButton } from "@m3e/react/button";
+import { M3eIcon } from "@m3e/react/icon";
+import { M3eIconButton } from "@m3e/react/icon-button";
+import { M3eTooltip } from "@m3e/react/tooltip";
+import {
+  MODE_LABELS,
+  PLATFORM_LABELS,
+  SCENE_LABELS,
+  type BotItem,
+  type GrantItem,
+  type InboundMode,
+  type WorkerItem,
+} from "@/lib/api";
+
+interface GrantsMeshProps {
+  bots: BotItem[];
+  workers: WorkerItem[];
+  grants: GrantItem[];
+  compact?: boolean;
+  onEditGrant: (grant: GrantItem) => void;
+  onConnectPair: (botId: string, workerId: string) => void;
+  onToggleGrant?: (grant: GrantItem, enabled: boolean) => void;
+  onDeleteGrant?: (grant: GrantItem) => void;
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface DragNodeState {
+  key: string;
+  startClient: Point;
+  originPos: Point;
+  moved: boolean;
+}
+
+interface ConnectDragState {
+  fromKind: "bot" | "worker";
+  fromId: string;
+  fromPort: Point;
+  cursor: Point;
+}
+
+const NODE_W = 212;
+const NODE_H = 68;
+const BOT_COL_X = 76;
+const WORKER_COL_X = 632;
+const ROW_GAP = 94;
+const TOP_PAD = 76;
+
+function modeColor(mode: InboundMode, enabled: boolean): string {
+  if (!enabled) return "var(--md-sys-color-outline-variant)";
+  switch (mode) {
+    case "commands":
+      return "var(--md-sys-color-primary)";
+    case "default":
+      return "var(--md-sys-color-tertiary)";
+    case "exclusive":
+      return "var(--md-sys-color-secondary)";
+    case "disabled":
+      return "var(--md-sys-color-outline)";
+  }
+}
+
+function buildAutoLayout(bots: BotItem[], workers: WorkerItem[]): Record<string, Point> {
+  const maxRows = Math.max(bots.length, workers.length, 1);
+  const totalHeight = maxRows * ROW_GAP;
+  const positions: Record<string, Point> = {};
+
+  const botStartY = TOP_PAD + (totalHeight - bots.length * ROW_GAP) / 2;
+  bots.forEach((b, idx) => {
+    positions[`bot:${b.id}`] = { x: BOT_COL_X, y: botStartY + idx * ROW_GAP };
+  });
+
+  const workerStartY = TOP_PAD + (totalHeight - workers.length * ROW_GAP) / 2;
+  workers.forEach((w, idx) => {
+    positions[`worker:${w.id}`] = { x: WORKER_COL_X, y: workerStartY + idx * ROW_GAP };
+  });
+
+  return positions;
+}
+
+function cubicPath(a: Point, b: Point, yOffset = 0): { d: string; mid: Point } {
+  const dx = Math.max(96, Math.abs(b.x - a.x) * 0.48);
+  const c1x = a.x + dx;
+  const c1y = a.y + yOffset;
+  const c2x = b.x - dx;
+  const c2y = b.y + yOffset;
+  const d = `M ${a.x} ${a.y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${b.x} ${b.y}`;
+  // Midpoint of cubic Bezier at t=0.5
+  const mid = {
+    x: 0.125 * a.x + 0.375 * c1x + 0.375 * c2x + 0.125 * b.x,
+    y: 0.125 * a.y + 0.375 * c1y + 0.375 * c2y + 0.125 * b.y,
+  };
+  return { d, mid };
+}
+
+export function GrantsMesh({
+  bots,
+  workers,
+  grants,
+  compact = false,
+  onEditGrant,
+  onConnectPair,
+  onToggleGrant,
+  onDeleteGrant,
+}: GrantsMeshProps) {
+  const svgRef = React.useRef<SVGSVGElement | null>(null);
+  const [positions, setPositions] = React.useState<Record<string, Point>>(() =>
+    buildAutoLayout(bots, workers),
+  );
+  const [zoom, setZoom] = React.useState(1);
+  const [pan, setPan] = React.useState<Point>({ x: 0, y: 0 });
+  const [panning, setPanning] = React.useState<{ start: Point; origin: Point } | null>(null);
+  const [dragNode, setDragNode] = React.useState<DragNodeState | null>(null);
+  const [connectDrag, setConnectDrag] = React.useState<ConnectDragState | null>(null);
+  const [armedSource, setArmedSource] = React.useState<{ kind: "bot" | "worker"; id: string } | null>(null);
+  const [hoverNodeKey, setHoverNodeKey] = React.useState<string | null>(null);
+  const [selectedEdgeKey, setSelectedEdgeKey] = React.useState<string | null>(null);
+
+  // Sync new/removed nodes without blowing away user-dragged coordinates
+  React.useEffect(() => {
+    setPositions((prev) => {
+      const fresh = buildAutoLayout(bots, workers);
+      const next: Record<string, Point> = {};
+      for (const [k, pt] of Object.entries(fresh)) {
+        next[k] = prev[k] ?? pt;
+      }
+      return next;
+    });
+  }, [bots, workers]);
+
+  const toWorldPoint = React.useCallback(
+    (clientX: number, clientY: number): Point => {
+      const svg = svgRef.current;
+      if (!svg) return { x: 0, y: 0 };
+      const rect = svg.getBoundingClientRect();
+      const vbWidth = 920;
+      const vbHeight = compact ? 370 : 540;
+      const scaleX = vbWidth / Math.max(rect.width, 1);
+      const scaleY = vbHeight / Math.max(rect.height, 1);
+      const sx = (clientX - rect.left) * scaleX;
+      const sy = (clientY - rect.top) * scaleY;
+      return {
+        x: (sx - pan.x) / zoom,
+        y: (sy - pan.y) / zoom,
+      };
+    },
+    [compact, pan.x, pan.y, zoom],
+  );
+
+  const resetView = () => {
+    setPositions(buildAutoLayout(bots, workers));
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setArmedSource(null);
+    setSelectedEdgeKey(null);
+  };
+
+  const botPort = (botId: string): Point => {
+    const p = positions[`bot:${botId}`] ?? { x: BOT_COL_X, y: TOP_PAD };
+    return { x: p.x + NODE_W, y: p.y + NODE_H / 2 };
+  };
+
+  const workerPort = (workerId: string): Point => {
+    const p = positions[`worker:${workerId}`] ?? { x: WORKER_COL_X, y: TOP_PAD };
+    return { x: p.x, y: p.y + NODE_H / 2 };
+  };
+
+  const handleBackgroundPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.target !== svgRef.current) return;
+    setSelectedEdgeKey(null);
+    setArmedSource(null);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setPanning({ start: { x: e.clientX, y: e.clientY }, origin: { ...pan } });
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (connectDrag) {
+      const world = toWorldPoint(e.clientX, e.clientY);
+      setConnectDrag((curr) => (curr ? { ...curr, cursor: world } : null));
+      return;
+    }
+    if (dragNode) {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const rect = svg.getBoundingClientRect();
+      const vbWidth = 920;
+      const vbHeight = compact ? 370 : 540;
+      const dx = ((e.clientX - dragNode.startClient.x) * (vbWidth / Math.max(rect.width, 1))) / zoom;
+      const dy = ((e.clientY - dragNode.startClient.y) * (vbHeight / Math.max(rect.height, 1))) / zoom;
+      const moved = dragNode.moved || Math.hypot(dx, dy) > 4;
+      if (moved !== dragNode.moved) {
+        setDragNode((curr) => (curr ? { ...curr, moved: true } : null));
+      }
+      setPositions((prev) => ({
+        ...prev,
+        [dragNode.key]: {
+          x: dragNode.originPos.x + dx,
+          y: dragNode.originPos.y + dy,
+        },
+      }));
+      return;
+    }
+    if (panning) {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const rect = svg.getBoundingClientRect();
+      const vbWidth = 920;
+      const vbHeight = compact ? 370 : 540;
+      const dx = (e.clientX - panning.start.x) * (vbWidth / Math.max(rect.width, 1));
+      const dy = (e.clientY - panning.start.y) * (vbHeight / Math.max(rect.height, 1));
+      setPan({ x: panning.origin.x + dx, y: panning.origin.y + dy });
+    }
+  };
+
+  const handlePointerUp = () => {
+    if (connectDrag) {
+      // Hit-test drop against opposite-side nodes
+      const pt = connectDrag.cursor;
+      if (connectDrag.fromKind === "bot") {
+        const hitWorker = workers.find((w) => {
+          const p = positions[`worker:${w.id}`];
+          return p && pt.x >= p.x - 18 && pt.x <= p.x + NODE_W + 12 && pt.y >= p.y - 12 && pt.y <= p.y + NODE_H + 12;
+        });
+        if (hitWorker) {
+          onConnectPair(connectDrag.fromId, hitWorker.id);
+        }
+      } else {
+        const hitBot = bots.find((b) => {
+          const p = positions[`bot:${b.id}`];
+          return p && pt.x >= p.x - 12 && pt.x <= p.x + NODE_W + 18 && pt.y >= p.y - 12 && pt.y <= p.y + NODE_H + 12;
+        });
+        if (hitBot) {
+          onConnectPair(hitBot.id, connectDrag.fromId);
+        }
+      }
+      setConnectDrag(null);
+    }
+    setDragNode(null);
+    setPanning(null);
+  };
+
+  const startPortConnect = (kind: "bot" | "worker", id: string, e: React.PointerEvent) => {
+    e.stopPropagation();
+    const port = kind === "bot" ? botPort(id) : workerPort(id);
+    setConnectDrag({ fromKind: kind, fromId: id, fromPort: port, cursor: port });
+  };
+
+  const handlePortClick = (kind: "bot" | "worker", id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!armedSource) {
+      setArmedSource({ kind, id });
+      return;
+    }
+    if (armedSource.kind === kind && armedSource.id === id) {
+      setArmedSource(null);
+      return;
+    }
+    if (armedSource.kind !== kind) {
+      const botId = armedSource.kind === "bot" ? armedSource.id : id;
+      const workerId = armedSource.kind === "worker" ? armedSource.id : id;
+      setArmedSource(null);
+      onConnectPair(botId, workerId);
+    } else {
+      setArmedSource({ kind, id });
+    }
+  };
+
+  const selectedGrant = React.useMemo(
+    () => grants.find((g) => `${g.botId}:${g.workerId}` === selectedEdgeKey) ?? null,
+    [grants, selectedEdgeKey],
+  );
+
+  // Determine which nodes/edges are highlighted when hovering a node
+  const connectedEdgeSet = React.useMemo(() => {
+    if (!hoverNodeKey) return null;
+    const set = new Set<string>();
+    for (const g of grants) {
+      if (`bot:${g.botId}` === hoverNodeKey || `worker:${g.workerId}` === hoverNodeKey) {
+        set.add(`${g.botId}:${g.workerId}`);
+      }
+    }
+    return set;
+  }, [grants, hoverNodeKey]);
+
+  const connectedNodeSet = React.useMemo(() => {
+    if (!hoverNodeKey) return null;
+    const set = new Set<string>([hoverNodeKey]);
+    for (const g of grants) {
+      if (`bot:${g.botId}` === hoverNodeKey) set.add(`worker:${g.workerId}`);
+      if (`worker:${g.workerId}` === hoverNodeKey) set.add(`bot:${g.botId}`);
+    }
+    return set;
+  }, [grants, hoverNodeKey]);
+
+  const vbHeight = compact ? 370 : 540;
+
+  return (
+    <div className={`gw-mesh-stage${compact ? " compact" : ""}`}>
+      {/* Floating Top Bar inside Canvas */}
+      <div className="gw-mesh-toolbar">
+        <div className="gw-mesh-pill-bar">
+          <div className="gw-mesh-legend">
+            <span className="gw-mesh-legend-item">
+              <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-primary)" }} />
+              指令路由
+            </span>
+            <span className="gw-mesh-legend-item">
+              <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-tertiary)" }} />
+              默认兜底
+            </span>
+            <span className="gw-mesh-legend-item">
+              <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-secondary)" }} />
+              独占路由
+            </span>
+            <span className="gw-mesh-legend-item">
+              <span
+                className="gw-mesh-swatch"
+                style={{
+                  background: "repeating-linear-gradient(90deg, var(--md-sys-color-tertiary) 0 4px, transparent 4px 8px)",
+                }}
+              />
+              反向主动推送
+            </span>
+          </div>
+        </div>
+
+        <div className="gw-mesh-pill-bar" style={{ gap: 2, padding: "2px 6px" }}>
+          <M3eIconButton
+            id={compact ? "gw-mesh-zi-c" : "gw-mesh-zi"}
+            aria-label="放大画布"
+            onClick={() => setZoom((z) => Math.min(1.6, Number((z + 0.15).toFixed(2))))}
+          >
+            <M3eIcon variant="rounded" name="zoom_in" />
+          </M3eIconButton>
+          <M3eTooltip htmlFor={compact ? "gw-mesh-zi-c" : "gw-mesh-zi"}>放大</M3eTooltip>
+
+          <M3eIconButton
+            id={compact ? "gw-mesh-zo-c" : "gw-mesh-zo"}
+            aria-label="缩小画布"
+            onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.15).toFixed(2))))}
+          >
+            <M3eIcon variant="rounded" name="zoom_out" />
+          </M3eIconButton>
+          <M3eTooltip htmlFor={compact ? "gw-mesh-zo-c" : "gw-mesh-zo"}>缩小</M3eTooltip>
+
+          <M3eIconButton
+            id={compact ? "gw-mesh-fit-c" : "gw-mesh-fit"}
+            aria-label="重置节点布局"
+            onClick={resetView}
+          >
+            <M3eIcon variant="rounded" name="fit_screen" />
+          </M3eIconButton>
+          <M3eTooltip htmlFor={compact ? "gw-mesh-fit-c" : "gw-mesh-fit"}>重置布局与缩放</M3eTooltip>
+        </div>
+      </div>
+
+      {/* Interactive SVG Topology */}
+      <svg
+        ref={svgRef}
+        className={`gw-mesh-svg${panning ? " panning" : ""}`}
+        viewBox={`0 0 920 ${vbHeight}`}
+        preserveAspectRatio="xMidYMid meet"
+        onPointerDown={handleBackgroundPointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+      >
+        <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
+          {/* Column headers */}
+          <text
+            x={BOT_COL_X + 6}
+            y={46}
+            fill="var(--md-sys-color-on-surface-variant)"
+            fontSize="11.5"
+            fontWeight="700"
+            letterSpacing="0.08em"
+          >
+            BOTS · 平台入口 ({bots.length})
+          </text>
+          <text
+            x={WORKER_COL_X + 6}
+            y={46}
+            fill="var(--md-sys-color-on-surface-variant)"
+            fontSize="11.5"
+            fontWeight="700"
+            letterSpacing="0.08em"
+          >
+            WORKERS · 能力提供方 ({workers.length})
+          </text>
+
+          {/* Grant Edges */}
+          {grants.map((grant) => {
+            const edgeKey = `${grant.botId}:${grant.workerId}`;
+            const start = botPort(grant.botId);
+            const end = workerPort(grant.workerId);
+            const { d, mid } = cubicPath(start, end);
+            const stroke = modeColor(grant.inboundMode, grant.enabled);
+            const dimmed = Boolean(connectedEdgeSet && !connectedEdgeSet.has(edgeKey));
+            const isSelected = selectedEdgeKey === edgeKey;
+            const hasInbound = grant.enabled && grant.inboundMode !== "disabled";
+            const hasProactive = grant.enabled && grant.allowProactive;
+
+            return (
+              <g key={edgeKey} style={{ opacity: dimmed ? 0.16 : 1 }}>
+                {/* Wide invisible hit target */}
+                <path
+                  className="gw-mesh-edge-hit"
+                  d={d}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedEdgeKey(edgeKey);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onEditGrant(grant);
+                  }}
+                />
+
+                {/* Soft glowing halo when selected */}
+                {isSelected ? (
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke={stroke}
+                    strokeOpacity={0.28}
+                    strokeWidth={11}
+                    strokeLinecap="round"
+                    pointerEvents="none"
+                  />
+                ) : null}
+
+                {/* Base curve */}
+                <path
+                  className="gw-mesh-edge-base"
+                  d={d}
+                  stroke={stroke}
+                  strokeWidth={isSelected ? 3.5 : grant.enabled ? 2.5 : 1.75}
+                  strokeOpacity={grant.enabled ? 0.45 : 0.6}
+                  strokeDasharray={grant.enabled ? undefined : "5 6"}
+                  pointerEvents="none"
+                />
+
+                {/* Animated Inbound Flow (Bot -> Worker) */}
+                {hasInbound ? (
+                  <path
+                    className="gw-mesh-edge-flow"
+                    d={d}
+                    stroke={stroke}
+                    strokeWidth={isSelected ? 3.4 : 2.6}
+                  />
+                ) : null}
+
+                {/* Secondary Animated Outbound Proactive Push Flow (Worker -> Bot) */}
+                {hasProactive ? (
+                  <path
+                    className="gw-mesh-edge-flow reverse"
+                    d={cubicPath({ x: start.x, y: start.y + 6 }, { x: end.x, y: end.y + 6 }, 10).d}
+                    stroke="var(--md-sys-color-tertiary)"
+                    strokeWidth={2}
+                    strokeOpacity={0.85}
+                  />
+                ) : null}
+
+                {/* Interactive Midpoint Pill */}
+                <g
+                  transform={`translate(${mid.x}, ${mid.y})`}
+                  style={{ cursor: "pointer" }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedEdgeKey(edgeKey);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onEditGrant(grant);
+                  }}
+                >
+                  <rect
+                    x={-52}
+                    y={-13}
+                    width={104}
+                    height={26}
+                    rx={13}
+                    fill={
+                      isSelected
+                        ? "var(--md-sys-color-primary)"
+                        : "var(--md-sys-color-surface-container-highest)"
+                    }
+                    stroke={stroke}
+                    strokeWidth={isSelected ? 1.8 : 1.2}
+                  />
+                  <text
+                    x={0}
+                    y={4}
+                    textAnchor="middle"
+                    fontSize="10.5"
+                    fontWeight="700"
+                    fill={
+                      isSelected
+                        ? "var(--md-sys-color-on-primary)"
+                        : "var(--md-sys-color-on-surface)"
+                    }
+                  >
+                    {MODE_LABELS[grant.inboundMode]}
+                    {grant.allowProactive ? " ⇄" : ""} · P{grant.priority}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
+
+          {/* Live Drag-to-Connect Ghost Wire */}
+          {connectDrag ? (
+            <path
+              d={
+                connectDrag.fromKind === "bot"
+                  ? cubicPath(connectDrag.fromPort, connectDrag.cursor).d
+                  : cubicPath(connectDrag.cursor, connectDrag.fromPort).d
+              }
+              fill="none"
+              stroke="var(--md-sys-color-primary)"
+              strokeWidth={3}
+              strokeDasharray="6 6"
+              strokeLinecap="round"
+              pointerEvents="none"
+            />
+          ) : null}
+
+          {/* Bot Nodes */}
+          {bots.map((bot) => {
+            const key = `bot:${bot.id}`;
+            const pos = positions[key] ?? { x: BOT_COL_X, y: TOP_PAD };
+            const dimmed = Boolean(connectedNodeSet && !connectedNodeSet.has(key));
+            const isArmed = armedSource?.kind === "bot" && armedSource.id === bot.id;
+            const linkCount = grants.filter((g) => g.botId === bot.id && g.enabled).length;
+
+            return (
+              <g
+                key={key}
+                className="gw-mesh-node"
+                transform={`translate(${pos.x}, ${pos.y})`}
+                style={{ opacity: dimmed ? 0.24 : 1 }}
+                onPointerEnter={() => setHoverNodeKey(key)}
+                onPointerLeave={() => setHoverNodeKey((curr) => (curr === key ? null : curr))}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  svgRef.current?.setPointerCapture(e.pointerId);
+                  setDragNode({
+                    key,
+                    startClient: { x: e.clientX, y: e.clientY },
+                    originPos: { ...pos },
+                    moved: false,
+                  });
+                }}
+              >
+                <rect
+                  className="gw-mesh-node-card"
+                  width={NODE_W}
+                  height={NODE_H}
+                  rx={20}
+                  fill="var(--md-sys-color-surface-container-lowest)"
+                  stroke={
+                    isArmed
+                      ? "var(--md-sys-color-primary)"
+                      : bot.enabled
+                        ? "var(--md-sys-color-outline-variant)"
+                        : "var(--md-sys-color-outline-variant)"
+                  }
+                  strokeWidth={isArmed ? 2.4 : 1.4}
+                  strokeDasharray={bot.enabled ? undefined : "4 4"}
+                />
+                {/* Accent Icon Pill */}
+                <rect
+                  x={12}
+                  y={14}
+                  width={40}
+                  height={40}
+                  rx={14}
+                  fill={
+                    bot.platform === "qq"
+                      ? "var(--md-sys-color-primary-container)"
+                      : "var(--md-sys-color-tertiary-container)"
+                  }
+                />
+                <text
+                  x={32}
+                  y={39}
+                  textAnchor="middle"
+                  fontSize="12"
+                  fontWeight="800"
+                  fill={
+                    bot.platform === "qq"
+                      ? "var(--md-sys-color-on-primary-container)"
+                      : "var(--md-sys-color-on-tertiary-container)"
+                  }
+                >
+                  {bot.platform === "qq" ? "QQ" : "TG"}
+                </text>
+
+                <text
+                  x={62}
+                  y={30}
+                  fontSize="13.5"
+                  fontWeight="700"
+                  fill="var(--md-sys-color-on-surface)"
+                >
+                  {(bot.label || bot.id).slice(0, 14)}
+                </text>
+                <text
+                  x={62}
+                  y={48}
+                  fontSize="11"
+                  fill="var(--md-sys-color-on-surface-variant)"
+                >
+                  {PLATFORM_LABELS[bot.platform]} · {linkCount} 路
+                </text>
+
+                {/* Status dot */}
+                <circle
+                  cx={NODE_W - 20}
+                  cy={16}
+                  r={4.5}
+                  fill={bot.enabled ? "#1b8a4b" : "var(--md-sys-color-outline)"}
+                />
+
+                {/* Draggable Connection Port (Right) */}
+                <circle
+                  className="gw-mesh-port"
+                  cx={NODE_W}
+                  cy={NODE_H / 2}
+                  r={isArmed ? 9 : 7.5}
+                  fill={isArmed ? "var(--md-sys-color-primary)" : "var(--md-sys-color-surface)"}
+                  stroke="var(--md-sys-color-primary)"
+                  strokeWidth={2.4}
+                  onPointerDown={(e) => startPortConnect("bot", bot.id, e)}
+                  onClick={(e) => handlePortClick("bot", bot.id, e)}
+                />
+              </g>
+            );
+          })}
+
+          {/* Worker Nodes */}
+          {workers.map((worker) => {
+            const key = `worker:${worker.id}`;
+            const pos = positions[key] ?? { x: WORKER_COL_X, y: TOP_PAD };
+            const dimmed = Boolean(connectedNodeSet && !connectedNodeSet.has(key));
+            const isArmed = armedSource?.kind === "worker" && armedSource.id === worker.id;
+            const cmdCount = worker.manifest?.commands.length ?? 0;
+
+            return (
+              <g
+                key={key}
+                className="gw-mesh-node"
+                transform={`translate(${pos.x}, ${pos.y})`}
+                style={{ opacity: dimmed ? 0.24 : 1 }}
+                onPointerEnter={() => setHoverNodeKey(key)}
+                onPointerLeave={() => setHoverNodeKey((curr) => (curr === key ? null : curr))}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  svgRef.current?.setPointerCapture(e.pointerId);
+                  setDragNode({
+                    key,
+                    startClient: { x: e.clientX, y: e.clientY },
+                    originPos: { ...pos },
+                    moved: false,
+                  });
+                }}
+              >
+                <rect
+                  className="gw-mesh-node-card"
+                  width={NODE_W}
+                  height={NODE_H}
+                  rx={20}
+                  fill="var(--md-sys-color-surface-container-lowest)"
+                  stroke={
+                    isArmed
+                      ? "var(--md-sys-color-tertiary)"
+                      : "var(--md-sys-color-outline-variant)"
+                  }
+                  strokeWidth={isArmed ? 2.4 : 1.4}
+                  strokeDasharray={worker.enabled ? undefined : "4 4"}
+                />
+                <rect
+                  x={16}
+                  y={14}
+                  width={40}
+                  height={40}
+                  rx={14}
+                  fill="var(--md-sys-color-secondary-container)"
+                />
+                <text
+                  x={36}
+                  y={39}
+                  textAnchor="middle"
+                  fontSize="11.5"
+                  fontWeight="800"
+                  fill="var(--md-sys-color-on-secondary-container)"
+                >
+                  {worker.endpointUrl ? "WK" : "PSH"}
+                </text>
+
+                <text
+                  x={66}
+                  y={30}
+                  fontSize="13.5"
+                  fontWeight="700"
+                  fill="var(--md-sys-color-on-surface)"
+                >
+                  {worker.name.slice(0, 14)}
+                </text>
+                <text
+                  x={66}
+                  y={48}
+                  fontSize="11"
+                  fill="var(--md-sys-color-on-surface-variant)"
+                >
+                  {worker.endpointUrl ? `${cmdCount} 指令 · ${worker.id}` : `仅主动推送 · ${worker.id}`}
+                </text>
+
+                <circle
+                  cx={NODE_W - 18}
+                  cy={16}
+                  r={4.5}
+                  fill={worker.enabled ? "#1b8a4b" : "var(--md-sys-color-outline)"}
+                />
+
+                {/* Draggable Connection Port (Left) */}
+                <circle
+                  className="gw-mesh-port"
+                  cx={0}
+                  cy={NODE_H / 2}
+                  r={isArmed ? 9 : 7.5}
+                  fill={isArmed ? "var(--md-sys-color-tertiary)" : "var(--md-sys-color-surface)"}
+                  stroke="var(--md-sys-color-tertiary)"
+                  strokeWidth={2.4}
+                  onPointerDown={(e) => startPortConnect("worker", worker.id, e)}
+                  onClick={(e) => handlePortClick("worker", worker.id, e)}
+                />
+              </g>
+            );
+          })}
+        </g>
+      </svg>
+
+      {/* Floating Bottom Inspector / Interactive Hint Bar */}
+      <div className="gw-mesh-inspector">
+        {selectedGrant ? (
+          <>
+            <div className="gw-meta-chips">
+              <span className="gw-status-pill primary gw-mono">
+                {selectedGrant.botId} ↔ {selectedGrant.workerId}
+              </span>
+              <span className="gw-status-pill secondary">{MODE_LABELS[selectedGrant.inboundMode]}</span>
+              {selectedGrant.commandPrefix ? (
+                <span className="gw-status-pill off gw-mono">前缀 {selectedGrant.commandPrefix}</span>
+              ) : null}
+              <span className="gw-status-pill off">
+                入站：{selectedGrant.allowedScenes.map((s) => SCENE_LABELS[s]).join(" / ")}
+              </span>
+              {selectedGrant.allowProactive ? (
+                <span className="gw-status-pill tertiary">
+                  推送：{selectedGrant.proactiveScenes.map((s) => SCENE_LABELS[s]).join(" / ")}
+                </span>
+              ) : null}
+              <span className={`gw-status-pill ${selectedGrant.enabled ? "on" : "off"}`}>
+                {selectedGrant.enabled ? "已启用" : "已停用"}
+              </span>
+            </div>
+            <div className="gw-action-row">
+              {onToggleGrant ? (
+                <M3eButton
+                  variant="outlined"
+                  size="extra-small"
+                  onClick={() => onToggleGrant(selectedGrant, !selectedGrant.enabled)}
+                >
+                  {selectedGrant.enabled ? "停用" : "启用"}
+                </M3eButton>
+              ) : null}
+              <M3eButton
+                variant="tonal"
+                size="extra-small"
+                onClick={() => onEditGrant(selectedGrant)}
+              >
+                <M3eIcon slot="icon" variant="rounded" name="edit" />
+                编辑规则
+              </M3eButton>
+              {onDeleteGrant ? (
+                <M3eIconButton
+                  aria-label="移除连线"
+                  onClick={() => {
+                    onDeleteGrant(selectedGrant);
+                    setSelectedEdgeKey(null);
+                  }}
+                >
+                  <M3eIcon variant="rounded" name="link_off" />
+                </M3eIconButton>
+              ) : null}
+            </div>
+          </>
+        ) : armedSource ? (
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 12 }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--md-sys-color-primary)" }}>
+              已选中 {armedSource.kind === "bot" ? `Bot「${armedSource.id}」` : `Worker「${armedSource.id}」`} 的连接端点 — 请点击另一侧节点的端点完成连线授权
+            </span>
+            <M3eButton variant="text" size="extra-small" onClick={() => setArmedSource(null)}>
+              取消
+            </M3eButton>
+          </div>
+        ) : (
+          <span style={{ fontSize: 12.5, color: "var(--md-sys-color-on-surface-variant)", display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <M3eIcon variant="rounded" name="touch_app" />
+            拖拽节点自由排布 · 从圆点端口拖拽（或依次点击两端点）即可连线授权 · 点击连线查看或编辑规则
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
