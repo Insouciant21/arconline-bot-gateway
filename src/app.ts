@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { WorkersBridgeClient } from "./bridge/workers-client.js";
 import { CommandDispatcher } from "./commands/dispatcher.js";
 import type { GatewayConfig } from "./config.js";
+import type { JwksResolver } from "./auth/access.js";
 import { openDatabase } from "./db/client.js";
 import { GatewayRepository } from "./db/repositories.js";
 import { QqApiClient } from "./qq/client.js";
@@ -18,6 +19,7 @@ interface GatewayAppOptions {
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   scheduleBackground?: (task: Promise<void>) => void;
+  accessJwks?: JwksResolver;
 }
 
 export function createGatewayApp(options: GatewayAppOptions) {
@@ -46,6 +48,8 @@ export function createGatewayApp(options: GatewayAppOptions) {
     adminSecret: options.config.adminSecret,
     publicBaseUrl: options.config.publicBaseUrl,
     bridge,
+    ...(options.config.access ? { access: options.config.access } : {}),
+    ...(options.accessJwks ? { accessJwks: options.accessJwks } : {}),
   }));
 
   return { app, db, repo };

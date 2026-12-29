@@ -852,7 +852,7 @@ describe("gateway multi-bot & multi-instance routing", () => {
 
     const sessionRes = await app.request("/admin/session", { headers: { cookie } });
     expect(sessionRes.status).toBe(200);
-    expect(await sessionRes.json()).toEqual({ authenticated: true, publicBaseUrl: "https://bot-gw.example" });
+    expect(await sessionRes.json()).toEqual({ authenticated: true, publicBaseUrl: "https://bot-gw.example", authMode: "password" });
 
     const createBot = await app.request("/admin/bots", {
       method: "POST",

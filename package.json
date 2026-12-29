@@ -16,7 +16,8 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.2.0",
-    "hono": "^5.0.6"
+    "hono": "^5.0.6",
+    "jose": "^6.3.1"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
