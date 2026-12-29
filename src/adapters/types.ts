@@ -1,0 +1,73 @@
+import type { BotRecord } from "../db/repositories.js";
+import type { MediaStore } from "../media/store.js";
+import type { BotCredentials, OutboundMessage, Platform, Scene } from "../protocol/types.js";
+
+export interface NormalizedInboundMessage {
+  eventId: string;
+  scene: Scene;
+  messageId: string;
+  sender: {
+    id: string;
+    name?: string;
+    username?: string;
+  };
+  conversationId: string;
+  text: string;
+  attachments: Array<{
+    type: string;
+    url?: string;
+    mimeType?: string;
+    fileName?: string;
+  }>;
+  maxReplyMessages: number;
+}
+
+export interface AdapterWebhookResult {
+  response: Response;
+  inbound?: NormalizedInboundMessage;
+}
+
+export interface DeliveryTarget {
+  scene: Scene;
+  conversationId: string;
+  replyToMessageId?: string;
+  msgSeq?: number;
+}
+
+export interface AdapterSendContext {
+  workerId?: string;
+  publicBaseUrl: string | null;
+  mediaStore: MediaStore;
+}
+
+export interface AdapterSendResult {
+  messageId?: string;
+  fallbackUsed?: boolean;
+  partial?: boolean;
+}
+
+export interface PlatformCommandEntry {
+  command: string;
+  description: string;
+}
+
+export interface ChannelAdapter {
+  readonly platform: Platform;
+  readonly maxReplyMessages: number;
+
+  validateCredentials(raw: unknown, existing?: BotCredentials): BotCredentials;
+
+  handleWebhook(bot: BotRecord, req: Request, nowSeconds: () => number): Promise<AdapterWebhookResult>;
+
+  sendMessage(
+    bot: BotRecord,
+    target: DeliveryTarget,
+    message: OutboundMessage,
+    ctx: AdapterSendContext,
+  ): Promise<AdapterSendResult>;
+
+  syncPlatformConfig?(
+    bot: BotRecord,
+    options: { publicBaseUrl: string | null; commands: PlatformCommandEntry[] },
+  ): Promise<{ webhookSynced: boolean; commandsSynced: number; detail?: string }>;
+}

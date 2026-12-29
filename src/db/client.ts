@@ -13,35 +13,47 @@ export function openDatabase(dbPath: string): DatabaseSync {
 
     CREATE TABLE IF NOT EXISTS bots (
       id TEXT PRIMARY KEY,
-      app_id TEXT NOT NULL UNIQUE,
-      client_secret_enc TEXT NOT NULL,
-      enabled INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS instances (
-      id TEXT PRIMARY KEY,
-      base_url TEXT NOT NULL,
-      bridge_secret_enc TEXT NOT NULL,
-      image_mode TEXT NOT NULL DEFAULT 'official',
+      platform TEXT NOT NULL,
       label TEXT,
+      credentials_enc TEXT NOT NULL,
       enabled INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS bindings (
+    CREATE TABLE IF NOT EXISTS workers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT,
+      endpoint_url TEXT,
+      signing_secret_enc TEXT NOT NULL,
+      api_token_hash TEXT NOT NULL UNIQUE,
+      manifest_json TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS grants (
       bot_id TEXT NOT NULL,
-      scene TEXT NOT NULL,
-      openid TEXT NOT NULL,
-      instance_id TEXT NOT NULL,
+      worker_id TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      inbound_mode TEXT NOT NULL DEFAULT 'commands',
+      command_prefix TEXT,
+      expose_aliases INTEGER NOT NULL DEFAULT 1,
+      allowed_scenes_json TEXT NOT NULL DEFAULT '["c2c"]',
+      allow_proactive INTEGER NOT NULL DEFAULT 0,
+      proactive_scenes_json TEXT NOT NULL DEFAULT '["c2c"]',
+      priority INTEGER NOT NULL DEFAULT 100,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      PRIMARY KEY (bot_id, scene, openid),
+      PRIMARY KEY (bot_id, worker_id),
       FOREIGN KEY (bot_id) REFERENCES bots(id) ON DELETE CASCADE,
-      FOREIGN KEY (instance_id) REFERENCES instances(id) ON DELETE CASCADE
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE CASCADE
     );
 
-    CREATE INDEX IF NOT EXISTS bindings_instance_idx ON bindings(instance_id);
+    CREATE INDEX IF NOT EXISTS grants_bot_idx ON grants(bot_id, priority, worker_id);
+    CREATE INDEX IF NOT EXISTS grants_worker_idx ON grants(worker_id);
 
     CREATE TABLE IF NOT EXISTS webhook_events (
       bot_id TEXT NOT NULL,
@@ -51,6 +63,17 @@ export function openDatabase(dbPath: string): DatabaseSync {
     );
 
     CREATE INDEX IF NOT EXISTS webhook_events_time_idx ON webhook_events(received_at);
+
+    CREATE TABLE IF NOT EXISTS outbound_idempotency (
+      worker_id TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL,
+      response_json TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      PRIMARY KEY (worker_id, idempotency_key),
+      FOREIGN KEY (worker_id) REFERENCES workers(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS outbound_idempotency_time_idx ON outbound_idempotency(created_at);
 
     CREATE TABLE IF NOT EXISTS admin_sessions (
       token_hash TEXT PRIMARY KEY,

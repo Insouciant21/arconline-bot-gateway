@@ -11,11 +11,11 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Send,
   Server,
   ShieldCheck,
   Sparkles,
   Trash2,
-  Unlink,
 } from "lucide-react";
 import { BrandMark } from "@/components/brand-mark";
 import { Button } from "@/components/ui/button";
@@ -26,37 +26,79 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
-type ImageMode = "official" | "text" | "custom";
+type Platform = "qq" | "telegram";
+type Scene = "c2c" | "group";
+type InboundMode = "commands" | "default" | "exclusive" | "disabled";
 
 interface BotItem {
   id: string;
-  appId: string;
-  enabled: boolean;
-  createdAt: string;
-}
-
-interface InstanceItem {
-  id: string;
-  baseUrl: string;
-  imageMode: ImageMode;
+  platform: Platform;
   label: string | null;
+  meta: { appId?: string; botUsername?: string };
   enabled: boolean;
-  createdAt: string;
-}
-
-interface BindingItem {
-  botId: string;
-  scene: "c2c";
-  openid: string;
-  instanceId: string;
   createdAt: string;
   updatedAt: string;
+}
+
+interface WorkerCommandSpec {
+  name: string;
+  aliases?: string[];
+  description?: string;
+  usage?: string;
+  scenes?: Scene[];
+}
+
+interface WorkerManifest {
+  name?: string;
+  description?: string;
+  namespace?: string;
+  commands: WorkerCommandSpec[];
+}
+
+interface WorkerItem {
+  id: string;
+  name: string;
+  description: string | null;
+  endpointUrl: string | null;
+  manifest: WorkerManifest | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface GrantItem {
+  botId: string;
+  workerId: string;
+  enabled: boolean;
+  inboundMode: InboundMode;
+  commandPrefix: string | null;
+  exposeAliases: boolean;
+  allowedScenes: Scene[];
+  allowProactive: boolean;
+  proactiveScenes: Scene[];
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface RoutingPreview {
+  routes: Array<{
+    trigger: string;
+    kind: "prefix" | "alias";
+    workerId: string;
+    workerName: string;
+    description: string;
+    scenes: Scene[];
+  }>;
+  defaultWorkerId: string | null;
+  conflicts: Array<{ trigger: string; winnerWorkerId: string; shadowedWorkerId: string }>;
 }
 
 interface SessionInfo {
   authenticated: boolean;
   publicBaseUrl: string | null;
   authMode?: "access" | "password";
+  platforms?: Platform[];
 }
 
 interface BannerNotice {
@@ -69,7 +111,6 @@ function safeAccessRedirectUrl(raw: unknown): string | null {
   try {
     const url = new URL(raw);
     if (url.protocol !== "https:" || !url.pathname.startsWith("/cdn-cgi/access/login/")) return null;
-    // Always return the user to the current UI page (never an /admin/<api> JSON URL).
     if (window.location.pathname === "/admin" || window.location.pathname.startsWith("/admin/")) {
       url.searchParams.set("redirect_url", "/admin");
     }
@@ -101,7 +142,6 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
       }
     }
     if (response.status === 403 && data.code === "ACCESS_FORBIDDEN") {
-      // Reload the page so top-level navigation renders the 403 account-switch HTML (no loop).
       window.location.reload();
     }
     const err = new Error(data.error || `请求失败 (${response.status})`) as Error & { status?: number };
@@ -111,13 +151,20 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data;
 }
 
+const MODE_LABELS: Record<InboundMode, string> = {
+  commands: "指令路由",
+  default: "默认兜底",
+  exclusive: "独占路由",
+  disabled: "仅出站",
+};
+
 export function AdminApp() {
   const [checkingSession, setCheckingSession] = React.useState(true);
   const [redirectingToLogin, setRedirectingToLogin] = React.useState(false);
   const [session, setSession] = React.useState<SessionInfo | null>(null);
   const [bots, setBots] = React.useState<BotItem[]>([]);
-  const [instances, setInstances] = React.useState<InstanceItem[]>([]);
-  const [bindings, setBindings] = React.useState<BindingItem[]>([]);
+  const [workers, setWorkers] = React.useState<WorkerItem[]>([]);
+  const [grants, setGrants] = React.useState<GrantItem[]>([]);
   const [refreshing, setRefreshing] = React.useState(false);
 
   const [loginSecret, setLoginSecret] = React.useState("");
@@ -125,32 +172,69 @@ export function AdminApp() {
   const [loginPending, setLoginPending] = React.useState(false);
 
   const [botNotice, setBotNotice] = React.useState<BannerNotice | null>(null);
-  const [instNotice, setInstNotice] = React.useState<BannerNotice | null>(null);
-  const [bindNotice, setBindNotice] = React.useState<BannerNotice | null>(null);
-  const [copiedBotId, setCopiedBotId] = React.useState<string | null>(null);
-  const [testResults, setTestResults] = React.useState<Record<string, BannerNotice>>({});
-  const [testingId, setTestingId] = React.useState<string | null>(null);
+  const [workerNotice, setWorkerNotice] = React.useState<BannerNotice | null>(null);
+  const [grantNotice, setGrantNotice] = React.useState<BannerNotice | null>(null);
+  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const [busyKey, setBusyKey] = React.useState<string | null>(null);
+  const [pingResults, setPingResults] = React.useState<Record<string, BannerNotice>>({});
 
-  // Bot create/edit dialog state
+  // Bot modal
   const [botModalOpen, setBotModalOpen] = React.useState(false);
   const [editingBot, setEditingBot] = React.useState<BotItem | null>(null);
   const [botId, setBotId] = React.useState("");
-  const [botAppId, setBotAppId] = React.useState("");
-  const [botSecret, setBotSecret] = React.useState("");
+  const [botPlatform, setBotPlatform] = React.useState<Platform>("qq");
+  const [botLabel, setBotLabel] = React.useState("");
+  const [botEnabled, setBotEnabled] = React.useState(true);
+  const [qqAppId, setQqAppId] = React.useState("");
+  const [qqSecret, setQqSecret] = React.useState("");
+  const [tgToken, setTgToken] = React.useState("");
+  const [tgSecret, setTgSecret] = React.useState("");
+  const [tgUsername, setTgUsername] = React.useState("");
   const [botSaving, setBotSaving] = React.useState(false);
   const [botModalError, setBotModalError] = React.useState("");
 
-  // Instance create/edit dialog state
-  const [instModalOpen, setInstModalOpen] = React.useState(false);
-  const [editingInst, setEditingInst] = React.useState<InstanceItem | null>(null);
-  const [instUrl, setInstUrl] = React.useState("");
-  const [instSecret, setInstSecret] = React.useState("");
-  const [instMode, setInstMode] = React.useState<ImageMode>("official");
-  const [instLabel, setInstLabel] = React.useState("");
-  const [instSaving, setInstSaving] = React.useState(false);
-  const [instModalError, setInstModalError] = React.useState("");
+  // Bot route preview modal
+  const [routePreviewBot, setRoutePreviewBot] = React.useState<BotItem | null>(null);
+  const [routePreview, setRoutePreview] = React.useState<RoutingPreview | null>(null);
 
-  // Confirmation dialog state
+  // Worker modal
+  const [workerModalOpen, setWorkerModalOpen] = React.useState(false);
+  const [editingWorker, setEditingWorker] = React.useState<WorkerItem | null>(null);
+  const [workerId, setWorkerId] = React.useState("");
+  const [workerName, setWorkerName] = React.useState("");
+  const [workerDesc, setWorkerDesc] = React.useState("");
+  const [workerUrl, setWorkerUrl] = React.useState("");
+  const [workerSignSecret, setWorkerSignSecret] = React.useState("");
+  const [workerEnabled, setWorkerEnabled] = React.useState(true);
+  const [workerSaving, setWorkerSaving] = React.useState(false);
+  const [workerModalError, setWorkerModalError] = React.useState("");
+
+  // One-time revealed credentials modal
+  const [revealedSecret, setRevealedSecret] = React.useState<{
+    title: string;
+    workerId: string;
+    apiToken: string;
+    signingSecret?: string;
+  } | null>(null);
+
+  // Grant modal
+  const [grantModalOpen, setGrantModalOpen] = React.useState(false);
+  const [grantBotId, setGrantBotId] = React.useState("");
+  const [grantWorkerId, setGrantWorkerId] = React.useState("");
+  const [grantMode, setGrantMode] = React.useState<InboundMode>("commands");
+  const [grantPrefix, setGrantPrefix] = React.useState("");
+  const [grantExposeAliases, setGrantExposeAliases] = React.useState(true);
+  const [grantAllowC2C, setGrantAllowC2C] = React.useState(true);
+  const [grantAllowGroup, setGrantAllowGroup] = React.useState(false);
+  const [grantProactive, setGrantProactive] = React.useState(false);
+  const [grantProactiveC2C, setGrantProactiveC2C] = React.useState(true);
+  const [grantProactiveGroup, setGrantProactiveGroup] = React.useState(false);
+  const [grantPriority, setGrantPriority] = React.useState("100");
+  const [grantEnabled, setGrantEnabled] = React.useState(true);
+  const [grantSaving, setGrantSaving] = React.useState(false);
+  const [grantModalError, setGrantModalError] = React.useState("");
+
+  // Confirm modal
   const [confirmState, setConfirmState] = React.useState<{
     title: string;
     description: string;
@@ -162,20 +246,19 @@ export function AdminApp() {
   const loadDashboard = React.useCallback(async () => {
     setRefreshing(true);
     try {
-      const [sess, botsRes, instRes, bindRes] = await Promise.all([
+      const [sess, botsRes, workersRes, grantsRes] = await Promise.all([
         apiFetch<SessionInfo>("/admin/session"),
         apiFetch<{ bots: BotItem[] }>("/admin/bots"),
-        apiFetch<{ instances: InstanceItem[] }>("/admin/instances"),
-        apiFetch<{ bindings: BindingItem[] }>("/admin/bindings"),
+        apiFetch<{ workers: WorkerItem[] }>("/admin/workers"),
+        apiFetch<{ grants: GrantItem[] }>("/admin/grants"),
       ]);
       setSession(sess);
       setBots(botsRes.bots);
-      setInstances(instRes.instances);
-      setBindings(bindRes.bindings);
+      setWorkers(workersRes.workers);
+      setGrants(grantsRes.grants);
     } catch (error) {
       const status = (error as { status?: number }).status;
       if (status === 401) {
-        // Access 401s trigger a full-page redirect inside apiFetch; keep loading UI while leaving.
         if (error instanceof Error && error.message === "正在跳转 Cloudflare Access 登录…") {
           setRedirectingToLogin(true);
         } else {
@@ -194,11 +277,21 @@ export function AdminApp() {
     void loadDashboard();
   }, [loadDashboard]);
 
+  async function copyText(key: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1600);
+    } catch {
+      // Clipboard may be unavailable in insecure origins.
+    }
+  }
+
   async function handleLogin(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     setLoginError("");
     if (!loginSecret.trim()) {
-      setLoginError("请输入 ADMIN_SECRET。");
+      setLoginError("请输入 ADMIN_SECRET");
       return;
     }
     setLoginPending(true);
@@ -217,14 +310,14 @@ export function AdminApp() {
   }
 
   async function handleLogout() {
-    if (session?.authMode === "access") {
-      window.location.assign("/cdn-cgi/access/logout");
-      return;
-    }
-    const res = await apiFetch<{ ok?: boolean; redirectTo?: string }>("/admin/logout", { method: "POST" }).catch(() => null);
-    if (res?.redirectTo && res.redirectTo.startsWith("https://")) {
-      window.location.assign(res.redirectTo);
-      return;
+    try {
+      const res = await apiFetch<{ ok: boolean; redirectTo?: string }>("/admin/logout", { method: "POST" });
+      if (res.redirectTo) {
+        window.location.assign(res.redirectTo);
+        return;
+      }
+    } catch {
+      // Fall through to clearing local state.
     }
     setSession(null);
   }
@@ -232,8 +325,14 @@ export function AdminApp() {
   function openNewBotModal() {
     setEditingBot(null);
     setBotId("");
-    setBotAppId("");
-    setBotSecret("");
+    setBotPlatform("qq");
+    setBotLabel("");
+    setBotEnabled(true);
+    setQqAppId("");
+    setQqSecret("");
+    setTgToken("");
+    setTgSecret("");
+    setTgUsername("");
     setBotModalError("");
     setBotModalOpen(true);
   }
@@ -241,36 +340,56 @@ export function AdminApp() {
   function openEditBotModal(bot: BotItem) {
     setEditingBot(bot);
     setBotId(bot.id);
-    setBotAppId(bot.appId);
-    setBotSecret("");
+    setBotPlatform(bot.platform);
+    setBotLabel(bot.label ?? "");
+    setBotEnabled(bot.enabled);
+    setQqAppId(bot.meta.appId ?? "");
+    setQqSecret("");
+    setTgToken("");
+    setTgSecret("");
+    setTgUsername(bot.meta.botUsername ?? "");
     setBotModalError("");
     setBotModalOpen(true);
   }
 
-  async function submitBot(event: React.SubmitEvent<HTMLFormElement>) {
+  async function handleSaveBot(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
     setBotModalError("");
     setBotSaving(true);
     try {
+      const credentials = botPlatform === "qq"
+        ? {
+            ...(qqAppId.trim() ? { appId: qqAppId.trim() } : {}),
+            ...(qqSecret.trim() ? { clientSecret: qqSecret.trim() } : {}),
+          }
+        : {
+            ...(tgToken.trim() ? { botToken: tgToken.trim() } : {}),
+            ...(tgSecret.trim() ? { webhookSecret: tgSecret.trim() } : {}),
+            ...(tgUsername.trim() ? { botUsername: tgUsername.trim() } : {}),
+          };
+
       if (editingBot) {
         await apiFetch(`/admin/bots/${encodeURIComponent(editingBot.id)}`, {
           method: "PATCH",
           body: JSON.stringify({
-            appId: botAppId.trim(),
-            ...(botSecret.trim() ? { clientSecret: botSecret.trim() } : {}),
+            label: botLabel.trim() || null,
+            enabled: botEnabled,
+            ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
           }),
         });
-        setBotNotice({ text: `已更新 Bot「${editingBot.id}」。`, ok: true });
+        setBotNotice({ text: `已更新 Bot「${editingBot.id}」`, ok: true });
       } else {
         await apiFetch("/admin/bots", {
           method: "POST",
           body: JSON.stringify({
             id: botId.trim(),
-            appId: botAppId.trim(),
-            clientSecret: botSecret.trim(),
+            platform: botPlatform,
+            label: botLabel.trim() || null,
+            enabled: botEnabled,
+            credentials,
           }),
         });
-        setBotNotice({ text: `已添加 Bot「${botId.trim()}」，请复制回调地址到 QQ 开放平台保存。`, ok: true });
+        setBotNotice({ text: `已注册 ${botPlatform.toUpperCase()} Bot「${botId.trim()}」`, ok: true });
       }
       setBotModalOpen(false);
       await loadDashboard();
@@ -281,293 +400,439 @@ export function AdminApp() {
     }
   }
 
-  function openNewInstanceModal() {
-    setEditingInst(null);
-    setInstUrl("");
-    setInstSecret("");
-    setInstMode("official");
-    setInstLabel("");
-    setInstModalError("");
-    setInstModalOpen(true);
-  }
-
-  function openEditInstanceModal(inst: InstanceItem) {
-    setEditingInst(inst);
-    setInstUrl(inst.baseUrl);
-    setInstSecret("");
-    setInstMode(inst.imageMode);
-    setInstLabel(inst.label ?? "");
-    setInstModalError("");
-    setInstModalOpen(true);
-  }
-
-  async function submitInstance(event: React.SubmitEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setInstModalError("");
-    setInstSaving(true);
+  async function handleSyncBot(bot: BotItem) {
+    setBusyKey(`sync:${bot.id}`);
+    setBotNotice(null);
     try {
-      if (editingInst) {
-        await apiFetch(`/admin/instances/${encodeURIComponent(editingInst.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            baseUrl: instUrl.trim(),
-            imageMode: instMode,
-            label: instLabel.trim() || null,
-            ...(instSecret.trim() ? { bridgeSecret: instSecret.trim() } : {}),
-          }),
-        });
-        setInstNotice({ text: `已更新实例「${editingInst.id}」。`, ok: true });
-      } else {
-        const res = await apiFetch<{ instance: InstanceItem }>("/admin/instances", {
-          method: "POST",
-          body: JSON.stringify({
-            baseUrl: instUrl.trim(),
-            bridgeSecret: instSecret.trim(),
-            imageMode: instMode,
-            label: instLabel.trim() || null,
-          }),
-        });
-        setInstNotice({ text: `已自动识别 User Code「${res.instance.id}」并完成注册。`, ok: true });
-      }
-      setInstModalOpen(false);
-      await loadDashboard();
-    } catch (error) {
-      setInstModalError(error instanceof Error ? error.message : "保存失败");
-    } finally {
-      setInstSaving(false);
-    }
-  }
-
-  async function testInstanceConnection(id: string) {
-    setTestingId(id);
-    try {
-      const res = await apiFetch<{ ok: boolean; message: string }>(
-        `/admin/instances/${encodeURIComponent(id)}/test`,
+      const res = await apiFetch<{ ok: boolean; webhookSynced?: boolean; commandsSynced?: number; detail?: string }>(
+        `/admin/bots/${encodeURIComponent(bot.id)}/sync`,
         { method: "POST" },
       );
-      setTestResults((prev) => ({ ...prev, [id]: { ok: res.ok, text: res.message } }));
+      setBotNotice({
+        text: res.detail || `已同步「${bot.id}」：Webhook ${res.webhookSynced ? "已注册" : "已跳过"}，指令菜单 ${res.commandsSynced ?? 0} 条。`,
+        ok: true,
+      });
     } catch (error) {
-      setTestResults((prev) => ({
+      setBotNotice({ text: error instanceof Error ? error.message : "同步失败", ok: false });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function openRoutePreview(bot: BotItem) {
+    setRoutePreviewBot(bot);
+    setRoutePreview(null);
+    try {
+      const data = await apiFetch<RoutingPreview>(`/admin/bots/${encodeURIComponent(bot.id)}/routes`);
+      setRoutePreview(data);
+    } catch (error) {
+      setBotNotice({ text: error instanceof Error ? error.message : "加载路由失败", ok: false });
+      setRoutePreviewBot(null);
+    }
+  }
+
+  function openNewWorkerModal() {
+    setEditingWorker(null);
+    setWorkerId("");
+    setWorkerName("");
+    setWorkerDesc("");
+    setWorkerUrl("");
+    setWorkerSignSecret("");
+    setWorkerEnabled(true);
+    setWorkerModalError("");
+    setWorkerModalOpen(true);
+  }
+
+  function openEditWorkerModal(worker: WorkerItem) {
+    setEditingWorker(worker);
+    setWorkerId(worker.id);
+    setWorkerName(worker.name);
+    setWorkerDesc(worker.description ?? "");
+    setWorkerUrl(worker.endpointUrl ?? "");
+    setWorkerSignSecret("");
+    setWorkerEnabled(worker.enabled);
+    setWorkerModalError("");
+    setWorkerModalOpen(true);
+  }
+
+  async function handleSaveWorker(event: React.SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setWorkerModalError("");
+    setWorkerSaving(true);
+    try {
+      if (editingWorker) {
+        await apiFetch(`/admin/workers/${encodeURIComponent(editingWorker.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            name: workerName.trim(),
+            description: workerDesc.trim() || null,
+            endpointUrl: workerUrl.trim() || null,
+            enabled: workerEnabled,
+            ...(workerSignSecret.trim() ? { signingSecret: workerSignSecret.trim() } : {}),
+          }),
+        });
+        setWorkerNotice({ text: `已更新 Worker「${editingWorker.id}」`, ok: true });
+      } else {
+        const res = await apiFetch<{
+          worker: WorkerItem;
+          credentials: { apiToken: string; signingSecret: string };
+        }>("/admin/workers", {
+          method: "POST",
+          body: JSON.stringify({
+            id: workerId.trim(),
+            name: workerName.trim(),
+            description: workerDesc.trim() || null,
+            endpointUrl: workerUrl.trim() || null,
+            enabled: workerEnabled,
+            ...(workerSignSecret.trim() ? { signingSecret: workerSignSecret.trim() } : {}),
+          }),
+        });
+        setRevealedSecret({
+          title: `Worker「${res.worker.id}」凭据（仅展示一次）`,
+          workerId: res.worker.id,
+          apiToken: res.credentials.apiToken,
+          signingSecret: res.credentials.signingSecret,
+        });
+        setWorkerNotice({ text: `已注册 Worker「${res.worker.id}」`, ok: true });
+      }
+      setWorkerModalOpen(false);
+      await loadDashboard();
+    } catch (error) {
+      setWorkerModalError(error instanceof Error ? error.message : "保存失败");
+    } finally {
+      setWorkerSaving(false);
+    }
+  }
+
+  async function handlePingWorker(worker: WorkerItem) {
+    setBusyKey(`ping:${worker.id}`);
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>(`/admin/workers/${encodeURIComponent(worker.id)}/ping`, {
+        method: "POST",
+      });
+      setPingResults((prev) => ({ ...prev, [worker.id]: { text: res.message, ok: res.ok } }));
+      if (res.ok) await loadDashboard();
+    } catch (error) {
+      setPingResults((prev) => ({
         ...prev,
-        [id]: { ok: false, text: error instanceof Error ? error.message : "测试失败" },
+        [worker.id]: { text: error instanceof Error ? error.message : "探测失败", ok: false },
       }));
     } finally {
-      setTestingId(null);
+      setBusyKey(null);
     }
   }
 
-  async function copyWebhookUrl(botIdValue: string, base: string) {
-    const url = `${base}/qq/webhook/${encodeURIComponent(botIdValue)}`;
+  async function handleRotateToken(worker: WorkerItem) {
+    setBusyKey(`rotate:${worker.id}`);
     try {
-      await navigator.clipboard.writeText(url);
-      setCopiedBotId(botIdValue);
-      setBotNotice({ text: `已复制回调地址：${url}`, ok: true });
-      window.setTimeout(() => setCopiedBotId((cur) => (cur === botIdValue ? null : cur)), 1800);
-    } catch {
-      setBotNotice({ text: "剪贴板写入失败，请手动复制。", ok: false });
+      const res = await apiFetch<{ apiToken: string }>(
+        `/admin/workers/${encodeURIComponent(worker.id)}/rotate-token`,
+        { method: "POST" },
+      );
+      setRevealedSecret({
+        title: `Worker「${worker.id}」新 API Token（仅展示一次）`,
+        workerId: worker.id,
+        apiToken: res.apiToken,
+      });
+    } catch (error) {
+      setWorkerNotice({ text: error instanceof Error ? error.message : "轮换失败", ok: false });
+    } finally {
+      setBusyKey(null);
     }
   }
 
-  if (checkingSession) {
+  function openGrantModal(existing?: GrantItem) {
+    setGrantBotId(existing?.botId ?? bots[0]?.id ?? "");
+    setGrantWorkerId(existing?.workerId ?? workers[0]?.id ?? "");
+    setGrantMode(existing?.inboundMode ?? "commands");
+    setGrantPrefix(existing?.commandPrefix ?? "");
+    setGrantExposeAliases(existing?.exposeAliases ?? true);
+    setGrantAllowC2C(existing ? existing.allowedScenes.includes("c2c") : true);
+    setGrantAllowGroup(existing ? existing.allowedScenes.includes("group") : false);
+    setGrantProactive(existing?.allowProactive ?? false);
+    setGrantProactiveC2C(existing ? existing.proactiveScenes.includes("c2c") : true);
+    setGrantProactiveGroup(existing ? existing.proactiveScenes.includes("group") : false);
+    setGrantPriority(String(existing?.priority ?? 100));
+    setGrantEnabled(existing?.enabled ?? true);
+    setGrantModalError("");
+    setGrantModalOpen(true);
+  }
+
+  async function handleSaveGrant(event: React.SubmitEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setGrantModalError("");
+    if (!grantBotId || !grantWorkerId) {
+      setGrantModalError("请先选择 Bot 与 Worker");
+      return;
+    }
+    const allowedScenes: Scene[] = [];
+    if (grantAllowC2C) allowedScenes.push("c2c");
+    if (grantAllowGroup) allowedScenes.push("group");
+    if (allowedScenes.length === 0) {
+      setGrantModalError("入站允许场景至少选择私聊或群聊之一");
+      return;
+    }
+    const proactiveScenes: Scene[] = [];
+    if (grantProactiveC2C) proactiveScenes.push("c2c");
+    if (grantProactiveGroup) proactiveScenes.push("group");
+    if (grantProactive && proactiveScenes.length === 0) {
+      setGrantModalError("启用主动推送时，至少选择私聊或群聊场景之一");
+      return;
+    }
+    const parsedPriority = grantPriority.trim() === "" ? 100 : Number(grantPriority.trim());
+    if (!Number.isSafeInteger(parsedPriority) || parsedPriority < 0 || parsedPriority > 10000) {
+      setGrantModalError("优先级必须是 0 到 10000 之间的整数");
+      return;
+    }
+
+    setGrantSaving(true);
+    try {
+      await apiFetch(`/admin/grants/${encodeURIComponent(grantBotId)}/${encodeURIComponent(grantWorkerId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: grantEnabled,
+          inboundMode: grantMode,
+          commandPrefix: grantPrefix.trim() || null,
+          exposeAliases: grantExposeAliases,
+          allowedScenes,
+          allowProactive: grantProactive,
+          proactiveScenes: grantProactive ? proactiveScenes : ["c2c"],
+          priority: parsedPriority,
+        }),
+      });
+      setGrantModalOpen(false);
+      setGrantNotice({ text: `已保存可见性规则：${grantBotId} ↔ ${grantWorkerId}`, ok: true });
+      await loadDashboard();
+    } catch (error) {
+      setGrantModalError(error instanceof Error ? error.message : "保存失败");
+    } finally {
+      setGrantSaving(false);
+    }
+  }
+
+  const webhookUrlFor = (bot: BotItem) => {
+    const base = session?.publicBaseUrl || window.location.origin;
+    return `${base}/webhooks/${bot.platform}/${bot.id}`;
+  };
+
+  if (checkingSession || redirectingToLogin) {
     return (
-      <main className="auth-shell">
-        <div className="auth-grid" aria-hidden="true" />
-        <section className="auth-content">
-          <div className="auth-panel" style={{ textAlign: "center", padding: "48px 24px" }}>
-            <Loader2 className="spin" size={24} style={{ color: "var(--purple)" }} />
-            <p className="auth-description" style={{ margin: "14px auto 0" }}>正在检查管理会话…</p>
-          </div>
-        </section>
-      </main>
+      <div className="auth-shell">
+        <div className="auth-content">
+          <Loader2 className="spin" size={26} />
+          <p className="auth-hint">{redirectingToLogin ? "正在跳转 Cloudflare Access 登录…" : "正在验证会话…"}</p>
+        </div>
+      </div>
     );
   }
 
-  if (redirectingToLogin) {
+  if (!session?.authenticated) {
     return (
-      <main className="auth-shell">
-        <section className="auth-content" style={{ textAlign: "center", paddingTop: "20vh" }}>
-          <Loader2 className="spin" size={28} />
-          <p className="auth-description">正在跳转 Cloudflare Access 登录…</p>
-        </section>
-      </main>
-    );
-  }
-
-  if (!session) {
-    return (
-      <main className="auth-shell">
-        <div className="auth-grid" aria-hidden="true" />
+      <div className="auth-shell">
+        <div className="auth-grid" />
         <header className="auth-topbar">
-          <a className="brand" href="/admin">
+          <div className="brand">
             <BrandMark />
-            <span className="brand-lockup">
-              <strong className="brand-wordmark">ArcOnline</strong>
-              <small>QQ GATEWAY</small>
-            </span>
-          </a>
-          <span className="auth-locale">WEBHOOK RELAY</span>
+            <div className="brand-lockup">
+              <div>
+                <span className="brand-wordmark">BOT GATEWAY</span>
+                <small>MULTI-PLATFORM HUB</small>
+              </div>
+            </div>
+          </div>
+          <span className="auth-locale">GATEWAY ADMIN</span>
         </header>
-
-        <section className="auth-content" aria-labelledby="gateway-login-title">
-          <div className="hexagon-title"><span>ARCONLINE BOT GATEWAY / ADMIN ACCESS</span></div>
+        <main className="auth-content">
+          <div className="hexagon-title">ADMIN AUTHENTICATION</div>
           <section className="auth-panel">
             <div className="auth-panel-heading">
-              <span className="auth-eyebrow"><Sparkles size={14} /> GATEWAY CONSOLE</span>
-              <span className="auth-index">01 / 01</span>
+              <p className="auth-eyebrow">
+                <ShieldCheck size={14} />
+                GATEWAY CONSOLE
+              </p>
+              <span className="auth-index">V1 PROTOCOL</span>
             </div>
-            <h1 id="gateway-login-title">进入网关控制台。</h1>
-            <p className="auth-description">输入网关环境变量中的 ADMIN_SECRET，管理多 QQ Bot 回调、Workers 实例与绑定关系。</p>
+            <h1>登录网关管理台</h1>
+            <p className="auth-description">管理聊天机器人（Bots）、后端能力提供方（Workers）及二者之间的可见性与路由矩阵。</p>
             <form className="login-form" onSubmit={handleLogin}>
               <label className="login-field">
-                <span><KeyRound size={14} /> ADMIN SECRET</span>
+                <span>
+                  <KeyRound size={12} />
+                  ADMIN_SECRET
+                </span>
                 <input
                   type="password"
+                  autoComplete="current-password"
+                  placeholder="输入部署配置的 ADMIN_SECRET"
                   value={loginSecret}
                   onChange={(e) => setLoginSecret(e.target.value)}
-                  placeholder="输入 ADMIN_SECRET"
-                  autoComplete="current-password"
-                  autoFocus
                 />
               </label>
-              {loginError ? <p className="login-error" role="alert">{loginError}</p> : null}
-              <Button type="submit" className="login-submit" size="lg" disabled={loginPending}>
-                {loginPending ? <Loader2 className="spin" size={16} /> : <ShieldCheck size={16} />}
-                {loginPending ? "验证中…" : "验证并进入"}
+              {loginError ? <p className="login-error">{loginError}</p> : null}
+              <Button type="submit" size="lg" className="login-submit" disabled={loginPending}>
+                {loginPending ? <Loader2 className="spin" size={15} /> : <KeyRound size={15} />}
+                {loginPending ? "正在验证…" : "进入控制台"}
               </Button>
             </form>
-            <div className="auth-panel-foot"><span>MULTI-BOT ROUTER</span><span>ED25519 WEBHOOK</span></div>
+            <div className="auth-panel-foot">
+              <span>BOTS · WORKERS · GRANTS</span>
+              <span>HTTPONLY SESSION</span>
+            </div>
           </section>
-          <p className="auth-hint">管理会话使用 HttpOnly 签名 Cookie 保护</p>
-        </section>
-      </main>
+        </main>
+      </div>
     );
   }
 
-  const webhookBase = (session.publicBaseUrl || (typeof window !== "undefined" ? window.location.origin : "")).replace(/\/+$/, "");
-
   return (
-    <main className="app-shell">
+    <div className="app-shell">
       <header className="topbar">
-        <a className="brand" href="/admin">
+        <div className="brand">
           <BrandMark />
-          <span className="brand-lockup">
-            <strong className="brand-wordmark">ArcOnline</strong>
-            <small>QQ GATEWAY</small>
-          </span>
-        </a>
+          <div className="brand-lockup">
+            <div>
+              <span className="brand-wordmark">BOT GATEWAY</span>
+              <small>BOTS ↔ WORKERS ROUTING HUB</small>
+            </div>
+          </div>
+        </div>
         <div className="topbar-right">
-          <Button type="button" variant="secondary" size="sm" onClick={() => void loadDashboard()} disabled={refreshing}>
-            <RefreshCw size={13} className={refreshing ? "spin" : undefined} />
+          <Button variant="secondary" size="sm" onClick={() => void loadDashboard()} disabled={refreshing}>
+            <RefreshCw size={13} className={refreshing ? "spin" : ""} />
             刷新
           </Button>
-          <Button type="button" variant="ghost" size="sm" onClick={() => void handleLogout()}>
-            <LogOut size={14} />
+          <Button variant="ghost" size="sm" onClick={() => void handleLogout()}>
+            <LogOut size={13} />
             退出
           </Button>
         </div>
       </header>
 
-      <div className="app-content">
-        <section className="kpi-grid" aria-label="网关概览">
-          <div className="kpi-card accent">
-            <span><Bot size={12} /> QQ BOTS</span>
+      <main className="app-content">
+        <section className="kpi-grid">
+          <div className="kpi-card">
+            <span><Bot size={12} /> BOTS</span>
             <strong>{bots.length}</strong>
           </div>
+          <div className="kpi-card accent">
+            <span><Server size={12} /> WORKERS</span>
+            <strong>{workers.length}</strong>
+          </div>
           <div className="kpi-card">
-            <span><Server size={12} /> WORKERS INSTANCES</span>
-            <strong>{instances.length}</strong>
+            <span><Link2 size={12} /> VISIBILITY GRANTS</span>
+            <strong>{grants.length}</strong>
           </div>
           <div className="kpi-card accent">
-            <span><Link2 size={12} /> USER BINDINGS</span>
-            <strong>{bindings.length}</strong>
-          </div>
-          <div className="kpi-card">
-            <span><Activity size={12} /> WEBHOOK ORIGIN</span>
-            <strong className="kpi-status" title={webhookBase}>{webhookBase}</strong>
+            <span><Activity size={12} /> PUBLIC ORIGIN</span>
+            <strong className="kpi-status">{session.publicBaseUrl || "未配置 PUBLIC_BASE_URL"}</strong>
           </div>
         </section>
 
-        <section className="section-card" id="bots">
+        {/* Bots Section */}
+        <section className="section-card">
           <div className="section-card-head">
             <div>
-              <p className="section-kicker">01 / QQ OPEN PLATFORM</p>
-              <h2>QQ Bot 接入管理</h2>
+              <p className="section-kicker"><Bot size={12} /> AGENTS / PLATFORMS</p>
+              <h2>Bots（聊天平台入口）</h2>
+              <p>接入 QQ Official、Telegram 等多平台机器人，统一验签并路由到可见 Workers。</p>
             </div>
-            <Button type="button" onClick={openNewBotModal}>
-              <Plus size={15} />
-              添加 Bot
+            <Button size="sm" onClick={openNewBotModal}>
+              <Plus size={13} />
+              新增 Bot
             </Button>
           </div>
           <div className="section-card-body">
             {botNotice ? (
               <div className={`inline-banner${botNotice.ok ? "" : " error"}`}>
                 <span>{botNotice.text}</span>
-                <Button type="button" variant="ghost" size="sm" onClick={() => setBotNotice(null)}>关闭</Button>
               </div>
             ) : null}
-
-            {bots.length ? (
+            {bots.length === 0 ? (
+              <div className="empty-state">
+                <strong>尚未注册任何 Bot</strong>
+                <span>点击右上角「新增 Bot」接入 QQ 或 Telegram 机器人。</span>
+              </div>
+            ) : (
               <div className="data-table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>BOT ID</th>
-                      <th>APP ID</th>
+                      <th>Bot ID</th>
+                      <th>平台 / 标识</th>
+                      <th>Webhook 回调地址</th>
                       <th>状态</th>
-                      <th>WEBHOOK 回调地址</th>
                       <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     {bots.map((bot) => {
-                      const webhookUrl = `${webhookBase}/qq/webhook/${encodeURIComponent(bot.id)}`;
+                      const hookUrl = webhookUrlFor(bot);
                       return (
                         <tr key={bot.id}>
-                          <td data-label="BOT ID"><span className="mono-chip">{bot.id}</span></td>
-                          <td data-label="APP ID"><span className="cell-text">{bot.appId}</span></td>
-                          <td data-label="状态"><span className={`status-pill ${bot.enabled ? "on" : "off"}`}>{bot.enabled ? "启用" : "禁用"}</span></td>
-                          <td data-label="WEBHOOK 回调地址"><span className="mono-chip">{webhookUrl}</span></td>
+                          <td data-label="Bot ID">
+                            <div><strong>{bot.id}</strong></div>
+                            {bot.label ? <div className="cell-text" style={{ color: "var(--muted)", fontSize: 11 }}>{bot.label}</div> : null}
+                          </td>
+                          <td data-label="平台">
+                            <div className="tag-list">
+                              <span className="tag-chip accent">{bot.platform.toUpperCase()}</span>
+                              {bot.meta.appId ? <span className="tag-chip">AppID: {bot.meta.appId}</span> : null}
+                              {bot.meta.botUsername ? <span className="tag-chip">@{bot.meta.botUsername}</span> : null}
+                            </div>
+                          </td>
+                          <td data-label="Webhook" className="cell-url">
+                            <span className="mono-chip">
+                              {hookUrl}
+                              <button
+                                type="button"
+                                style={{ border: 0, background: "transparent", cursor: "pointer", padding: 0, display: "inline-flex" }}
+                                title="复制 Webhook 地址"
+                                onClick={() => void copyText(`hook:${bot.id}`, hookUrl)}
+                              >
+                                {copiedKey === `hook:${bot.id}` ? <Check size={12} /> : <Copy size={12} />}
+                              </button>
+                            </span>
+                          </td>
+                          <td data-label="状态">
+                            <span className={`status-pill ${bot.enabled ? "on" : "off"}`}>
+                              {bot.enabled ? "ENABLED" : "DISABLED"}
+                            </span>
+                          </td>
                           <td data-label="操作">
                             <div className="row-actions">
-                              <Button type="button" variant="secondary" size="sm" onClick={() => void copyWebhookUrl(bot.id, webhookBase)}>
-                                {copiedBotId === bot.id ? <Check size={13} /> : <Copy size={13} />}
-                                {copiedBotId === bot.id ? "已复制" : "复制回调"}
+                              <Button variant="secondary" size="sm" onClick={() => void openRoutePreview(bot)}>
+                                <Sparkles size={12} />
+                                指令表
                               </Button>
-                              <Button type="button" variant="secondary" size="sm" onClick={() => openEditBotModal(bot)}>
-                                <Pencil size={13} />
+                              {bot.platform === "telegram" ? (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={busyKey === `sync:${bot.id}`}
+                                  onClick={() => void handleSyncBot(bot)}
+                                >
+                                  {busyKey === `sync:${bot.id}` ? <Loader2 size={12} className="spin" /> : <Send size={12} />}
+                                  同步 TG
+                                </Button>
+                              ) : null}
+                              <Button variant="secondary" size="sm" onClick={() => openEditBotModal(bot)}>
+                                <Pencil size={12} />
                                 编辑
                               </Button>
                               <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                onClick={async () => {
-                                  await apiFetch(`/admin/bots/${encodeURIComponent(bot.id)}`, {
-                                    method: "PATCH",
-                                    body: JSON.stringify({ enabled: !bot.enabled }),
-                                  });
-                                  await loadDashboard();
-                                }}
-                              >
-                                {bot.enabled ? "禁用" : "启用"}
-                              </Button>
-                              <Button
-                                type="button"
                                 variant="danger"
                                 size="sm"
                                 onClick={() => setConfirmState({
-                                  title: `删除 Bot「${bot.id}」`,
-                                  description: "删除后将停止接收该 Bot 的 Webhook 回调，且关联的用户绑定也会一并清除。",
+                                  title: `删除 Bot「${bot.id}」？`,
+                                  description: "删除后该 Bot 及其所有可见性规则都会被移除，无法撤销。",
                                   actionLabel: "确认删除",
                                   onConfirm: async () => {
                                     await apiFetch(`/admin/bots/${encodeURIComponent(bot.id)}`, { method: "DELETE" });
-                                    setBotNotice({ text: `已删除 Bot「${bot.id}」。`, ok: true });
                                     await loadDashboard();
                                   },
                                 })}
                               >
-                                <Trash2 size={13} />
-                                删除
+                                <Trash2 size={12} />
                               </Button>
                             </div>
                           </td>
@@ -577,185 +842,113 @@ export function AdminApp() {
                   </tbody>
                 </table>
               </div>
-            ) : (
-              <div className="empty-state">
-                <strong>暂无已接入的 QQ Bot</strong>
-                <span>点击右上角「添加 Bot」，填写 QQ 开放平台 AppID 与 AppSecret。</span>
-              </div>
             )}
           </div>
         </section>
 
-        <section className="section-card" id="instances">
+        {/* Workers Section */}
+        <section className="section-card">
           <div className="section-card-head">
             <div>
-              <p className="section-kicker">02 / ARCAEA WORKERS</p>
-              <h2>Workers 实例管理</h2>
+              <p className="section-kicker"><Server size={12} /> PROVIDERS / UPSTREAMS</p>
+              <h2>Workers（后端子站 / 能力提供方）</h2>
+              <p>支持接收事件的交互式 Worker，以及不填 Endpoint 的纯主动推送型服务。</p>
             </div>
-            <Button type="button" onClick={openNewInstanceModal}>
-              <Plus size={15} />
-              添加实例
+            <Button size="sm" onClick={openNewWorkerModal}>
+              <Plus size={13} />
+              新增 Worker
             </Button>
           </div>
           <div className="section-card-body">
-            {instNotice ? (
-              <div className={`inline-banner${instNotice.ok ? "" : " error"}`}>
-                <span>{instNotice.text}</span>
-                <Button type="button" variant="ghost" size="sm" onClick={() => setInstNotice(null)}>关闭</Button>
+            {workerNotice ? (
+              <div className={`inline-banner${workerNotice.ok ? "" : " error"}`}>
+                <span>{workerNotice.text}</span>
               </div>
             ) : null}
-
-            {instances.length ? (
+            {workers.length === 0 ? (
+              <div className="empty-state">
+                <strong>尚未注册任何 Worker</strong>
+                <span>注册子站后，通过下方可见性矩阵即可将其开放给任意 Bot。</span>
+              </div>
+            ) : (
               <div className="data-table-wrap">
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>USER CODE</th>
-                      <th>BASE URL</th>
-                      <th>出图模式</th>
-                      <th>备注</th>
+                      <th>Worker</th>
+                      <th>入站 Endpoint & Manifest</th>
                       <th>状态</th>
                       <th>操作</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {instances.map((inst) => {
-                      const testResult = testResults[inst.id];
-                      return (
-                        <tr key={inst.id}>
-                          <td data-label="USER CODE"><span className="mono-chip">{inst.id}</span></td>
-                          <td data-label="BASE URL">
-                            <div className="cell-url">{inst.baseUrl}</div>
-                            {testResult ? (
-                              <div className={`test-result-note${testResult.ok ? "" : " error"}`}>{testResult.text}</div>
-                            ) : null}
-                          </td>
-                          <td data-label="出图模式"><span className="mono-chip">{inst.imageMode}</span></td>
-                          <td data-label="备注"><span className="cell-text">{inst.label || "—"}</span></td>
-                          <td data-label="状态"><span className={`status-pill ${inst.enabled ? "on" : "off"}`}>{inst.enabled ? "启用" : "禁用"}</span></td>
-                          <td data-label="操作">
-                            <div className="row-actions">
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                disabled={testingId === inst.id}
-                                onClick={() => void testInstanceConnection(inst.id)}
-                              >
-                                {testingId === inst.id ? <Loader2 size={13} className="spin" /> : <Activity size={13} />}
-                                测试连接
-                              </Button>
-                              <Button type="button" variant="secondary" size="sm" onClick={() => openEditInstanceModal(inst)}>
-                                <Pencil size={13} />
-                                编辑
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="sm"
-                                onClick={async () => {
-                                  await apiFetch(`/admin/instances/${encodeURIComponent(inst.id)}`, {
-                                    method: "PATCH",
-                                    body: JSON.stringify({ enabled: !inst.enabled }),
-                                  });
-                                  await loadDashboard();
-                                }}
-                              >
-                                {inst.enabled ? "禁用" : "启用"}
-                              </Button>
-                              <Button
-                                type="button"
-                                variant="danger"
-                                size="sm"
-                                onClick={() => setConfirmState({
-                                  title: `删除实例「${inst.id}」`,
-                                  description: "删除后该实例对应的 QQ 绑定关系也会清除，用户需要重新 /bind 绑定。",
-                                  actionLabel: "确认删除",
-                                  onConfirm: async () => {
-                                    await apiFetch(`/admin/instances/${encodeURIComponent(inst.id)}`, { method: "DELETE" });
-                                    setInstNotice({ text: `已删除实例「${inst.id}」。`, ok: true });
-                                    await loadDashboard();
-                                  },
-                                })}
-                              >
-                                <Trash2 size={13} />
-                                删除
-                              </Button>
+                    {workers.map((worker) => (
+                      <tr key={worker.id}>
+                        <td data-label="Worker">
+                          <div><strong>{worker.name}</strong> <span className="tag-chip">{worker.id}</span></div>
+                          {worker.description ? <div style={{ color: "var(--muted)", fontSize: 11, marginTop: 4 }}>{worker.description}</div> : null}
+                        </td>
+                        <td data-label="Endpoint & Manifest" className="cell-url">
+                          <div>{worker.endpointUrl ? <span className="mono-chip">{worker.endpointUrl}</span> : <span className="tag-chip">仅出站推送</span>}</div>
+                          {worker.manifest?.commands.length ? (
+                            <div className="tag-list" style={{ marginTop: 6 }}>
+                              {worker.manifest.namespace ? <span className="tag-chip accent">/{worker.manifest.namespace}</span> : null}
+                              {worker.manifest.commands.map((cmd) => (
+                                <span key={cmd.name} className="tag-chip">/{cmd.name}</span>
+                              ))}
                             </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="empty-state">
-                <strong>暂无已登记的 Workers 实例</strong>
-                <span>点击右上角「添加实例」，填入部署地址和 BOT_BRIDGE_SECRET。</span>
-              </div>
-            )}
-          </div>
-        </section>
-
-        <section className="section-card" id="bindings">
-          <div className="section-card-head">
-            <div>
-              <p className="section-kicker">03 / ROUTE MAPPINGS</p>
-              <h2>QQ 用户绑定关系</h2>
-            </div>
-          </div>
-          <div className="section-card-body">
-            {bindNotice ? (
-              <div className={`inline-banner${bindNotice.ok ? "" : " error"}`}>
-                <span>{bindNotice.text}</span>
-                <Button type="button" variant="ghost" size="sm" onClick={() => setBindNotice(null)}>关闭</Button>
-              </div>
-            ) : null}
-
-            {bindings.length ? (
-              <div className="data-table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>BOT ID</th>
-                      <th>场景</th>
-                      <th>USER OPENID</th>
-                      <th>目标 USER CODE</th>
-                      <th>更新时间</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {bindings.map((b) => (
-                      <tr key={`${b.botId}:${b.scene}:${b.openid}`}>
-                        <td data-label="BOT ID"><span className="mono-chip">{b.botId}</span></td>
-                        <td data-label="场景"><span className="cell-text">{b.scene.toUpperCase()}</span></td>
-                        <td data-label="USER OPENID"><span className="mono-chip">{b.openid}</span></td>
-                        <td data-label="目标 USER CODE"><span className="mono-chip">{b.instanceId}</span></td>
-                        <td data-label="更新时间"><span className="cell-text">{new Date(b.updatedAt).toLocaleString("zh-CN", { hour12: false })}</span></td>
+                          ) : null}
+                          {pingResults[worker.id] ? (
+                            <div className={`test-result-note${pingResults[worker.id].ok ? "" : " error"}`}>
+                              {pingResults[worker.id].text}
+                            </div>
+                          ) : null}
+                        </td>
+                        <td data-label="状态">
+                          <span className={`status-pill ${worker.enabled ? "on" : "off"}`}>
+                            {worker.enabled ? "ENABLED" : "DISABLED"}
+                          </span>
+                        </td>
                         <td data-label="操作">
                           <div className="row-actions">
+                            {worker.endpointUrl ? (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={busyKey === `ping:${worker.id}`}
+                                onClick={() => void handlePingWorker(worker)}
+                              >
+                                {busyKey === `ping:${worker.id}` ? <Loader2 size={12} className="spin" /> : <Activity size={12} />}
+                                探测 / 同步
+                              </Button>
+                            ) : null}
                             <Button
-                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={busyKey === `rotate:${worker.id}`}
+                              onClick={() => void handleRotateToken(worker)}
+                            >
+                              <KeyRound size={12} />
+                              轮换 Token
+                            </Button>
+                            <Button variant="secondary" size="sm" onClick={() => openEditWorkerModal(worker)}>
+                              <Pencil size={12} />
+                              编辑
+                            </Button>
+                            <Button
                               variant="danger"
                               size="sm"
                               onClick={() => setConfirmState({
-                                title: "解除 QQ 绑定",
-                                description: `确认解除 OpenID「${b.openid}」与实例「${b.instanceId}」的绑定吗？`,
-                                actionLabel: "确认解绑",
+                                title: `删除 Worker「${worker.id}」？`,
+                                description: "删除后关联的可见性规则与 API Token 会立即失效。",
+                                actionLabel: "确认删除",
                                 onConfirm: async () => {
-                                  await apiFetch(
-                                    `/admin/bindings/${encodeURIComponent(b.botId)}/${encodeURIComponent(b.scene)}/${encodeURIComponent(b.openid)}`,
-                                    { method: "DELETE" },
-                                  );
-                                  setBindNotice({ text: `已解除 ${b.openid} 的绑定。`, ok: true });
+                                  await apiFetch(`/admin/workers/${encodeURIComponent(worker.id)}`, { method: "DELETE" });
                                   await loadDashboard();
                                 },
                               })}
                             >
-                              <Unlink size={13} />
-                              解绑
+                              <Trash2 size={12} />
                             </Button>
                           </div>
                         </td>
@@ -764,140 +957,369 @@ export function AdminApp() {
                   </tbody>
                 </table>
               </div>
-            ) : (
+            )}
+          </div>
+        </section>
+
+        {/* Grants Section */}
+        <section className="section-card">
+          <div className="section-card-head">
+            <div>
+              <p className="section-kicker"><Link2 size={12} /> VISIBILITY & ROUTING MATRIX</p>
+              <h2>Bot ↔ Worker 可见性策略</h2>
+              <p>控制哪些 Bot 能调用哪些 Worker 的指令，以及 Worker 能通过哪些 Bot 主动推送消息。</p>
+            </div>
+            <Button size="sm" onClick={() => openGrantModal()} disabled={bots.length === 0 || workers.length === 0}>
+              <Plus size={13} />
+              配置授权
+            </Button>
+          </div>
+          <div className="section-card-body">
+            {grantNotice ? (
+              <div className={`inline-banner${grantNotice.ok ? "" : " error"}`}>
+                <span>{grantNotice.text}</span>
+              </div>
+            ) : null}
+            {grants.length === 0 ? (
               <div className="empty-state">
-                <strong>暂无绑定记录</strong>
-                <span>在面板点击「绑定 QQ」生成绑定码后私聊机器人即可建立映射。</span>
+                <strong>尚未配置任何 Bot ↔ Worker 关系</strong>
+                <span>未授权的 Worker 对 Bot 默认不可见，点击「配置授权」按需开放。</span>
+              </div>
+            ) : (
+              <div className="data-table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Bot → Worker</th>
+                      <th>入站路由</th>
+                      <th>主动推送</th>
+                      <th>优先级 / 状态</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {grants.map((grant) => (
+                      <tr key={`${grant.botId}:${grant.workerId}`}>
+                        <td data-label="映射">
+                          <span className="mono-chip">{grant.botId} ↔ {grant.workerId}</span>
+                        </td>
+                        <td data-label="入站路由">
+                          <div className="tag-list">
+                            <span className="tag-chip accent">{MODE_LABELS[grant.inboundMode]}</span>
+                            {grant.commandPrefix ? <span className="tag-chip">前缀 {grant.commandPrefix}</span> : null}
+                            {grant.exposeAliases ? <span className="tag-chip">暴露别名</span> : <span className="tag-chip">仅前缀</span>}
+                            {grant.allowedScenes.map((s) => <span key={s} className="tag-chip">{s}</span>)}
+                          </div>
+                        </td>
+                        <td data-label="主动推送">
+                          {grant.allowProactive ? (
+                            <div className="tag-list">
+                              <span className="tag-chip accent">允许</span>
+                              {grant.proactiveScenes.map((s) => <span key={s} className="tag-chip">{s}</span>)}
+                            </div>
+                          ) : <span style={{ color: "var(--muted)" }}>禁止</span>}
+                        </td>
+                        <td data-label="优先级">
+                          <div className="tag-list">
+                            <span className="tag-chip">P{grant.priority}</span>
+                            <span className={`status-pill ${grant.enabled ? "on" : "off"}`}>{grant.enabled ? "ON" : "OFF"}</span>
+                          </div>
+                        </td>
+                        <td data-label="操作">
+                          <div className="row-actions">
+                            <Button variant="secondary" size="sm" onClick={() => openGrantModal(grant)}>
+                              <Pencil size={12} />
+                              编辑
+                            </Button>
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              onClick={() => setConfirmState({
+                                title: `移除 ${grant.botId} ↔ ${grant.workerId}？`,
+                                description: "移除后该 Bot 将不再可见此 Worker，且 Worker 无法再通过该 Bot 推送消息。",
+                                actionLabel: "确认移除",
+                                onConfirm: async () => {
+                                  await apiFetch(`/admin/grants/${encodeURIComponent(grant.botId)}/${encodeURIComponent(grant.workerId)}`, { method: "DELETE" });
+                                  await loadDashboard();
+                                },
+                              })}
+                            >
+                              <Trash2 size={12} />
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
         </section>
-      </div>
+      </main>
 
       <footer className="footer">
-        <span>ARCONLINE QQ BOT GATEWAY</span>
-        <span>SHARED MULTI-TENANT WEBHOOK ROUTER</span>
+        <span>BOT GATEWAY · PROTOCOL V1</span>
+        <span>AUTH: {session.authMode === "access" ? "CLOUDFLARE ACCESS" : "ADMIN_SECRET"}</span>
       </footer>
 
+      {/* Bot Dialog */}
       <Dialog open={botModalOpen} onOpenChange={setBotModalOpen}>
         <DialogContent>
-          <DialogTitle>{editingBot ? `编辑 Bot「${editingBot.id}」` : "添加 QQ Bot"}</DialogTitle>
-          <DialogDescription>
-            {editingBot
-              ? "修改 AppID 或轮换 AppSecret（AppSecret 留空则保持原密钥不变）。"
-              : "填写自定义 Bot ID 与 QQ 开放平台凭证，保存后即可复制对应的 Webhook URL。"}
-          </DialogDescription>
-          <form className="dialog-form" onSubmit={submitBot}>
+          <DialogTitle>{editingBot ? `编辑 Bot「${editingBot.id}」` : "新增 Bot"}</DialogTitle>
+          <DialogDescription>平台凭据会使用 MASTER_KEY 加密存库；编辑时留空密钥字段代表保持原值不变。</DialogDescription>
+          <form className="dialog-form" onSubmit={handleSaveBot}>
             {!editingBot ? (
-              <label className="form-field">
-                <span>BOT ID（用于回调路径）</span>
-                <input
-                  required
-                  pattern="[A-Za-z0-9_-]{1,64}"
-                  value={botId}
-                  onChange={(e) => setBotId(e.target.value)}
-                  placeholder="例如 main 或 indev"
-                />
-              </label>
+              <>
+                <label className="form-field">
+                  <span>BOT ID</span>
+                  <input required placeholder="如 qq-main / tg-main" value={botId} onChange={(e) => setBotId(e.target.value)} />
+                </label>
+                <label className="form-field">
+                  <span>PLATFORM</span>
+                  <select value={botPlatform} onChange={(e) => setBotPlatform(e.target.value as Platform)}>
+                    <option value="qq">QQ Official Bot</option>
+                    <option value="telegram">Telegram Bot</option>
+                  </select>
+                </label>
+              </>
             ) : null}
             <label className="form-field">
-              <span>APP ID</span>
-              <input
-                required
-                value={botAppId}
-                onChange={(e) => setBotAppId(e.target.value)}
-                placeholder="QQ 开放平台 AppID"
-              />
+              <span>显示名称（可选）</span>
+              <input placeholder="如 主力 QQ 机器人" value={botLabel} onChange={(e) => setBotLabel(e.target.value)} />
             </label>
-            <label className="form-field">
-              <span>{editingBot ? "APP SECRET（留空保持不变）" : "APP SECRET"}</span>
-              <input
-                type="password"
-                required={!editingBot}
-                value={botSecret}
-                onChange={(e) => setBotSecret(e.target.value)}
-                placeholder={editingBot ? "留空则不修改密钥" : "QQ 开放平台 AppSecret"}
-              />
-            </label>
+            {botPlatform === "qq" ? (
+              <>
+                <label className="form-field">
+                  <span>QQ APP ID</span>
+                  <input required={!editingBot} value={qqAppId} onChange={(e) => setQqAppId(e.target.value)} />
+                </label>
+                <label className="form-field">
+                  <span>QQ CLIENT SECRET</span>
+                  <input type="password" required={!editingBot} placeholder={editingBot ? "留空保持不变" : ""} value={qqSecret} onChange={(e) => setQqSecret(e.target.value)} />
+                </label>
+              </>
+            ) : (
+              <>
+                <label className="form-field">
+                  <span>TELEGRAM BOT TOKEN</span>
+                  <input type="password" required={!editingBot} placeholder={editingBot ? "留空保持不变" : "123456:ABC-DEF..."} value={tgToken} onChange={(e) => setTgToken(e.target.value)} />
+                </label>
+                <label className="form-field">
+                  <span>WEBHOOK SECRET TOKEN</span>
+                  <input type="password" required={!editingBot} placeholder={editingBot ? "留空保持不变" : "8-256 位随机字符串"} value={tgSecret} onChange={(e) => setTgSecret(e.target.value)} />
+                </label>
+                <label className="form-field">
+                  <span>BOT USERNAME（可选，群聊去 @ 后缀）</span>
+                  <input placeholder="my_bot" value={tgUsername} onChange={(e) => setTgUsername(e.target.value)} />
+                </label>
+              </>
+            )}
+            <div className="check-row">
+              <label><input type="checkbox" checked={botEnabled} onChange={(e) => setBotEnabled(e.target.checked)} /> 启用该 Bot</label>
+            </div>
             {botModalError ? <p className="login-error">{botModalError}</p> : null}
             <div className="dialog-actions">
               <Button type="button" variant="secondary" onClick={() => setBotModalOpen(false)}>取消</Button>
-              <Button type="submit" disabled={botSaving}>
-                {botSaving ? <Loader2 size={14} className="spin" /> : null}
-                {botSaving ? "保存中…" : "保存 Bot"}
-              </Button>
+              <Button type="submit" disabled={botSaving}>{botSaving ? "保存中…" : "保存"}</Button>
             </div>
           </form>
         </DialogContent>
       </Dialog>
 
-      <Dialog open={instModalOpen} onOpenChange={setInstModalOpen}>
+      {/* Worker Dialog */}
+      <Dialog open={workerModalOpen} onOpenChange={setWorkerModalOpen}>
         <DialogContent>
-          <DialogTitle>{editingInst ? `编辑实例「${editingInst.id}」` : "添加 Workers 实例"}</DialogTitle>
-          <DialogDescription>
-            {editingInst
-              ? "修改实例地址、出图模式、备注或轮换桥接密钥（留空则保持原密钥不变）。"
-              : "保存时会自动请求实例 /api/bot/profile 获取 Arcaea User Code 作为实例标识。"}
-          </DialogDescription>
-          <form className="dialog-form" onSubmit={submitInstance}>
+          <DialogTitle>{editingWorker ? `编辑 Worker「${editingWorker.id}」` : "新增 Worker"}</DialogTitle>
+          <DialogDescription>创建后将生成独立 API Token（供 Worker 调网关出站）与 HMAC Signing Secret（供 Worker 验收入站事件）。</DialogDescription>
+          <form className="dialog-form" onSubmit={handleSaveWorker}>
+            {!editingWorker ? (
+              <label className="form-field">
+                <span>WORKER ID</span>
+                <input required placeholder="如 arconline / blog / ops" value={workerId} onChange={(e) => setWorkerId(e.target.value)} />
+              </label>
+            ) : null}
             <label className="form-field">
-              <span>BASE URL</span>
-              <input
-                type="url"
-                required
-                value={instUrl}
-                onChange={(e) => setInstUrl(e.target.value)}
-                placeholder="https://arc.moeblue.top"
-              />
+              <span>显示名称</span>
+              <input required placeholder="如 ArcOnline" value={workerName} onChange={(e) => setWorkerName(e.target.value)} />
             </label>
             <label className="form-field">
-              <span>{editingInst ? "BOT_BRIDGE_SECRET（留空保持不变）" : "BOT_BRIDGE_SECRET"}</span>
-              <input
-                type="password"
-                required={!editingInst}
-                value={instSecret}
-                onChange={(e) => setInstSecret(e.target.value)}
-                placeholder={editingInst ? "留空则不修改密钥" : "对应 Worker 的 BOT_BRIDGE_SECRET"}
-              />
+              <span>简介（显示在 /help 中）</span>
+              <input placeholder="如 Arcaea B50 成绩同步与查询" value={workerDesc} onChange={(e) => setWorkerDesc(e.target.value)} />
             </label>
             <label className="form-field">
-              <span>出图模式</span>
-              <select value={instMode} onChange={(e) => setInstMode(e.target.value as ImageMode)}>
-                <option value="official">official（官方 B50 图 + 摘要）</option>
-                <option value="text">text（仅文本 B50）</option>
-                <option value="custom">custom（自绘 B50）</option>
+              <span>INBOUND ENDPOINT URL（纯推送服务可留空）</span>
+              <input placeholder="https://worker.example.com/api/bot/gateway" value={workerUrl} onChange={(e) => setWorkerUrl(e.target.value)} />
+            </label>
+            <label className="form-field">
+              <span>SIGNING SECRET（新增留空自动生成，编辑留空保持不变）</span>
+              <input type="password" value={workerSignSecret} onChange={(e) => setWorkerSignSecret(e.target.value)} />
+            </label>
+            <div className="check-row">
+              <label><input type="checkbox" checked={workerEnabled} onChange={(e) => setWorkerEnabled(e.target.checked)} /> 启用该 Worker</label>
+            </div>
+            {workerModalError ? <p className="login-error">{workerModalError}</p> : null}
+            <div className="dialog-actions">
+              <Button type="button" variant="secondary" onClick={() => setWorkerModalOpen(false)}>取消</Button>
+              <Button type="submit" disabled={workerSaving}>{workerSaving ? "保存中…" : "保存"}</Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Grant Dialog */}
+      <Dialog open={grantModalOpen} onOpenChange={setGrantModalOpen}>
+        <DialogContent>
+          <DialogTitle>配置 Bot ↔ Worker 可见性</DialogTitle>
+          <DialogDescription>决定该 Bot 能否路由指令到此 Worker，以及 Worker 能否借此 Bot 主动发消息。</DialogDescription>
+          <form className="dialog-form" onSubmit={handleSaveGrant}>
+            <label className="form-field">
+              <span>BOT</span>
+              <select value={grantBotId} onChange={(e) => setGrantBotId(e.target.value)}>
+                {bots.map((b) => <option key={b.id} value={b.id}>{b.id} ({b.platform})</option>)}
               </select>
             </label>
             <label className="form-field">
-              <span>备注名称（可选）</span>
-              <input
-                value={instLabel}
-                onChange={(e) => setInstLabel(e.target.value)}
-                placeholder="留空自动使用玩家昵称"
-              />
+              <span>WORKER</span>
+              <select value={grantWorkerId} onChange={(e) => setGrantWorkerId(e.target.value)}>
+                {workers.map((w) => <option key={w.id} value={w.id}>{w.name} ({w.id})</option>)}
+              </select>
             </label>
-            {instModalError ? <p className="login-error">{instModalError}</p> : null}
+            <label className="form-field">
+              <span>入站模式</span>
+              <select value={grantMode} onChange={(e) => setGrantMode(e.target.value as InboundMode)}>
+                <option value="commands">指令路由（推荐，按前缀/别名分发）</option>
+                <option value="default">默认兜底（未命中指令的消息都转给它）</option>
+                <option value="exclusive">独占路由（该 Bot 专属）</option>
+                <option value="disabled">仅出站（不接收用户指令）</option>
+              </select>
+            </label>
+            <label className="form-field">
+              <span>命令前缀覆盖（可选，如 /arc；留空则沿用 Worker Manifest namespace）</span>
+              <input placeholder="/arc" value={grantPrefix} onChange={(e) => setGrantPrefix(e.target.value)} />
+            </label>
+            <label className="form-field">
+              <span>优先级（数值越小越优先，默认 100）</span>
+              <input type="number" min={0} max={10000} value={grantPriority} onChange={(e) => setGrantPriority(e.target.value)} />
+            </label>
+            <div className="check-row">
+              <label><input type="checkbox" checked={grantEnabled} onChange={(e) => setGrantEnabled(e.target.checked)} /> 启用规则</label>
+              <label><input type="checkbox" checked={grantExposeAliases} onChange={(e) => setGrantExposeAliases(e.target.checked)} /> 暴露顶层命令别名（如 /b50）</label>
+            </div>
+            <div className="form-field">
+              <span>入站允许场景</span>
+              <div className="check-row">
+                <label><input type="checkbox" checked={grantAllowC2C} onChange={(e) => setGrantAllowC2C(e.target.checked)} /> 私聊 (c2c)</label>
+                <label><input type="checkbox" checked={grantAllowGroup} onChange={(e) => setGrantAllowGroup(e.target.checked)} /> 群聊 (group)</label>
+              </div>
+            </div>
+            <div className="form-field">
+              <span>主动推送权限</span>
+              <div className="check-row">
+                <label><input type="checkbox" checked={grantProactive} onChange={(e) => setGrantProactive(e.target.checked)} /> 允许此 Worker 通过该 Bot 主动推消息</label>
+              </div>
+              {grantProactive ? (
+                <div className="check-row">
+                  <label><input type="checkbox" checked={grantProactiveC2C} onChange={(e) => setGrantProactiveC2C(e.target.checked)} /> 私聊推送</label>
+                  <label><input type="checkbox" checked={grantProactiveGroup} onChange={(e) => setGrantProactiveGroup(e.target.checked)} /> 群聊推送</label>
+                </div>
+              ) : null}
+            </div>
+            {grantModalError ? <p className="login-error">{grantModalError}</p> : null}
             <div className="dialog-actions">
-              <Button type="button" variant="secondary" onClick={() => setInstModalOpen(false)}>取消</Button>
-              <Button type="submit" disabled={instSaving}>
-                {instSaving ? <Loader2 size={14} className="spin" /> : null}
-                {instSaving ? "保存中…" : "保存实例"}
-              </Button>
+              <Button type="button" variant="secondary" onClick={() => setGrantModalOpen(false)}>取消</Button>
+              <Button type="submit" disabled={grantSaving}>{grantSaving ? "保存中…" : "保存"}</Button>
             </div>
           </form>
         </DialogContent>
       </Dialog>
 
+      {/* One-time secret reveal dialog */}
+      <Dialog open={Boolean(revealedSecret)} onOpenChange={(open) => { if (!open) setRevealedSecret(null); }}>
+        <DialogContent>
+          <DialogTitle>{revealedSecret?.title}</DialogTitle>
+          <DialogDescription>请立即保存到目标 Worker 的环境变量中，关闭此窗口后网关不会再展示明文。</DialogDescription>
+          {revealedSecret ? (
+            <div>
+              <div className="secret-box">
+                <strong style={{ fontSize: 11 }}>BOT_GATEWAY_API_TOKEN (Worker → Gateway Bearer)</strong>
+                <code>{revealedSecret.apiToken}</code>
+                <div>
+                  <Button size="sm" variant="secondary" onClick={() => void copyText("rev-api", revealedSecret.apiToken)}>
+                    {copiedKey === "rev-api" ? <Check size={12} /> : <Copy size={12} />}
+                    复制 API Token
+                  </Button>
+                </div>
+              </div>
+              {revealedSecret.signingSecret ? (
+                <div className="secret-box">
+                  <strong style={{ fontSize: 11 }}>BOT_GATEWAY_SIGNING_SECRET (Gateway → Worker HMAC)</strong>
+                  <code>{revealedSecret.signingSecret}</code>
+                  <div>
+                    <Button size="sm" variant="secondary" onClick={() => void copyText("rev-sign", revealedSecret.signingSecret!)}>
+                      {copiedKey === "rev-sign" ? <Check size={12} /> : <Copy size={12} />}
+                      复制 Signing Secret
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+              <div className="dialog-actions" style={{ marginTop: 16 }}>
+                <Button onClick={() => setRevealedSecret(null)}>我已保存</Button>
+              </div>
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
+
+      {/* Bot route preview dialog */}
+      <Dialog open={Boolean(routePreviewBot)} onOpenChange={(open) => { if (!open) setRoutePreviewBot(null); }}>
+        <DialogContent>
+          <DialogTitle>Bot「{routePreviewBot?.id}」生效指令表</DialogTitle>
+          <DialogDescription>以下指令由当前已启用的可见性规则与 Worker Manifest 动态汇总生成。</DialogDescription>
+          {!routePreview ? (
+            <div style={{ padding: 20, textAlign: "center" }}><Loader2 className="spin" size={20} /></div>
+          ) : (
+            <div style={{ display: "grid", gap: 10, marginTop: 14 }}>
+              {routePreview.routes.length === 0 ? (
+                <p style={{ color: "var(--muted)", fontSize: 12 }}>当前未暴露任何显式指令（请先配置授权并探测 Worker Manifest）。</p>
+              ) : (
+                routePreview.routes.map((r) => (
+                  <div key={`${r.trigger}:${r.workerId}`} className="secret-box" style={{ marginTop: 0 }}>
+                    <div className="tag-list">
+                      <span className="mono-chip">{r.trigger}</span>
+                      <span className="tag-chip accent">{r.workerName}</span>
+                      {r.scenes.map((s) => <span key={s} className="tag-chip">{s}</span>)}
+                    </div>
+                    <span style={{ fontSize: 11, color: "var(--muted)" }}>{r.description}</span>
+                  </div>
+                ))
+              )}
+              {routePreview.defaultWorkerId ? (
+                <p style={{ fontSize: 12, margin: 0 }}>默认兜底 Worker：<strong>{routePreview.defaultWorkerId}</strong></p>
+              ) : null}
+              {routePreview.conflicts.length > 0 ? (
+                <div className="inline-banner error" style={{ marginBottom: 0 }}>
+                  <div>
+                    <strong>检测到 {routePreview.conflicts.length} 处指令冲突（按优先级仲裁）：</strong>
+                    {routePreview.conflicts.map((c, idx) => (
+                      <div key={idx}>{c.trigger} → 由 {c.winnerWorkerId} 胜出（遮蔽 {c.shadowedWorkerId}）</div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm dialog */}
       <Dialog open={Boolean(confirmState)} onOpenChange={(open) => { if (!open && !confirmPending) setConfirmState(null); }}>
         <DialogContent>
           <DialogTitle>{confirmState?.title}</DialogTitle>
           <DialogDescription>{confirmState?.description}</DialogDescription>
-          <div className="dialog-actions" style={{ marginTop: "20px" }}>
-            <Button type="button" variant="secondary" disabled={confirmPending} onClick={() => setConfirmState(null)}>
-              取消
-            </Button>
+          <div className="dialog-actions" style={{ marginTop: 18 }}>
+            <Button variant="secondary" disabled={confirmPending} onClick={() => setConfirmState(null)}>取消</Button>
             <Button
-              type="button"
               variant="danger"
               disabled={confirmPending}
               onClick={async () => {
@@ -911,12 +1333,11 @@ export function AdminApp() {
                 }
               }}
             >
-              {confirmPending ? <Loader2 size={14} className="spin" /> : null}
-              {confirmState?.actionLabel || "确认"}
+              {confirmPending ? "处理中…" : confirmState?.actionLabel}
             </Button>
           </div>
         </DialogContent>
       </Dialog>
-    </main>
+    </div>
   );
 }

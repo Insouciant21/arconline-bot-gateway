@@ -1,33 +1,169 @@
+import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { decryptSecret, encryptSecret } from "../crypto/aes.js";
-
-export type ImageMode = "official" | "custom" | "text";
+import {
+  normalizePrefix,
+  parseScenes,
+  validateManifest,
+  type BotCredentials,
+  type InboundMode,
+  type Platform,
+  type QqCredentials,
+  type Scene,
+  type TelegramCredentials,
+  type WorkerManifest,
+} from "../protocol/types.js";
 
 export interface BotRecord {
   id: string;
-  appId: string;
-  clientSecret: string;
-  enabled: boolean;
-  createdAt: string;
-}
-
-export interface InstanceRecord {
-  id: string;
-  baseUrl: string;
-  bridgeSecret: string;
-  imageMode: ImageMode;
+  platform: Platform;
   label: string | null;
+  credentials: BotCredentials;
   enabled: boolean;
-  createdAt: string;
-}
-
-interface BindingRecord {
-  botId: string;
-  scene: "c2c";
-  openid: string;
-  instanceId: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface BotPublicView {
+  id: string;
+  platform: Platform;
+  label: string | null;
+  meta: {
+    appId?: string;
+    botUsername?: string;
+  };
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkerRecord {
+  id: string;
+  name: string;
+  description: string | null;
+  endpointUrl: string | null;
+  signingSecret: string;
+  apiTokenHash: string;
+  manifest: WorkerManifest | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkerPublicView {
+  id: string;
+  name: string;
+  description: string | null;
+  endpointUrl: string | null;
+  manifest: WorkerManifest | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GrantRecord {
+  botId: string;
+  workerId: string;
+  enabled: boolean;
+  inboundMode: InboundMode;
+  commandPrefix: string | null;
+  exposeAliases: boolean;
+  allowedScenes: Scene[];
+  allowProactive: boolean;
+  proactiveScenes: Scene[];
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function sha256Hex(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function generateWorkerApiToken(): string {
+  return `gw_wrk_${randomBytes(32).toString("hex")}`;
+}
+
+export function generateSigningSecret(): string {
+  return `gw_sec_${randomBytes(32).toString("hex")}`;
+}
+
+export function toBotPublicView(bot: BotRecord): BotPublicView {
+  const meta: BotPublicView["meta"] = {};
+  if (bot.platform === "qq") {
+    meta.appId = (bot.credentials as QqCredentials).appId;
+  } else if (bot.platform === "telegram") {
+    const username = (bot.credentials as TelegramCredentials).botUsername;
+    if (username) meta.botUsername = username;
+  }
+  return {
+    id: bot.id,
+    platform: bot.platform,
+    label: bot.label,
+    meta,
+    enabled: bot.enabled,
+    createdAt: bot.createdAt,
+    updatedAt: bot.updatedAt,
+  };
+}
+
+export function toWorkerPublicView(worker: WorkerRecord): WorkerPublicView {
+  return {
+    id: worker.id,
+    name: worker.name,
+    description: worker.description,
+    endpointUrl: worker.endpointUrl,
+    manifest: worker.manifest,
+    enabled: worker.enabled,
+    createdAt: worker.createdAt,
+    updatedAt: worker.updatedAt,
+  };
+}
+
+interface RawBotRow {
+  id: string;
+  platform: Platform;
+  label: string | null;
+  credentials_enc: string;
+  enabled: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawWorkerRow {
+  id: string;
+  name: string;
+  description: string | null;
+  endpoint_url: string | null;
+  signing_secret_enc: string;
+  api_token_hash: string;
+  manifest_json: string | null;
+  enabled: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawGrantRow {
+  bot_id: string;
+  worker_id: string;
+  enabled: number;
+  inbound_mode: InboundMode;
+  command_prefix: string | null;
+  expose_aliases: number;
+  allowed_scenes_json: string;
+  allow_proactive: number;
+  proactive_scenes_json: string;
+  priority: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function parseJsonScenes(raw: string, fallback: Scene[]): Scene[] {
+  try {
+    return parseScenes(JSON.parse(raw), fallback);
+  } catch {
+    return fallback;
+  }
 }
 
 export class GatewayRepository {
@@ -36,45 +172,118 @@ export class GatewayRepository {
     private readonly masterKey: string,
   ) {}
 
-  upsertBot(input: { id: string; appId: string; clientSecret: string; enabled?: boolean }): BotRecord {
+  private mapBot(row: RawBotRow): BotRecord {
+    const credentials = JSON.parse(decryptSecret(row.credentials_enc, this.masterKey)) as BotCredentials;
+    return {
+      id: row.id,
+      platform: row.platform,
+      label: row.label,
+      credentials,
+      enabled: row.enabled === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapWorker(row: RawWorkerRow): WorkerRecord {
+    let manifest: WorkerManifest | null = null;
+    if (row.manifest_json) {
+      try {
+        manifest = validateManifest(JSON.parse(row.manifest_json));
+      } catch {
+        manifest = null;
+      }
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      endpointUrl: row.endpoint_url,
+      signingSecret: decryptSecret(row.signing_secret_enc, this.masterKey),
+      apiTokenHash: row.api_token_hash,
+      manifest,
+      enabled: row.enabled === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapGrant(row: RawGrantRow): GrantRecord {
+    return {
+      botId: row.bot_id,
+      workerId: row.worker_id,
+      enabled: row.enabled === 1,
+      inboundMode: row.inbound_mode,
+      commandPrefix: row.command_prefix,
+      exposeAliases: row.expose_aliases === 1,
+      allowedScenes: parseJsonScenes(row.allowed_scenes_json, ["c2c"]),
+      allowProactive: row.allow_proactive === 1,
+      proactiveScenes: parseJsonScenes(row.proactive_scenes_json, ["c2c"]),
+      priority: row.priority,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  // --- Bots ---
+
+  upsertBot(input: {
+    id: string;
+    platform: Platform;
+    label?: string | null;
+    credentials: BotCredentials;
+    enabled?: boolean;
+  }): BotRecord {
     const now = new Date().toISOString();
-    const enabled = input.enabled ?? true;
-    const encrypted = encryptSecret(input.clientSecret, this.masterKey);
+    const encrypted = encryptSecret(JSON.stringify(input.credentials), this.masterKey);
     this.db.prepare(`
-      INSERT INTO bots(id, app_id, client_secret_enc, enabled, created_at)
-      VALUES(?, ?, ?, ?, ?)
+      INSERT INTO bots(id, platform, label, credentials_enc, enabled, created_at, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        app_id = excluded.app_id,
-        client_secret_enc = excluded.client_secret_enc,
-        enabled = excluded.enabled
-    `).run(input.id, input.appId, encrypted, enabled ? 1 : 0, now);
+        platform = excluded.platform,
+        label = excluded.label,
+        credentials_enc = excluded.credentials_enc,
+        enabled = excluded.enabled,
+        updated_at = excluded.updated_at
+    `).run(
+      input.id,
+      input.platform,
+      input.label ?? null,
+      encrypted,
+      (input.enabled ?? true) ? 1 : 0,
+      now,
+      now,
+    );
     return this.getBot(input.id)!;
   }
 
   getBot(id: string): BotRecord | null {
     const row = this.db.prepare(
-      "SELECT id, app_id, client_secret_enc, enabled, created_at FROM bots WHERE id = ?",
-    ).get(id) as { id: string; app_id: string; client_secret_enc: string; enabled: number; created_at: string } | undefined;
-    if (!row) return null;
-    return {
-      id: row.id,
-      appId: row.app_id,
-      clientSecret: decryptSecret(row.client_secret_enc, this.masterKey),
-      enabled: row.enabled === 1,
-      createdAt: row.created_at,
-    };
+      "SELECT id, platform, label, credentials_enc, enabled, created_at, updated_at FROM bots WHERE id = ?",
+    ).get(id) as RawBotRow | undefined;
+    return row ? this.mapBot(row) : null;
   }
 
-  listBots(): Array<Omit<BotRecord, "clientSecret">> {
+  listBots(): BotPublicView[] {
     const rows = this.db.prepare(
-      "SELECT id, app_id, enabled, created_at FROM bots ORDER BY created_at ASC",
-    ).all() as Array<{ id: string; app_id: string; enabled: number; created_at: string }>;
-    return rows.map((row) => ({
-      id: row.id,
-      appId: row.app_id,
-      enabled: row.enabled === 1,
-      createdAt: row.created_at,
-    }));
+      "SELECT id, platform, label, credentials_enc, enabled, created_at, updated_at FROM bots ORDER BY created_at ASC, id ASC",
+    ).all() as unknown as RawBotRow[];
+    return rows.map((row) => toBotPublicView(this.mapBot(row)));
+  }
+
+  updateBot(
+    id: string,
+    patch: { label?: string | null; credentials?: BotCredentials; enabled?: boolean },
+  ): BotRecord | null {
+    const existing = this.getBot(id);
+    if (!existing) return null;
+    return this.upsertBot({
+      id,
+      platform: existing.platform,
+      label: patch.label !== undefined ? patch.label : existing.label,
+      credentials: patch.credentials ?? existing.credentials,
+      enabled: patch.enabled ?? existing.enabled,
+    });
   }
 
   deleteBot(id: string): boolean {
@@ -82,180 +291,216 @@ export class GatewayRepository {
     return Number(result.changes) > 0;
   }
 
-  updateBot(id: string, patch: { appId?: string; clientSecret?: string; enabled?: boolean }): BotRecord | null {
-    const existing = this.getBot(id);
-    if (!existing) return null;
-    return this.upsertBot({
-      id,
-      appId: patch.appId ?? existing.appId,
-      clientSecret: patch.clientSecret ?? existing.clientSecret,
-      enabled: patch.enabled ?? existing.enabled,
-    });
-  }
+  // --- Workers ---
 
-  upsertInstance(input: {
+  createWorker(input: {
     id: string;
-    baseUrl: string;
-    bridgeSecret: string;
-    imageMode?: ImageMode;
-    label?: string | null;
+    name: string;
+    description?: string | null;
+    endpointUrl?: string | null;
+    signingSecret?: string;
+    apiToken?: string;
+    manifest?: WorkerManifest | null;
     enabled?: boolean;
-  }): InstanceRecord {
+  }): { worker: WorkerRecord; apiToken: string; signingSecret: string } {
     const now = new Date().toISOString();
-    const normalizedUrl = input.baseUrl.replace(/\/+$/, "");
-    const encrypted = encryptSecret(input.bridgeSecret, this.masterKey);
+    const signingSecret = input.signingSecret?.trim() || generateSigningSecret();
+    const apiToken = input.apiToken?.trim() || generateWorkerApiToken();
+    const encryptedSecret = encryptSecret(signingSecret, this.masterKey);
+    const tokenHash = sha256Hex(apiToken);
+    const normalizedEndpoint = input.endpointUrl ? input.endpointUrl.trim() : null;
+
     this.db.prepare(`
-      INSERT INTO instances(id, base_url, bridge_secret_enc, image_mode, label, enabled, created_at)
-      VALUES(?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        base_url = excluded.base_url,
-        bridge_secret_enc = excluded.bridge_secret_enc,
-        image_mode = excluded.image_mode,
-        label = excluded.label,
-        enabled = excluded.enabled
+      INSERT INTO workers(id, name, description, endpoint_url, signing_secret_enc, api_token_hash, manifest_json, enabled, created_at, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id,
-      normalizedUrl,
-      encrypted,
-      input.imageMode ?? "official",
-      input.label ?? null,
+      input.name.trim(),
+      input.description?.trim() || null,
+      normalizedEndpoint,
+      encryptedSecret,
+      tokenHash,
+      input.manifest ? JSON.stringify(input.manifest) : null,
       (input.enabled ?? true) ? 1 : 0,
       now,
+      now,
     );
-    return this.getInstance(input.id)!;
+    return { worker: this.getWorker(input.id)!, apiToken, signingSecret };
   }
 
-  getInstance(id: string): InstanceRecord | null {
+  getWorker(id: string): WorkerRecord | null {
     const row = this.db.prepare(
-      "SELECT id, base_url, bridge_secret_enc, image_mode, label, enabled, created_at FROM instances WHERE id = ?",
-    ).get(id) as {
-      id: string;
-      base_url: string;
-      bridge_secret_enc: string;
-      image_mode: ImageMode;
-      label: string | null;
-      enabled: number;
-      created_at: string;
-    } | undefined;
-    if (!row) return null;
-    return {
-      id: row.id,
-      baseUrl: row.base_url,
-      bridgeSecret: decryptSecret(row.bridge_secret_enc, this.masterKey),
-      imageMode: row.image_mode,
-      label: row.label,
-      enabled: row.enabled === 1,
-      createdAt: row.created_at,
-    };
+      "SELECT id, name, description, endpoint_url, signing_secret_enc, api_token_hash, manifest_json, enabled, created_at, updated_at FROM workers WHERE id = ?",
+    ).get(id) as RawWorkerRow | undefined;
+    return row ? this.mapWorker(row) : null;
   }
 
-  listInstances(): Array<Omit<InstanceRecord, "bridgeSecret">> {
+  getWorkerByApiToken(apiToken: string): WorkerRecord | null {
+    const hash = sha256Hex(apiToken);
+    const row = this.db.prepare(
+      "SELECT id, name, description, endpoint_url, signing_secret_enc, api_token_hash, manifest_json, enabled, created_at, updated_at FROM workers WHERE api_token_hash = ?",
+    ).get(hash) as RawWorkerRow | undefined;
+    return row ? this.mapWorker(row) : null;
+  }
+
+  listWorkers(): WorkerPublicView[] {
     const rows = this.db.prepare(
-      "SELECT id, base_url, image_mode, label, enabled, created_at FROM instances ORDER BY created_at ASC",
-    ).all() as Array<{
-      id: string;
-      base_url: string;
-      image_mode: ImageMode;
-      label: string | null;
-      enabled: number;
-      created_at: string;
-    }>;
-    return rows.map((row) => ({
-      id: row.id,
-      baseUrl: row.base_url,
-      imageMode: row.image_mode,
-      label: row.label,
-      enabled: row.enabled === 1,
-      createdAt: row.created_at,
-    }));
+      "SELECT id, name, description, endpoint_url, signing_secret_enc, api_token_hash, manifest_json, enabled, created_at, updated_at FROM workers ORDER BY created_at ASC, id ASC",
+    ).all() as unknown as RawWorkerRow[];
+    return rows.map((row) => toWorkerPublicView(this.mapWorker(row)));
   }
 
-  deleteInstance(id: string): boolean {
-    const result = this.db.prepare("DELETE FROM instances WHERE id = ?").run(id);
-    return Number(result.changes) > 0;
-  }
-
-  updateInstance(
+  updateWorker(
     id: string,
-    patch: { baseUrl?: string; bridgeSecret?: string; imageMode?: ImageMode; label?: string | null; enabled?: boolean },
-  ): InstanceRecord | null {
-    const existing = this.getInstance(id);
+    patch: {
+      name?: string;
+      description?: string | null;
+      endpointUrl?: string | null;
+      signingSecret?: string;
+      manifest?: WorkerManifest | null;
+      enabled?: boolean;
+    },
+  ): WorkerRecord | null {
+    const existing = this.getWorker(id);
     if (!existing) return null;
-    return this.upsertInstance({
-      id,
-      baseUrl: patch.baseUrl ?? existing.baseUrl,
-      bridgeSecret: patch.bridgeSecret ?? existing.bridgeSecret,
-      imageMode: patch.imageMode ?? existing.imageMode,
-      label: patch.label !== undefined ? patch.label : existing.label,
-      enabled: patch.enabled ?? existing.enabled,
-    });
-  }
-
-  setBinding(botId: string, scene: "c2c", openid: string, instanceId: string): BindingRecord {
     const now = new Date().toISOString();
+    const nextSecret = patch.signingSecret?.trim() || existing.signingSecret;
+    const nextEndpoint = patch.endpointUrl !== undefined
+      ? (patch.endpointUrl ? patch.endpointUrl.trim() : null)
+      : existing.endpointUrl;
+    const nextManifest = patch.manifest !== undefined ? patch.manifest : existing.manifest;
+
     this.db.prepare(`
-      INSERT INTO bindings(bot_id, scene, openid, instance_id, created_at, updated_at)
-      VALUES(?, ?, ?, ?, ?, ?)
-      ON CONFLICT(bot_id, scene, openid) DO UPDATE SET
-        instance_id = excluded.instance_id,
-        updated_at = excluded.updated_at
-    `).run(botId, scene, openid, instanceId, now, now);
-    return this.getBinding(botId, scene, openid)!;
+      UPDATE workers
+      SET name = ?, description = ?, endpoint_url = ?, signing_secret_enc = ?, manifest_json = ?, enabled = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      patch.name?.trim() || existing.name,
+      patch.description !== undefined ? (patch.description?.trim() || null) : existing.description,
+      nextEndpoint,
+      encryptSecret(nextSecret, this.masterKey),
+      nextManifest ? JSON.stringify(nextManifest) : null,
+      (patch.enabled ?? existing.enabled) ? 1 : 0,
+      now,
+      id,
+    );
+    return this.getWorker(id);
   }
 
-  getBinding(botId: string, scene: "c2c", openid: string): BindingRecord | null {
-    const row = this.db.prepare(
-      "SELECT bot_id, scene, openid, instance_id, created_at, updated_at FROM bindings WHERE bot_id = ? AND scene = ? AND openid = ?",
-    ).get(botId, scene, openid) as {
-      bot_id: string;
-      scene: "c2c";
-      openid: string;
-      instance_id: string;
-      created_at: string;
-      updated_at: string;
-    } | undefined;
-    if (!row) return null;
-    return {
-      botId: row.bot_id,
-      scene: row.scene,
-      openid: row.openid,
-      instanceId: row.instance_id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
+  rotateWorkerApiToken(id: string): { worker: WorkerRecord; apiToken: string } | null {
+    const existing = this.getWorker(id);
+    if (!existing) return null;
+    const apiToken = generateWorkerApiToken();
+    const now = new Date().toISOString();
+    this.db.prepare(
+      "UPDATE workers SET api_token_hash = ?, updated_at = ? WHERE id = ?",
+    ).run(sha256Hex(apiToken), now, id);
+    return { worker: this.getWorker(id)!, apiToken };
   }
 
-  deleteBinding(botId: string, scene: "c2c", openid: string): boolean {
-    const result = this.db.prepare(
-      "DELETE FROM bindings WHERE bot_id = ? AND scene = ? AND openid = ?",
-    ).run(botId, scene, openid);
+  deleteWorker(id: string): boolean {
+    const result = this.db.prepare("DELETE FROM workers WHERE id = ?").run(id);
     return Number(result.changes) > 0;
   }
 
-  listBindings(): BindingRecord[] {
-    const rows = this.db.prepare(
-      "SELECT bot_id, scene, openid, instance_id, created_at, updated_at FROM bindings ORDER BY updated_at DESC",
-    ).all() as Array<{
-      bot_id: string;
-      scene: "c2c";
-      openid: string;
-      instance_id: string;
-      created_at: string;
-      updated_at: string;
-    }>;
-    return rows.map((row) => ({
-      botId: row.bot_id,
-      scene: row.scene,
-      openid: row.openid,
-      instanceId: row.instance_id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+  // --- Grants (Bot <-> Worker Visibility & Routing Matrix) ---
+
+  upsertGrant(input: {
+    botId: string;
+    workerId: string;
+    enabled?: boolean;
+    inboundMode?: InboundMode;
+    commandPrefix?: string | null;
+    exposeAliases?: boolean;
+    allowedScenes?: Scene[];
+    allowProactive?: boolean;
+    proactiveScenes?: Scene[];
+    priority?: number;
+  }): GrantRecord {
+    const now = new Date().toISOString();
+    const prefix = normalizePrefix(input.commandPrefix);
+    const allowedScenes = input.allowedScenes?.length ? input.allowedScenes : ["c2c"];
+    const proactiveScenes = input.proactiveScenes?.length ? input.proactiveScenes : ["c2c"];
+    const priority = Number.isSafeInteger(input.priority) ? input.priority! : 100;
+
+    this.db.prepare(`
+      INSERT INTO grants(
+        bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
+        allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+      )
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(bot_id, worker_id) DO UPDATE SET
+        enabled = excluded.enabled,
+        inbound_mode = excluded.inbound_mode,
+        command_prefix = excluded.command_prefix,
+        expose_aliases = excluded.expose_aliases,
+        allowed_scenes_json = excluded.allowed_scenes_json,
+        allow_proactive = excluded.allow_proactive,
+        proactive_scenes_json = excluded.proactive_scenes_json,
+        priority = excluded.priority,
+        updated_at = excluded.updated_at
+    `).run(
+      input.botId,
+      input.workerId,
+      (input.enabled ?? true) ? 1 : 0,
+      input.inboundMode ?? "commands",
+      prefix,
+      (input.exposeAliases ?? true) ? 1 : 0,
+      JSON.stringify(allowedScenes),
+      (input.allowProactive ?? false) ? 1 : 0,
+      JSON.stringify(proactiveScenes),
+      priority,
+      now,
+      now,
+    );
+    return this.getGrant(input.botId, input.workerId)!;
   }
 
-  /**
-   * Record a QQ webhook event ID for idempotency; returns false if already processed.
-   */
+  getGrant(botId: string, workerId: string): GrantRecord | null {
+    const row = this.db.prepare(`
+      SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
+             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+      FROM grants WHERE bot_id = ? AND worker_id = ?
+    `).get(botId, workerId) as RawGrantRow | undefined;
+    return row ? this.mapGrant(row) : null;
+  }
+
+  listGrants(): GrantRecord[] {
+    const rows = this.db.prepare(`
+      SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
+             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+      FROM grants ORDER BY bot_id ASC, priority ASC, worker_id ASC
+    `).all() as unknown as RawGrantRow[];
+    return rows.map((row) => this.mapGrant(row));
+  }
+
+  listGrantsForBot(botId: string): GrantRecord[] {
+    const rows = this.db.prepare(`
+      SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
+             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+      FROM grants WHERE bot_id = ? ORDER BY priority ASC, worker_id ASC
+    `).all(botId) as unknown as RawGrantRow[];
+    return rows.map((row) => this.mapGrant(row));
+  }
+
+  listGrantsForWorker(workerId: string): GrantRecord[] {
+    const rows = this.db.prepare(`
+      SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
+             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+      FROM grants WHERE worker_id = ? ORDER BY priority ASC, bot_id ASC
+    `).all(workerId) as unknown as RawGrantRow[];
+    return rows.map((row) => this.mapGrant(row));
+  }
+
+  deleteGrant(botId: string, workerId: string): boolean {
+    const result = this.db.prepare(
+      "DELETE FROM grants WHERE bot_id = ? AND worker_id = ?",
+    ).run(botId, workerId);
+    return Number(result.changes) > 0;
+  }
+
+  // --- Idempotency & Sessions ---
+
   recordWebhookEvent(botId: string, eventId: string, now = Date.now()): boolean {
     const cutoff = now - 24 * 60 * 60 * 1000;
     this.db.prepare("DELETE FROM webhook_events WHERE received_at < ?").run(cutoff);
@@ -263,6 +508,27 @@ export class GatewayRepository {
       "INSERT OR IGNORE INTO webhook_events(bot_id, event_id, received_at) VALUES(?, ?, ?)",
     ).run(botId, eventId, now);
     return Number(result.changes) > 0;
+  }
+
+  getOutboundIdempotency<T>(workerId: string, key: string, now = Date.now()): T | null {
+    const cutoff = now - 24 * 60 * 60 * 1000;
+    this.db.prepare("DELETE FROM outbound_idempotency WHERE created_at < ?").run(cutoff);
+    const row = this.db.prepare(
+      "SELECT response_json FROM outbound_idempotency WHERE worker_id = ? AND idempotency_key = ?",
+    ).get(workerId, key) as { response_json: string } | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.response_json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  saveOutboundIdempotency(workerId: string, key: string, response: unknown, now = Date.now()): void {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO outbound_idempotency(worker_id, idempotency_key, response_json, created_at)
+      VALUES(?, ?, ?, ?)
+    `).run(workerId, key, JSON.stringify(response), now);
   }
 
   createAdminSession(tokenHash: string, expiresAt: number, now = Date.now()): void {

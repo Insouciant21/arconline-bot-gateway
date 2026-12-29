@@ -50,8 +50,11 @@ function accessConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfig {
     masterKey: "master-key-xyz-0123456789",
     mediaSigningKey: "media-signing-xyz-0123456789",
     dbPath: ":memory:",
-    syncPollIntervalMs: 1,
-    syncPollTimeoutMs: 50,
+    mediaDir: null,
+    mediaTtlMs: 300_000,
+    mediaMaxBytes: 10 * 1024 * 1024,
+    workerTimeoutMs: 5_000,
+    allowPrivateWorkerUrls: false,
     access: { teamDomain: TEAM_DOMAIN, audiences: [AUD], allowedEmails: ["admin@example.com"] },
     ...overrides,
   };
@@ -132,7 +135,12 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
       const jwt = await makeToken();
       const viaHeader = await app.request("http://localhost/admin/session", { headers: { "cf-access-jwt-assertion": jwt } });
       expect(viaHeader.status).toBe(200);
-      expect(await viaHeader.json()).toEqual({ authenticated: true, publicBaseUrl: "https://bot-gw.example", authMode: "access" });
+      expect(await viaHeader.json()).toEqual({
+        authenticated: true,
+        publicBaseUrl: "https://bot-gw.example",
+        authMode: "access",
+        platforms: ["qq", "telegram"],
+      });
 
       const viaCookie = await app.request("http://localhost/admin/session", { headers: { cookie: `CF_Authorization=${jwt}` } });
       expect(viaCookie.status).toBe(200);
@@ -237,14 +245,14 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
       const badOrigin = await app.request("http://localhost/admin/bots", {
         method: "POST",
         headers: { "cf-access-jwt-assertion": jwt, "content-type": "application/json", origin: "https://evil.example", "sec-fetch-site": "cross-site" },
-        body: JSON.stringify({ id: "bot1", appId: "123", clientSecret: "sec" }),
+        body: JSON.stringify({ id: "bot1", platform: "qq", credentials: { appId: "123", clientSecret: "sec" } }),
       });
       expect(badOrigin.status).toBe(403);
 
       const goodOrigin = await app.request("http://localhost/admin/bots", {
         method: "POST",
         headers: { cookie: `CF_Authorization=${jwt}`, "content-type": "application/json", origin: "https://bot-gw.example", "sec-fetch-site": "same-origin" },
-        body: JSON.stringify({ id: "bot1", appId: "123", clientSecret: "sec" }),
+        body: JSON.stringify({ id: "bot1", platform: "qq", credentials: { appId: "123", clientSecret: "sec" } }),
       });
       expect(goodOrigin.status).toBe(201);
 
@@ -256,7 +264,7 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
       expect(root.headers.get("location")).toBe("/admin");
 
       // Webhook route does NOT require Access JWT (reaches its own Ed25519 validation, never returns Access AUTH_REQUIRED)
-      const hook = await app.request("http://localhost/qq/webhook/bot1", { method: "POST", body: "{}" });
+      const hook = await app.request("http://localhost/webhooks/qq/bot1", { method: "POST", body: "{}" });
       expect(hook.headers.get("location")).toBeNull();
       const hookBody = await hook.text();
       expect(hookBody).not.toContain("AUTH_REQUIRED");
