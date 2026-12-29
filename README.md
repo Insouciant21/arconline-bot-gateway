@@ -31,7 +31,7 @@ docker compose up -d --build
 
 ## 管理后台认证
 
-`/admin` 提供两种互斥的认证方式，**不会自动回退**：配置了 `ACCESS_TEAM_DOMAIN` 和 `ACCESS_AUD` 即进入 Cloudflare Access 模式（此时 `ADMIN_SECRET` 可选，密码登录接口 `/admin/login` 直接返回 404，也不接受 `Bearer ADMIN_SECRET` 或 `gw_admin_session` Cookie 绕过 Access）。两个变量都不配置时保持原有的 `ADMIN_SECRET` 模式（此时 `ADMIN_SECRET` 必填）。
+`/admin` 提供两种互斥的认证方式，**不会自动回退**：配置了 `ACCESS_TEAM_DOMAIN` 和 `ACCESS_AUD` 即进入 Cloudflare Access 模式（此时 `ADMIN_SECRET` 可选，密码登录接口 `/admin/login` 直接返回 404，也不接受 `Bearer ADMIN_SECRET` 或 `gw_admin_session` Cookie 绕过 Access）。两个变量都不配置时保持原有的 `ADMIN_SECRET` 模式（此时 `ADMIN_SECRET` 必填）。如果显式设置了 `ACCESS_ALLOWED_EMAILS`（包括设成空字符串），则启动时会严格校验它必须是非空的合法邮箱列表，避免误留空导致白名单静默失效。
 
 ### Cloudflare Access 模式（推荐）
 
@@ -51,7 +51,9 @@ docker compose up -d --build
 - 所有 `/admin`、`/admin/*` 页面、静态资源与 API 在 Gateway 内都强制校验 `Cf-Access-Jwt-Assertion` 请求头（若存在则优先且不回退 Cookie）或 `CF_Authorization` Cookie 的 RS256 签名（从 `<ACCESS_TEAM_DOMAIN>/cdn-cgi/access/certs` 拉取并缓存 JWKS）、`iss`、`aud`、`exp`、`iat`、`nbf` 及可选邮箱白名单。
 - 未登录访问 `/admin` 返回 `302` 到 Access 登录地址；未登录调用 `/admin/*` API 返回 `401`（附带 `loginUrl`），前端自动跳转登录并把回跳地址修正为 `/admin`。非白名单邮箱返回 `403 ACCESS_FORBIDDEN` 且不循环重定向（页面提供“退出并切换账号”）。
 - 写操作（非 GET/HEAD）仍强制检查同源 `Origin` / `Sec-Fetch-Site`（防 CSRF）。点“退出”跳转 `<origin>/cdn-cgi/access/logout` 清除应用域 Cookie。
-- 配置了任一 `ACCESS_TEAM_DOMAIN` 或 `ACCESS_AUD` 但值非法（或非 https）时进程**拒绝启动**，避免误回退到弱认证。部分自托管/反代场景下若 Access 未在边缘剥离伪造头，请确保流量经过 Cloudflare 橙云代理与 Access 应用。
+- 配置了任一 `ACCESS_TEAM_DOMAIN` 或 `ACCESS_AUD` 但值非法（或非 https）时进程**拒绝启动**，避免误回退到弱认证。
+- 当 `Cf-Access-Jwt-Assertion` 请求头存在（哪怕为空字符串）时绝不回退到 `CF_Authorization` Cookie。
+- 当无法连接 Cloudflare Access JWKS 服务（网络超时/5xx）时返回 `503`（页面显示稍后刷新提示，API 返回 `ACCESS_UNAVAILABLE`），不会反复重定向到 Access 造成登录循环。部分自托管/反代场景下若 Access 未在边缘剥离伪造头，请确保流量经过 Cloudflare 橙云代理与 Access 应用。
 
 ### `ADMIN_SECRET` 模式（默认自托管）
 

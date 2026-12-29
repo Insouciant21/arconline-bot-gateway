@@ -1,4 +1,9 @@
-import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import {
+  createRemoteJWKSet,
+  errors as joseErrors,
+  jwtVerify,
+  type JWTPayload,
+} from "jose";
 
 export interface AccessConfig {
   /** Zero Trust team domain origin, e.g. https://team.cloudflareaccess.com */
@@ -33,14 +38,19 @@ export function parseAccessConfig(env: NodeJS.ProcessEnv): AccessConfig | undefi
   // to password auth (which would be an authentication downgrade).
   const teamDomain = normalizeHttpsOrigin(rawTeam);
   const audiences = rawAud.split(",").map((value) => value.trim()).filter(Boolean);
-  if (!teamDomain || audiences.length === 0) {
+  if (!teamDomain || audiences.length === 0 || audiences.some((aud) => /\s/.test(aud))) {
     throw new Error("Invalid Cloudflare Access config: ACCESS_TEAM_DOMAIN must be a valid https origin and ACCESS_AUD must be non-empty");
   }
-  const allowedEmails = (env.ACCESS_ALLOWED_EMAILS ?? "")
-    .split(",")
-    .map((value) => value.trim().toLowerCase())
-    .filter(Boolean);
-  return { teamDomain, audiences, ...(allowedEmails.length ? { allowedEmails } : {}) };
+  let allowedEmails: string[] | undefined;
+  if (env.ACCESS_ALLOWED_EMAILS !== undefined) {
+    // Explicitly setting the allowlist (even to "" or " , ") must NEVER silently disable the allowlist.
+    const list = env.ACCESS_ALLOWED_EMAILS.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean);
+    if (list.length === 0 || list.some((email) => !/^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(email))) {
+      throw new Error("Invalid ACCESS_ALLOWED_EMAILS: expected a non-empty comma-separated list of valid email addresses");
+    }
+    allowedEmails = list;
+  }
+  return { teamDomain, audiences, ...(allowedEmails ? { allowedEmails } : {}) };
 }
 
 const jwksCache = new Map<string, JwksResolver>();
@@ -70,9 +80,9 @@ export function parseCookieValue(header: string | undefined, name: string): stri
 }
 
 export function extractAccessToken(req: Request): string | undefined {
-  const header = req.headers.get("cf-access-jwt-assertion")?.trim();
-  // When the assertion header is present, never fall back to the cookie on failure.
-  if (header) return header;
+  // If the assertion header is present at all (even empty/whitespace), never fall back to the cookie.
+  const header = req.headers.get("cf-access-jwt-assertion");
+  if (header !== null) return header.trim() || undefined;
   const cookie = parseCookieValue(req.headers.get("cookie") ?? undefined, "CF_Authorization")?.trim();
   return cookie || undefined;
 }
@@ -99,7 +109,22 @@ export async function verifyAccessJwt(token: string, config: AccessConfig, jwks?
   return payload;
 }
 
-export type AccessCheckResult = "ok" | "unauthenticated" | "email-denied";
+export type AccessCheckResult = "ok" | "unauthenticated" | "email-denied" | "unavailable";
+
+/**
+ * Distinguishes upstream JWKS availability failures (network/timeout/non-200/invalid keyset)
+ * from client token failures (bad signature, wrong claims, unknown kid). Only upstream
+ * failures should return 503 rather than bouncing the user back to Access login.
+ */
+function isJwksAvailabilityError(error: unknown): boolean {
+  if (error instanceof joseErrors.JWKSTimeout) return true;
+  if (error instanceof joseErrors.JWKSInvalid || error instanceof joseErrors.JWKSMultipleMatchingKeys) return true;
+  // fetch() network failures reject with a plain TypeError (cause: ...).
+  if (error instanceof TypeError) return true;
+  // jose's fetchJwks throws the base `JOSEError` (not a subclass) for non-200 responses or invalid JSON.
+  if (error && error.constructor === joseErrors.JOSEError) return true;
+  return false;
+}
 
 export async function checkAccess(req: Request, config: AccessConfig, jwks?: JwksResolver): Promise<AccessCheckResult> {
   const token = extractAccessToken(req);
@@ -108,7 +133,9 @@ export async function checkAccess(req: Request, config: AccessConfig, jwks?: Jwk
     await verifyAccessJwt(token, config, jwks);
     return "ok";
   } catch (error) {
-    return error instanceof AccessEmailDeniedError ? "email-denied" : "unauthenticated";
+    if (error instanceof AccessEmailDeniedError) return "email-denied";
+    if (isJwksAvailabilityError(error)) return "unavailable";
+    return "unauthenticated";
   }
 }
 

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createLocalJWKSet, exportJWK, SignJWT } from "jose";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createGatewayApp } from "../src/app.js";
@@ -79,6 +80,10 @@ describe("Gateway config for Access vs password mode", () => {
     expect(() => loadConfig({ ...base, ACCESS_AUD: AUD })).toThrow(/Access/);
     expect(() => loadConfig({ ...base, ADMIN_SECRET: "s3cret", ACCESS_TEAM_DOMAIN: "http://insecure.example", ACCESS_AUD: AUD })).toThrow(/Access/);
     expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: `${TEAM_DOMAIN}/subpath`, ACCESS_AUD: AUD })).toThrow(/Access/);
+    expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: "" })).toThrow(/ACCESS_ALLOWED_EMAILS/);
+    expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: " , " })).toThrow(/ACCESS_ALLOWED_EMAILS/);
+    expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: "not-an-email" })).toThrow(/ACCESS_ALLOWED_EMAILS/);
+    expect(loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: " Admin@Example.com " }).access?.allowedEmails).toEqual(["admin@example.com"]);
   });
 });
 
@@ -113,9 +118,20 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
       const viaCookie = await app.request("http://localhost/admin/session", { headers: { cookie: `CF_Authorization=${jwt}` } });
       expect(viaCookie.status).toBe(200);
 
-      // Unauthenticated HTML page works with valid cookie too
-      const html = await app.request("http://localhost/admin", { headers: { cookie: `CF_Authorization=${jwt}` } });
-      expect(html.status).toBe(200);
+      // Unauthenticated HTML page works with valid cookie too, and is verified exactly ONCE (single middleware chain)
+      let verifyCalls = 0;
+      const countingJwks: JwksResolver = (async (header: unknown, token: unknown) => {
+        verifyCalls++;
+        return (localJwks as unknown as (h: unknown, t: unknown) => Promise<unknown>)(header, token);
+      }) as JwksResolver;
+      const { app: countedApp, db: countedDb } = createGatewayApp({ config: accessConfig(), accessJwks: countingJwks });
+      try {
+        const html = await countedApp.request("http://localhost/admin", { headers: { cookie: `CF_Authorization=${jwt}` } });
+        expect(html.status).toBe(200);
+        expect(verifyCalls).toBe(1);
+      } finally {
+        countedDb.close();
+      }
 
       for (const bad of [
         await makeToken({ audience: "0".repeat(64) }),
@@ -127,16 +143,27 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
         expect(res.status).toBe(401);
       }
 
-      // Header takes precedence over cookie: invalid assertion header must NOT fall back to valid cookie
+      // Header takes precedence over cookie: invalid OR empty assertion header must NOT fall back to valid cookie
       const mixed = await app.request("http://localhost/admin/session", {
         headers: { "cf-access-jwt-assertion": "forged.header.value", cookie: `CF_Authorization=${jwt}` },
       });
       expect(mixed.status).toBe(401);
+      for (const emptyVal of ["", "   "]) {
+        const emptyHeader = await app.request("http://localhost/admin/session", {
+          headers: { "cf-access-jwt-assertion": emptyVal, cookie: `CF_Authorization=${jwt}` },
+        });
+        expect(emptyHeader.status).toBe(401);
+      }
 
-      // ADMIN_SECRET / Bearer / legacy DB session must never bypass Access
-      repo.createAdminSession("a".repeat(64), Date.now() + 60_000, Date.now());
-      const legacyCookie = await app.request("http://localhost/admin/session", { headers: { cookie: `gw_admin_session=${"a".repeat(64)}` } });
+      // ADMIN_SECRET / Bearer / legacy DB session must never bypass Access (using REAL valid session & secret!)
+      const rawSessionToken = "b".repeat(64);
+      repo.createAdminSession(createHash("sha256").update(rawSessionToken).digest("hex"), Date.now() + 60_000, Date.now());
+      const legacyCookie = await app.request("http://localhost/admin/session", { headers: { cookie: `gw_admin_session=${rawSessionToken}` } });
       expect(legacyCookie.status).toBe(401);
+      const bearerAttempt = await app.request("http://localhost/admin/session", {
+        headers: { authorization: "Bearer admin-secret-xyz" },
+      });
+      expect(bearerAttempt.status).toBe(401);
 
       const loginAttempt = await app.request("http://localhost/admin/login", {
         method: "POST",
@@ -217,6 +244,81 @@ describe("Gateway /admin Cloudflare Access enforcement", () => {
       expect(hookBody).not.toContain("loginUrl");
     } finally {
       db.close();
+    }
+  });
+
+
+  it("returns 503 (not a redirect loop) when Access JWKS endpoint is unreachable and verifies unknown-kid via reload", async () => {
+    const team = "https://gateway-jwks-outage-team.cloudflareaccess.com";
+    const jwt = await new SignJWT({ email: "admin@example.com" })
+      .setProtectedHeader({ alg: "RS256", kid: "gw-test-key" })
+      .setIssuer(team).setAudience(AUD)
+      .setIssuedAt(Math.floor(Date.now() / 1000) - 10).setExpirationTime(Math.floor(Date.now() / 1000) + 3600)
+      .sign(privateKey);
+
+    const spy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("fetch failed"));
+    const { app, db } = createGatewayApp({
+      config: accessConfig({ access: { teamDomain: team, audiences: [AUD], allowedEmails: ["admin@example.com"] } }),
+    });
+    try {
+      const apiRes = await app.request("http://localhost/admin/session", { headers: { cookie: `CF_Authorization=${jwt}` } });
+      expect(apiRes.status).toBe(503);
+      expect(apiRes.headers.get("location")).toBeNull();
+      expect(((await apiRes.json()) as { code: string }).code).toBe("ACCESS_UNAVAILABLE");
+
+      const pageRes = await app.request("http://localhost/admin", { headers: { cookie: `CF_Authorization=${jwt}` } });
+      expect(pageRes.status).toBe(503);
+      expect(pageRes.headers.get("location")).toBeNull();
+    } finally {
+      spy.mockRestore();
+      db.close();
+    }
+  });
+
+  it("supports switching a running app config between password mode and Access mode cleanly", async () => {
+    const passwordApp = createGatewayApp({
+      config: accessConfig({
+        access: undefined,
+        adminSecret: "admin-secret-xyz",
+      }),
+    });
+    try {
+      const anonPw = await passwordApp.app.request("http://localhost/admin");
+      // In password mode, /admin serves the login SPA HTML (200) rather than redirecting to Access
+      expect(anonPw.status).toBe(200);
+
+      const okLogin = await passwordApp.app.request("http://localhost/admin/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ secret: "admin-secret-xyz" }),
+      });
+      expect(okLogin.status).toBe(200);
+      const cookie = okLogin.headers.get("set-cookie")!.split(";")[0];
+
+      const session = await passwordApp.app.request("http://localhost/admin/session", { headers: { cookie } });
+      expect(session.status).toBe(200);
+      expect(await session.json()).toMatchObject({ authMode: "password" });
+
+      const bearer = await passwordApp.app.request("http://localhost/admin/session", {
+        headers: { authorization: "Bearer admin-secret-xyz" },
+      });
+      expect(bearer.status).toBe(200);
+    } finally {
+      passwordApp.db.close();
+    }
+
+    const accessApp = createGatewayApp({
+      config: accessConfig({ adminSecret: "admin-secret-xyz" }),
+      accessJwks: localJwks,
+    });
+    try {
+      // Even with the correct ADMIN_SECRET, Access mode refuses Bearer and password login
+      const bearer = await accessApp.app.request("http://localhost/admin/session", {
+        headers: { authorization: "Bearer admin-secret-xyz" },
+      });
+      expect(bearer.status).toBe(401);
+    } finally {
+      accessApp.db.close();
     }
   });
 

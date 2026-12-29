@@ -203,6 +203,19 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
         { status: 403, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
       );
     }
+    if (status === "unavailable") {
+      const pathname = new URL(c.req.url).pathname;
+      if (pathname === "/admin" || pathname === "/admin/") {
+        return new Response(
+          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>认证服务暂不可用 · ArcOnline Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">认证服务暂时不可用</h1><p style="color:#9aa3c7;line-height:1.6">无法连接 Cloudflare Access 公钥服务，请稍后刷新重试。</p></main></body></html>`,
+          { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": ADMIN_CSP } },
+        );
+      }
+      return Response.json(
+        { error: "Access 验证服务暂时不可用，请稍后重试", code: "ACCESS_UNAVAILABLE" },
+        { status: 503, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+      );
+    }
     if (status !== "ok") {
       const loginUrl = accessLoginUrl(deps.access, c.req.raw, deps.publicBaseUrl);
       const pathname = new URL(c.req.url).pathname;
@@ -223,7 +236,6 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     }
     await next();
   };
-  router.use("/admin", accessGuard);
   router.use("/admin/*", accessGuard);
 
   router.get("/admin", serveIndex);
