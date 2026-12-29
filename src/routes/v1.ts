@@ -270,6 +270,12 @@ export function createV1Routes(deps: V1RoutesDeps) {
     if (!grant.proactiveScenes.includes(scene)) {
       return c.json({ error: `Proactive push to scene "${scene}" is not permitted`, code: "SCENE_FORBIDDEN" }, 403);
     }
+    if (message.type === "text" && message.isWakeup && (bot.platform !== "qq" || scene !== "c2c")) {
+      return c.json(
+        { error: "`isWakeup` recall is only supported for QQ C2C proactive messages", code: "INVALID_PAYLOAD" },
+        400,
+      );
+    }
 
     try {
       const outcome = await withIdempotency(
