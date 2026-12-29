@@ -41,12 +41,14 @@ export function parseAccessConfig(env: NodeJS.ProcessEnv): AccessConfig | undefi
   if (!teamDomain || audiences.length === 0 || audiences.some((aud) => /\s/.test(aud))) {
     throw new Error("Invalid Cloudflare Access config: ACCESS_TEAM_DOMAIN must be a valid https origin and ACCESS_AUD must be non-empty");
   }
+  // Blank/unset ACCESS_ALLOWED_EMAILS means no extra Worker-level email filter (Access app policy still applies),
+  // matching dotenv conventions for optional keys. Non-blank values must be a valid email list.
+  const rawAllowed = env.ACCESS_ALLOWED_EMAILS?.trim() ?? "";
   let allowedEmails: string[] | undefined;
-  if (env.ACCESS_ALLOWED_EMAILS !== undefined) {
-    // Explicitly setting the allowlist (even to "" or " , ") must NEVER silently disable the allowlist.
-    const list = env.ACCESS_ALLOWED_EMAILS.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean);
+  if (rawAllowed) {
+    const list = rawAllowed.split(",").map((value) => value.trim().toLowerCase());
     if (list.length === 0 || list.some((email) => !/^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(email))) {
-      throw new Error("Invalid ACCESS_ALLOWED_EMAILS: expected a non-empty comma-separated list of valid email addresses");
+      throw new Error("Invalid ACCESS_ALLOWED_EMAILS: expected a comma-separated list of valid email addresses");
     }
     allowedEmails = list;
   }

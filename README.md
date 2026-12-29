@@ -31,7 +31,7 @@ docker compose up -d --build
 
 ## 管理后台认证
 
-`/admin` 提供两种互斥的认证方式，**不会自动回退**：配置了 `ACCESS_TEAM_DOMAIN` 和 `ACCESS_AUD` 即进入 Cloudflare Access 模式（此时 `ADMIN_SECRET` 可选，密码登录接口 `/admin/login` 直接返回 404，也不接受 `Bearer ADMIN_SECRET` 或 `gw_admin_session` Cookie 绕过 Access）。两个变量都不配置时保持原有的 `ADMIN_SECRET` 模式（此时 `ADMIN_SECRET` 必填）。如果显式设置了 `ACCESS_ALLOWED_EMAILS`（包括设成空字符串），则启动时会严格校验它必须是非空的合法邮箱列表，避免误留空导致白名单静默失效。
+`/admin` 提供两种互斥的认证方式，**不会自动回退**：配置了 `ACCESS_TEAM_DOMAIN` 和 `ACCESS_AUD` 即进入 Cloudflare Access 模式（此时 `ADMIN_SECRET` 可选，密码登录接口 `/admin/login` 直接返回 404，也不接受 `Bearer ADMIN_SECRET` 或 `gw_admin_session` Cookie 绕过 Access）。两个变量都不配置时保持原有的 `ADMIN_SECRET` 模式（此时 `ADMIN_SECRET` 必填）。`ACCESS_ALLOWED_EMAILS` 留空表示不在网关内额外过滤邮箱（仍由 Cloudflare Access 应用策略把关）；填写了非空内容则必须是合法的逗号分隔邮箱列表，否则进程拒绝启动。
 
 ### Cloudflare Access 模式（推荐）
 

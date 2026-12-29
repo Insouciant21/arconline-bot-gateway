@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createLocalJWKSet, exportJWK, SignJWT } from "jose";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { createGatewayApp } from "../src/app.js";
@@ -71,6 +72,23 @@ describe("Gateway config for Access vs password mode", () => {
     expect(cfg.adminSecret).toBe("s3cret");
   });
 
+
+  it("boots cleanly from .env.example template filled with only Team domain and AUD (blank optional keys)", () => {
+    const raw = readFileSync(new URL("../.env.example", import.meta.url), "utf8");
+    const parsed: Record<string, string> = {};
+    for (const line of raw.split("\n")) {
+      const t = line.trim();
+      if (!t || t.startsWith("#")) continue;
+      const idx = t.indexOf("=");
+      parsed[t.slice(0, idx)] = t.slice(idx + 1);
+    }
+    parsed.ACCESS_TEAM_DOMAIN = TEAM_DOMAIN;
+    parsed.ACCESS_AUD = AUD;
+    const cfg = loadConfig(parsed);
+    expect(cfg.access).toEqual({ teamDomain: TEAM_DOMAIN, audiences: [AUD] });
+    expect(cfg.adminSecret).toBe("replace-with-a-long-random-admin-secret");
+  });
+
   it("enables Access mode without ADMIN_SECRET and fails fast on partial or invalid Access settings", () => {
     const cfg = loadConfig({ ...base, ACCESS_TEAM_DOMAIN: `${TEAM_DOMAIN}/`, ACCESS_AUD: `${AUD}, other-aud` });
     expect(cfg.adminSecret).toBe("");
@@ -80,7 +98,8 @@ describe("Gateway config for Access vs password mode", () => {
     expect(() => loadConfig({ ...base, ACCESS_AUD: AUD })).toThrow(/Access/);
     expect(() => loadConfig({ ...base, ADMIN_SECRET: "s3cret", ACCESS_TEAM_DOMAIN: "http://insecure.example", ACCESS_AUD: AUD })).toThrow(/Access/);
     expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: `${TEAM_DOMAIN}/subpath`, ACCESS_AUD: AUD })).toThrow(/Access/);
-    expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: "" })).toThrow(/ACCESS_ALLOWED_EMAILS/);
+    // Blank optional env (as shipped in .env.example) disables the extra email filter instead of failing startup
+    expect(loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: "" }).access?.allowedEmails).toBeUndefined();
     expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: " , " })).toThrow(/ACCESS_ALLOWED_EMAILS/);
     expect(() => loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: "not-an-email" })).toThrow(/ACCESS_ALLOWED_EMAILS/);
     expect(loadConfig({ ...base, ACCESS_TEAM_DOMAIN: TEAM_DOMAIN, ACCESS_AUD: AUD, ACCESS_ALLOWED_EMAILS: " Admin@Example.com " }).access?.allowedEmails).toEqual(["admin@example.com"]);
