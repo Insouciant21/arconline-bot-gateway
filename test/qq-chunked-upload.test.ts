@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { createGatewayApp } from "../src/app.js";
 import type { GatewayConfig } from "../src/config.js";
@@ -638,6 +639,137 @@ describe("QQ chunked upload regression hardening (Round 2 fixes)", () => {
       expect(r2.status).toBe(200);
       expect(await r2.json()).toMatchObject({ ok: true, fallbackUsed: true });
       expect(sentMessages).toEqual([expect.objectContaining({ msg_type: 0, content: "今日额度已达上限" })]);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+});
+
+describe("PR #29 non-blocking review polish", () => {
+  it("accepts gzip-encoded remote bodies where compressed Content-Length differs from decompressed byte length", async () => {
+    const original = Buffer.alloc(6 * 1024 * 1024, 65); // 6MiB of 'A' compresses to ~6KB
+    const compressed = gzipSync(original);
+    expect(compressed.byteLength).toBeLessThan(50_000);
+
+    let putTotalBytes = 0;
+    let mergedSize: string | undefined;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      if (url === "https://cdn.example.com/blob.mp4") {
+        // Return decompressed body (as Node fetch would after decoding) while header still says compressed size
+        return new Response(original, {
+          status: 200,
+          headers: {
+            "content-type": "video/mp4",
+            "content-encoding": "gzip",
+            "content-length": String(compressed.byteLength),
+          },
+        });
+      }
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
+        putTotalBytes += (init?.body as Uint8Array).byteLength;
+        return new Response("", { status: 200 });
+      }
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith("/upload_prepare")) {
+        expect(body.file_size).toBe(String(original.byteLength));
+        const size = Number(body.file_size);
+        const parts = [];
+        for (let off = 0, idx = 0; off < size; off += 5 * 1024 * 1024, idx++) {
+          parts.push({ index: idx, presigned_url: `https://cos.accelerate.myqcloud.com/p${idx}`, block_size: String(Math.min(5 * 1024 * 1024, size - off)) });
+        }
+        return Response.json({ upload_id: "UGZIP", parts });
+      }
+      if (url.endsWith("/upload_part_finish")) return Response.json({});
+      if (url.endsWith("/files")) { mergedSize = String(body.file_size ?? "ok"); return Response.json({ file_info: "FI_GZ" }); }
+      if (url.endsWith("/messages")) return Response.json({ id: "m-gz" });
+      throw new Error("unexpected " + url);
+    }) as typeof fetch;
+
+    const h = createGatewayApp({ config: testConfig(), fetchImpl });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST", headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+      });
+      const wRes = await h.app.request("http://localhost/admin/workers", {
+        method: "POST", headers: ADMIN_AUTH, body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+      h.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+
+      const r = await h.app.request("http://localhost/v1/bots/qq/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: "c2c", targetId: "u1",
+          message: { type: "media", mediaType: "video", media: { url: "https://cdn.example.com/blob.mp4" } },
+        }),
+      });
+      expect(r.status).toBe(200);
+      expect(putTotalBytes).toBe(original.byteLength);
+      expect(mergedSize).toBe("ok");
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+
+  it("signed URL pull failure with HTTP 400 err_code 40093007 falls back to chunked upload and succeeds", async () => {
+    let chunkedPrepares = 0;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) return new Response("", { status: 200 });
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith("/files")) {
+        if (body.url) return Response.json({ err_code: 40093007, message: "富媒体文件下载失败" }, { status: 400 });
+        return Response.json({ file_info: "FI_FROM_CHUNK" });
+      }
+      if (url.endsWith("/upload_prepare")) {
+        chunkedPrepares++;
+        return Response.json({
+          upload_id: "U40093007",
+          parts: [{ index: 0, presigned_url: "https://cos.accelerate.myqcloud.com/p0", block_size: String(body.file_size) }],
+        });
+      }
+      if (url.endsWith("/upload_part_finish")) return Response.json({});
+      if (url.endsWith("/messages")) return Response.json({ id: "m-chunk-ok" });
+      throw new Error("unexpected " + url);
+    }) as typeof fetch;
+
+    const h = createGatewayApp({ config: testConfig(), fetchImpl });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST", headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+      });
+      const wRes = await h.app.request("http://localhost/admin/workers", {
+        method: "POST", headers: ADMIN_AUTH, body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+      h.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+
+      const up = await h.app.request("http://localhost/v1/media", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "image/png", "x-file-name": "p.png" },
+        body: new Uint8Array(2 * 1024 * 1024), // 2MiB image (>1MiB and <=5MiB): URL pull fails with 40093007 -> chunked directly
+      });
+      const { mediaId } = await up.json() as { mediaId: string };
+
+      const r = await h.app.request("http://localhost/v1/bots/qq/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: "c2c", targetId: "u1",
+          message: { type: "media", mediaType: "image", media: { mediaId } },
+        }),
+      });
+      expect(r.status).toBe(200);
+      expect(await r.json()).toMatchObject({ ok: true, messageId: "m-chunk-ok" });
+      expect(chunkedPrepares).toBe(1);
     } finally {
       h.dispose();
       h.db.close();

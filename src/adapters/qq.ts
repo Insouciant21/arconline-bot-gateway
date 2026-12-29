@@ -29,6 +29,9 @@ const QQ_SOFT_LIMIT_BYTES: Record<1 | 2 | 3 | 4, number> = {
 };
 const MAX_CHUNKED_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100MB memory cap per remote URL download
 const CHUNKED_DOWNLOAD_TIMEOUT_MS = 60_000;
+// Errors from `/files` URL pull indicating QQ could not fetch/relay the URL itself (as opposed to
+// rejecting the file's format/size/daily-quota): worth retrying over chunked upload from local bytes.
+const URL_PULL_TRANSPORT_FALLBACK_CODES = new Set([40093007, 850026, 850027, 40093001, 850012]);
 
 function defaultBinaryFileName(fileType: 1 | 2 | 3 | 4, contentType: string): string {
   const mimeExtMap: Record<string, string> = {
@@ -449,8 +452,13 @@ export class QqAdapter implements ChannelAdapter {
         });
       } catch (error) {
         // Upload stage (srv_send_msg=false) never delivered a message to the user; safe to fall back
-        // on transient errors — never mask terminal business rejections (e.g. 40093002 daily quota).
-        if (error instanceof PlatformApiError && !error.retryable && error.platformCode !== 850012) throw error;
+        // on transport/URL-fetch failures — never mask terminal business rejections (40093002 quota,
+        // 850019 format unsupported, 850031 size limit).
+        if (error instanceof PlatformApiError) {
+          const code = typeof error.platformCode === "number" ? error.platformCode : undefined;
+          const isUrlTransportError = code !== undefined && URL_PULL_TRANSPORT_FALLBACK_CODES.has(code);
+          if (!error.retryable && !isUrlTransportError) throw error;
+        }
         if (size > MAX_QQ_DIRECT_UPLOAD_BYTES) {
           console.warn("[gateway] QQ URL media upload failed for small file, retrying via chunked upload:", error instanceof Error ? error.message : error);
           return this.uploadBufferChunked(
