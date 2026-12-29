@@ -37,6 +37,7 @@ export function MonitorView() {
         try {
           const result = await apiFetch<RequestMonitorSnapshot>(url, { signal: controller.signal });
           if (controller.signal.aborted) return;
+          if (!Array.isArray(result?.records)) throw new Error("请求记录响应不完整");
           setData({ url, snapshot: result });
           setError(undefined);
         } catch (err) {
@@ -89,7 +90,7 @@ export function MonitorView() {
         {message && <p role="alert" className="gw-monitor-error">刷新失败 · {message}</p>}
         {!snapshot && !message && <p role="status">正在加载请求记录…</p>}
         {snapshot && <small className="gw-entity-sub">
-          最近 {snapshot.windowMs / 60_000} 分钟，最多保留 {snapshot.capacity.toLocaleString("zh-CN")} 条，当前显示 {snapshot.records.length} 条。进程重启后重新记录。
+          查询最近 {snapshot.windowMs / 60_000} 分钟，内存上限 {snapshot.capacity.toLocaleString("zh-CN")} 条，当前显示 {snapshot.records.length} 条。进程重启后重新记录。
         </small>}
         {snapshot?.records.length ? <div className="gw-monitor-scroll" tabIndex={0} aria-label="请求记录列表">
           <table className="gw-monitor-table">
