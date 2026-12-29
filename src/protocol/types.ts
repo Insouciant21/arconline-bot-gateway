@@ -66,11 +66,13 @@ export interface OutboundTextMessage {
 }
 
 export type OutboundMediaType = "image" | "video" | "voice" | "file";
+export type OutboundMediaSource = { mediaId: string } | { url: string };
+export const TELEGRAM_CAPTION_LIMIT = 1024;
 
 export interface OutboundMediaMessage {
   type: "media";
   mediaType: OutboundMediaType;
-  media: { mediaId: string } | { url: string };
+  media: OutboundMediaSource;
   text?: string;
   fallbackText?: string;
   fileName?: string;
@@ -85,7 +87,19 @@ export interface OutboundMediaMessage {
   extraBody?: Record<string, unknown>;
 }
 
-export type OutboundMessage = OutboundTextMessage | OutboundMediaMessage;
+export interface OutboundMediaGroupMessage {
+  type: "mediaGroup";
+  /** Telegram photo album, in display order. */
+  media: OutboundMediaSource[];
+  text?: string;
+  extraBody?: Record<string, unknown>;
+}
+
+export type OutboundMessage = OutboundTextMessage | OutboundMediaMessage | OutboundMediaGroupMessage;
+
+export function replyMessageCount(message: OutboundMessage): number {
+  return message.type === "mediaGroup" ? message.media.length : 1;
+}
 
 export interface PendingNoticeSpec {
   delayMs: number;
@@ -297,6 +311,21 @@ export function validateExtraBody(raw: unknown): Record<string, unknown> | null 
   return out;
 }
 
+function validateMediaSource(raw: unknown): OutboundMediaSource | null {
+  if (!raw || typeof raw !== "object") return null;
+  const { mediaId, url } = raw as Record<string, unknown>;
+  if (typeof mediaId === "string" && /^[a-zA-Z0-9_-]{8,128}$/.test(mediaId.trim())) {
+    return { mediaId: mediaId.trim() };
+  }
+  if (typeof url !== "string") return null;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === "https:" ? { url: parsed.toString() } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -333,21 +362,7 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
         ? obj.mediaType
         : null;
     if (!mediaType) return null;
-    if (!obj.media || typeof obj.media !== "object") return null;
-    const mediaObj = obj.media as Record<string, unknown>;
-    let media: { mediaId: string } | { url: string } | null = null;
-    if (typeof mediaObj.mediaId === "string" && /^[a-zA-Z0-9_-]{8,128}$/.test(mediaObj.mediaId.trim())) {
-      media = { mediaId: mediaObj.mediaId.trim() };
-    } else if (typeof mediaObj.url === "string") {
-      try {
-        const parsed = new URL(mediaObj.url.trim());
-        if (parsed.protocol === "https:") {
-          media = { url: parsed.toString() };
-        }
-      } catch {
-        media = null;
-      }
-    }
+    const media = validateMediaSource(obj.media);
     if (!media) return null;
     const extraBody = validateExtraBody(obj.extraBody);
     if (extraBody === null) return null;
@@ -358,6 +373,26 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
       ...(typeof obj.text === "string" && obj.text.length > 0 ? { text: obj.text } : {}),
       ...(typeof obj.fallbackText === "string" && obj.fallbackText.trim().length > 0 ? { fallbackText: obj.fallbackText } : {}),
       ...(typeof obj.fileName === "string" && obj.fileName.trim().length > 0 ? { fileName: obj.fileName.trim().slice(0, 120) } : {}),
+      ...(extraBody && Object.keys(extraBody).length > 0 ? { extraBody } : {}),
+    };
+  }
+  if (obj.type === "mediaGroup") {
+    if (!Array.isArray(obj.media) || obj.media.length < 2 || obj.media.length > 10) return null;
+    const media: OutboundMediaSource[] = [];
+    for (const source of obj.media) {
+      const photo = validateMediaSource(source);
+      if (!photo) return null;
+      media.push(photo);
+    }
+    const text = obj.text;
+    if (text !== undefined && (typeof text !== "string" || text.length > 2 * TELEGRAM_CAPTION_LIMIT ||
+      Array.from(text).length > TELEGRAM_CAPTION_LIMIT)) return null;
+    const extraBody = validateExtraBody(obj.extraBody);
+    if (extraBody === null) return null;
+    return {
+      type: "mediaGroup",
+      media,
+      ...(text ? { text } : {}),
       ...(extraBody && Object.keys(extraBody).length > 0 ? { extraBody } : {}),
     };
   }
@@ -373,13 +408,16 @@ export function validateWorkerEventResponse(
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (obj.action === "ignore") return { action: "ignore" };
+  const cap = Math.max(1, maxMessages);
   if (obj.action === "reply") {
-    const cap = Math.max(1, maxMessages);
     if (!Array.isArray(obj.messages) || obj.messages.length === 0 || obj.messages.length > cap) return null;
     const messages: OutboundMessage[] = [];
+    let count = 0;
     for (const item of obj.messages) {
       const msg = validateOutboundMessage(item);
       if (!msg) return null;
+      count += replyMessageCount(msg);
+      if (count > cap) return null;
       messages.push(msg);
     }
     return { action: "reply", messages };
@@ -393,7 +431,7 @@ export function validateWorkerEventResponse(
     const delayMsRaw = Number(noticeObj.delayMs);
     const delayMs = Number.isFinite(delayMsRaw) ? Math.min(Math.max(Math.round(delayMsRaw), 250), 30_000) : 2500;
     const message = validateOutboundMessage(noticeObj.message);
-    if (!message) return null;
+    if (!message || replyMessageCount(message) > cap) return null;
     return { action: "defer", pendingNotice: { delayMs, message } };
   }
   return null;

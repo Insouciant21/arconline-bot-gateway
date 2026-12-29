@@ -66,6 +66,7 @@ export interface AdapterSendContext {
 
 export interface AdapterSendResult {
   messageId?: string;
+  messageIds?: string[];
   fallbackUsed?: boolean;
   partial?: boolean;
   /** Internal flag set by ReplyCoordinator when a queued notice decides not to send at execution time. */

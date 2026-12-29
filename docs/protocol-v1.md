@@ -175,7 +175,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - 命中前缀（如 `/demo report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/demo"`；
   - 命中别名（如 `/report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/report"`；
   - 命中 `default` / `exclusive` 兜底且非 `/` 开头文本时：`command = null`（Worker 直接读 `event.text`）。
-- `reply.maxMessages`：当前平台与场景单条消息允许的被动回复条数上限（QQ 单聊为 `4`、QQ 群聊默认 `5`、Telegram 网关额度为 `20`）。注意 `pendingNotice` 若实际发出也会占用其中一个名额（例如 QQ 单聊先发了「正在处理」，后续正式回复最多还能发 3 条）。
+- `reply.maxMessages`：当前平台与场景单条消息允许的被动回复条数上限（QQ 单聊为 `4`、QQ 群聊默认 `5`、Telegram 网关额度为 `20`）。实际发出的 `pendingNotice` 会占用额度。Telegram 相册里的每张照片各占一个额度。
 - `event.text`：QQ 单聊取平台正文；QQ 群聊仅在平台 `mentions` 标记 `is_you: true` 确认是机器人自身时剥离开头的 `@机器人` 前缀，**正文中或开头用户 `@` 的其他成员（如 `<@member_openid>`）都会保留**（群场景 `mentions` 非空时其结构见 `event.mentions`）。
 - `mentions`（可选）：消息中明确 `@` 的其他用户列表（QQ 群聊场景由平台 `mentions` 提供，已排除机器人自身）。
 - `replyTo`（可选）：QQ 消息上下文索引（`refMsgIdx` 为被引用消息索引，`msgIdx` 为当前消息索引；注意非引用消息也可能带有 `msgIdx`，判断是否引用回复请看 `refMsgIdx` 或 `raw.message_type === 103`）。
@@ -197,7 +197,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
      ]
    }
    ```
-   `messages` 数量须在 `1 .. reply.maxMessages` 之间，由网关按序发送。
+   `messages` 至少包含一条消息，按计入相册内每张照片后的总条数校验 `reply.maxMessages`。网关按数组顺序发送。
 
 2. **异步长任务（HTTP `202`）** — 适合需要数秒到数分钟的后台任务（如 Cloudflare Workflows、渲染、爬虫、LLM）：
    ```json
@@ -280,6 +280,26 @@ Worker 返回 `HTTP 200` 合法 JSON：
 - **QQ 与 Telegram 的 `fallbackText` 差异**：QQ 只在媒体**准备阶段**（`/files` URL 拉取 / base64 直传，或 `upload_prepare` / COS PUT / `upload_part_finish` / 分片合并 `/files` 分片上传，均保持 `srv_send_msg=false`，确定没有任何消息发给用户）失败时发送 `fallbackText`；一旦进入 `/messages` 发媒体消息阶段，任何超时、5xx、429 或 202 异步审核结果都会原样向上抛出，绝不追加 `fallbackText`。Telegram 在 `sendPhoto`/`sendDocument` 返回明确的非 403/429 `4xx` 参数错误（如图片尺寸非法 `PHOTO_INVALID_DIMENSIONS`）时会补发 `fallbackText`，但在超时、5xx、429 或 403（机器人被封禁/踢出）时不会补发。
 - **Telegram 长说明行为**：当 `text` 超过 Telegram 1024 字符的 caption 上限时，网关先发图片再补发一条纯文本；若图片已成功送达但补发长文本失败，网关返回 `200 { "ok": true, "messageId": "...", "partial": true }`（不触发 `fallbackText`，也不会让同 `Idempotency-Key` 重试重发图片）。
 - **`fallbackText` 安全边界**：只有在**平台明确拒绝媒体消息（请求确定未送达）**时才发送 `fallbackText`（例如媒体格式被拒）。若发送阶段发生**网络超时、5xx 或 429 限流**（投递结果未知），网关**不会**补发 `fallbackText`，而是返回结构化的 `deliveryState`（见 5.5），避免用户同时收到媒体和兜底文本两条消息。
+
+### Telegram 照片相册
+
+```json
+{
+  "type": "mediaGroup",
+  "media": [
+    { "mediaId": "med_0123456789abcdef0123456789abcdef" },
+    { "url": "https://images.example.com/second.png" }
+  ],
+  "text": "相册说明",
+  "extraBody": { "disable_notification": true }
+}
+```
+
+- `media` 按展示顺序提供 2～10 张图片。每张图片可引用当前 Worker 上传的 `mediaId`，也可使用公网 HTTPS 图片直链。一组图片通过一次 `sendMediaGroup` 投递。包含 `mediaId` 时，网关以 multipart 上传缓存里的图片，单张上传上限为 10 MiB。 [Telegram Bot API](https://core.telegram.org/bots/api#sendmediagroup)
+- 可选 `text` 限 1024 字符，放在首张图片的说明中。`extraBody` 可传 `disable_notification`、`protect_content` 等相册级选项。网关负责设置目标会话、话题、回复引用和图片列表。
+- 异步回复和主动推送成功时返回 `messageIds`，`messageId` 为第一张图片的 ID。相册序号 `seq` 是第一张照片的回复序号。两张图从 `seq=1` 发出时，下一条回复使用 `seq=3`。
+- 同步回复与异步回复都按照片数扣额度。剩余额度不足时整组拒绝。发送状态未知时整组预留额度，带 `Idempotency-Key` 的异步或主动请求用同键重试会返回已缓存的结果。
+- `mediaGroup` 用于 Telegram Bot。对 QQ Bot 调用异步或主动出站时返回 `422 DELIVERY_REJECTED`。
 
 ---
 
@@ -379,7 +399,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 
 - `threadId`（可选，仅 Telegram）：要推送到的 Forum 话题 `message_thread_id`（正整数）。不传时推送到会话默认位置。
 
-- **响应（`200 OK`）**：`{ "ok": true, "messageId": "..." }`。
+- **响应（`200 OK`）**：`{ "ok": true, "messageId": "..." }`。Telegram 相册另带 `messageIds` 数组。
 
 ### 5.5 常见错误码
 

@@ -309,6 +309,11 @@ export class QqAdapter implements ChannelAdapter {
     message: OutboundMessage,
     ctx: AdapterSendContext,
   ): Promise<AdapterSendResult> {
+    if (message.type === "mediaGroup") {
+      throw new PlatformApiError({
+        platform: "qq", message: "Photo albums require a Telegram bot", retryable: false, deliveryState: "rejected",
+      });
+    }
     const creds = bot.credentials as QqCredentials;
     if (message.type === "text") {
       const isMarkdown = message.format === "markdown";

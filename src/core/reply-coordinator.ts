@@ -3,7 +3,7 @@ import { PlatformApiError } from "../adapters/errors.js";
 import type { AdapterSendResult } from "../adapters/types.js";
 import type { BotRecord, GatewayRepository } from "../db/repositories.js";
 import type { MediaStore } from "../media/store.js";
-import type { OutboundMessage, ReplyTokenPayload } from "../protocol/types.js";
+import { replyMessageCount, type OutboundMessage, type ReplyTokenPayload } from "../protocol/types.js";
 
 interface NoticeState {
   message: OutboundMessage;
@@ -235,7 +235,8 @@ export class ReplyCoordinator {
             throw new ReplyAuthorizationRevokedError(`Reply to scene "${payload.scene}" is no longer permitted by grant`);
           }
         }
-        if (session.sentCount >= session.maxMessages) {
+        const sentCount = session.sentCount + replyMessageCount(message);
+        if (sentCount > session.maxMessages) {
           throw new ReplyLimitExceededError(session.maxMessages);
         }
         const seq = session.sentCount + 1;
@@ -256,17 +257,17 @@ export class ReplyCoordinator {
               mediaStore: this.mediaStore,
             },
           );
-          session.sentCount = seq;
+          session.sentCount = sentCount;
           if (kind === "realReply") session.hasDeliveredReply = true;
-          this.repo?.recordReplySessionSent(session.sessionId, seq, session.maxMessages, session.expiresAt, session.hasDeliveredReply);
+          this.repo?.recordReplySessionSent(session.sessionId, sentCount, session.maxMessages, session.expiresAt, session.hasDeliveredReply);
           return { seq, result };
         } catch (error) {
           // Reserve msg_seq whenever delivery is unknown (request may have reached QQ, including
           // HTTP 200 mid-body disconnect / empty body / 201-202 async review / 5xx), so a later reply
           // never reuses (msg_id, msg_seq). Never mark hasDeliveredReply here.
           if (mayHaveConsumedSeq(error)) {
-            session.sentCount = seq;
-            this.repo?.recordReplySessionSent(session.sessionId, seq, session.maxMessages, session.expiresAt, session.hasDeliveredReply);
+            session.sentCount = sentCount;
+            this.repo?.recordReplySessionSent(session.sessionId, sentCount, session.maxMessages, session.expiresAt, session.hasDeliveredReply);
           }
           if (kind === "realReply" && isUncertainOrThrottled(error)) {
             session.hasUnconfirmedRealAttempt = true;

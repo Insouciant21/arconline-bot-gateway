@@ -16,6 +16,7 @@ Bot Gateway 通过 `ChannelAdapter` 接口屏蔽不同聊天平台的 Webhook �
 | 单消息回复上限 | 单聊 `4`（平台 C2C 限制）、群聊 `5`（`ReplyCoordinator` 串行递增 `msg_seq`） | `20`（网关侧单消息额度保护，非平台硬限制；通过 `reply_parameters` 回复原消息） |
 | 文本增强 | 原生 Markdown（`format: "markdown"` → `msg_type=2` + `markdown.content`，不传 `content`）；单聊 `suggestPrompts`（`suggest_prompt`，1~3 条 ≤20 字）；单聊主动召回 `isWakeup`（`is_wakeup=true`，30 天 4 周期各 1 条，与 `msg_id` 互斥，被动回复与媒体降级不携带） | `format: "markdown"` 目前按纯文本发送；`suggestPrompts` 与 `isWakeup` 忽略（`isWakeup` 主动推送在非 QQ C2C 上返回 400） |
 | 媒体发送 | `image`/`video`/`voice`/`file` → `/files` 上传拿 `file_info` → `/messages`（`msg_type=7`）。小图（≤5MiB）先试 `/media/:token` URL 拉取（≤1MiB 再兜底 base64 `file_data`）；文件（ZIP 等）或 >5MiB 媒体直接走官方分片上传（`upload_prepare` → COS PUT → `upload_part_finish` → 带 `upload_id` 合并 `/files`），不受跨境 URL 拉取/base64 限制；图片 >20MiB / 视频 >30MiB / 语音 >20MiB 自动降级 `file_type=4` 文件卡片。仅上传失败（未发消息）才降级 `fallbackText` | `sendPhoto`/`sendVideo`/`sendVoice`/`sendDocument`（`multipart/form-data` 或 URL 拉取）；说明超 1024 字符自动拆发后续文本（部分成功返回 `partial: true`）；支持 `extraBody` 透传 |
+| 照片相册 | — | `mediaGroup` → `sendMediaGroup`。2～10 张图片可混合使用 HTTPS 直链和网关上传的 `mediaId`。异步和主动发送响应包含 `messageIds`。 |
 | 远程配置同步 | 需在 QQ 开放平台后台手动填写回调 URL 与 IP 白名单 | 管理台「同步 TG」一键调用 `setWebhook` + `setMyCommands` |
 | 凭据结构 | `{ appId, clientSecret }` | `{ botToken, webhookSecret, botUsername? }` |
 

@@ -33,7 +33,7 @@
    - 对应各个聊天平台的机器人账号，凭据使用 `MASTER_KEY` 以 AES-256-GCM 加密存库。
    - 统一 Webhook 入口为 `POST /webhooks/:platform/:botId`：
      - **QQ Official Bot（`qq`）**：Ed25519 验签、`op=13` 校验挑战、24h 幂等去重、AccessToken 缓存与 401 自动重试；支持私聊（`C2C_MESSAGE_CREATE`）和群聊 `@Bot`（`GROUP_AT_MESSAGE_CREATE`）；支持原生 Markdown、建议回复 `suggestPrompts`、互动召回 `isWakeup`、`extraBody` 透传、`event.raw` 透传；媒体支持 `image`/`video`/`voice`/`file` 及官方**分片上传**（大文件/ZIP 直传腾讯云 COS 预签名 URL，小图优先签名 URL 拉取/小体积 `file_data`，超软限自动降级文件卡片），上传失败可降级 `fallbackText`。
-     - **Telegram Bot（`telegram`）**：恒定时间校验 `X-Telegram-Bot-Api-Secret-Token`；支持私聊（`private`）与群聊（`group` / `supergroup`）；自动识别并过滤发往其他 `@BotUsername` 的指令；支持 `multipart` `sendPhoto` / `sendDocument`；管理台支持一键调用 `setWebhook` 与 `setMyCommands`。
+     - **Telegram Bot（`telegram`）**：恒定时间校验 `X-Telegram-Bot-Api-Secret-Token`，支持私聊（`private`）与群聊（`group` / `supergroup`），自动识别并过滤发往其他 `@BotUsername` 的指令。支持 `multipart` `sendPhoto` / `sendDocument`，也支持用 `mediaGroup` 将 2～10 张图片发成一个原生相册。管理台支持一键调用 `setWebhook` 与 `setMyCommands`。
 2. **Workers（能力提供方）**
    - 任意 HTTP 服务或仅主动推送的客户端，网关不限制运行环境。
    - 每个 Worker 拥有独立的两把凭据：
