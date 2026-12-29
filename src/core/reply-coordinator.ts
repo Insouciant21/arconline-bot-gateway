@@ -1,5 +1,5 @@
 import type { AdapterRegistry } from "../adapters/registry.js";
-import { PlatformApiError } from "../adapters/errors.js";
+import { PlatformApiError, unsupportedMediaGroupError } from "../adapters/errors.js";
 import type { AdapterSendResult } from "../adapters/types.js";
 import type { BotRecord, GatewayRepository } from "../db/repositories.js";
 import type { MediaStore } from "../media/store.js";
@@ -234,6 +234,9 @@ export class ReplyCoordinator {
           if (!grant.allowedScenes.includes(payload.scene) || grant.inboundMode === "disabled") {
             throw new ReplyAuthorizationRevokedError(`Reply to scene "${payload.scene}" is no longer permitted by grant`);
           }
+        }
+        if (bot.platform === "qq" && message.type === "mediaGroup") {
+          throw unsupportedMediaGroupError(bot.platform);
         }
         const sentCount = session.sentCount + replyMessageCount(message);
         if (sentCount > session.maxMessages) {

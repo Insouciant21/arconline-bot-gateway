@@ -170,3 +170,27 @@ it("enforces photo counts in synchronous Worker responses and rejects album deli
     gateway.close();
   }
 });
+
+it.each([{ scene: "c2c", maxMessages: 4 }, { scene: "group", maxMessages: 5 }] as const)(
+  "rejects QQ $scene album replies without counting their photos against quota",
+  async ({ scene, maxMessages }) => {
+    const gateway = setup();
+    try {
+      const sessionId = `qq-album-${scene}`;
+      gateway.repo.upsertBot({ id: "qq", platform: "qq", credentials: { appId: "fixture-app", clientSecret: "fixture-secret" } });
+      gateway.repo.upsertGrant({ botId: "qq", workerId: "worker", allowedScenes: [scene] });
+      const token = gateway.replySigner.sign({
+        v: 1, sessionId, botId: "qq", platform: "qq", workerId: "worker", scene,
+        conversationId: "qq-fixture-chat", senderId: "1", replyToMessageId: "81", exp: Date.now() + 60_000, maxMessages,
+      });
+
+      const response = await gateway.reply(token, "qq-album", { ...album, media: photos.slice(0, maxMessages + 1) });
+      expect(response.status).toBe(422);
+      expect(await response.json()).toMatchObject({ platform: "qq", code: "DELIVERY_REJECTED", deliveryState: "rejected" });
+      expect(gateway.repo.getReplySessionState(sessionId)).toBeNull();
+      expect(gateway.calls).toHaveLength(0);
+    } finally {
+      gateway.close();
+    }
+  },
+);

@@ -92,3 +92,12 @@ export class PlatformApiError extends Error {
     return 422;
   }
 }
+
+export function unsupportedMediaGroupError(platform: Platform): PlatformApiError {
+  return new PlatformApiError({
+    platform,
+    message: "Photo albums require a Telegram bot",
+    retryable: false,
+    deliveryState: "rejected",
+  });
+}
