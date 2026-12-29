@@ -3,17 +3,28 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { constantTimeEqual } from "../crypto/aes.js";
 
-const ALLOWED_CONTENT_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
+const EXACT_ALLOWED_CONTENT_TYPES = new Set([
   "application/pdf",
   "text/plain",
+  "application/json",
   "application/octet-stream",
+  "application/zip",
+  "application/x-zip-compressed",
+  "application/gzip",
+  "application/x-tar",
+  "application/x-7z-compressed",
+  "application/x-rar-compressed",
+  "application/vnd.rar",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-powerpoint",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 ]);
 
-const DEFAULT_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+const MIME_TOKEN_PATTERN = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
 
 export interface StoredMediaMeta {
   mediaId: string;
@@ -51,12 +62,26 @@ export class UnsupportedMediaTypeError extends Error {
   }
 }
 
+/**
+ * Pass-through oriented MIME policy: accept any well-formed `image/*`, `video/*`, `audio/*` type plus the
+ * explicit document/archive allowlist above. Reject executable/script-renderable types such as `text/html`,
+ * `application/xhtml+xml`, `image/svg+xml` (XSS vectors when served from `/media/:token`), and malformed tokens.
+ */
 export function normalizeMediaContentType(raw: string | null | undefined): string {
   const base = (raw || "").split(";")[0]?.trim().toLowerCase() || "";
-  if (!ALLOWED_CONTENT_TYPES.has(base)) {
+  const slash = base.indexOf("/");
+  if (slash <= 0 || base.indexOf("/", slash + 1) !== -1) {
     throw new UnsupportedMediaTypeError(base || "(empty)");
   }
-  return base;
+  const type = base.slice(0, slash);
+  const subtype = base.slice(slash + 1);
+  if (!MIME_TOKEN_PATTERN.test(type) || !MIME_TOKEN_PATTERN.test(subtype)) {
+    throw new UnsupportedMediaTypeError(base || "(empty)");
+  }
+  if (type === "image" && subtype !== "svg+xml") return base;
+  if ((type === "video" || type === "audio") && subtype !== "svg+xml") return base;
+  if (EXACT_ALLOWED_CONTENT_TYPES.has(base)) return base;
+  throw new UnsupportedMediaTypeError(base || "(empty)");
 }
 
 export class MediaStore {

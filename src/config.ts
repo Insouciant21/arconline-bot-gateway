@@ -12,6 +12,7 @@ export interface GatewayConfig {
   mediaDir: string | null;
   mediaTtlMs: number;
   mediaMaxBytes: number;
+  mediaMaxTotalBytes?: number;
   workerTimeoutMs: number;
   allowPrivateWorkerUrls: boolean;
   /** When set, /admin authenticates exclusively via Cloudflare Access (password login disabled). */
@@ -57,7 +58,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     dbPath,
     mediaDir,
     mediaTtlMs: positiveInt(env.MEDIA_TTL_MS, 5 * 60 * 1000),
-    mediaMaxBytes: positiveInt(env.MEDIA_MAX_BYTES, 10 * 1024 * 1024),
+    mediaMaxBytes: positiveInt(env.MEDIA_MAX_BYTES, 50 * 1024 * 1024),
+    mediaMaxTotalBytes: positiveInt(env.MEDIA_MAX_TOTAL_BYTES, 512 * 1024 * 1024),
     workerTimeoutMs: positiveInt(env.WORKER_TIMEOUT_MS, 15_000),
     allowPrivateWorkerUrls: env.ALLOW_PRIVATE_WORKER_URLS?.trim().toLowerCase() === "true",
     ...(access ? { access } : {}),

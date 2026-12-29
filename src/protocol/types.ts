@@ -45,6 +45,15 @@ export interface WorkerManifest {
 export interface OutboundTextMessage {
   type: "text";
   text: string;
+  /**
+   * Extra platform-native fields merged into the underlying send-message request body (pass-through).
+   * Telegram: e.g. `parse_mode`, `entities`, `reply_markup`, `link_preview_options`, `disable_notification`.
+   * QQ: e.g. `keyboard`, `message_reference`, `input_notify`.
+   * Gateway-owned routing/quota/content keys (`chat_id`, `msg_type`, `msg_id`, `msg_seq`, `event_id`,
+   * `is_wakeup`, `content`, `markdown`, `media`, `suggest_prompt`, `text`, `caption`, `message_thread_id`,
+   * `reply_parameters`) can never be overridden via `extraBody`.
+   */
+  extraBody?: Record<string, unknown>;
   /** `"markdown"` requests native Markdown rendering where supported (QQ `msg_type=2`).
    *  Adapters on platforms without compatible native Markdown send `text` as plain text. */
   format?: "plain" | "markdown";
@@ -56,13 +65,23 @@ export interface OutboundTextMessage {
   isWakeup?: boolean;
 }
 
+export type OutboundMediaType = "image" | "video" | "voice" | "file";
+
 export interface OutboundMediaMessage {
   type: "media";
-  mediaType: "image" | "file";
+  mediaType: OutboundMediaType;
   media: { mediaId: string } | { url: string };
   text?: string;
   fallbackText?: string;
   fileName?: string;
+  /**
+   * Extra platform-native fields merged into the send-media request (and multipart form for uploads):
+   * Telegram: e.g. `duration`, `width`, `height`, `thumb`/`thumbnail` (URL only), `supports_streaming`, `reply_markup`, `caption_entities`.
+   * QQ: e.g. `keyboard`, `message_reference`.
+   * Gateway-owned keys (`chat_id`, `msg_type`, `msg_id`, `msg_seq`, `event_id`, `media`, `msg_type` media fields,
+   * `text`, `caption`, `message_thread_id`, `reply_parameters`) are never overridden by `extraBody`.
+   */
+  extraBody?: Record<string, unknown>;
 }
 
 export type OutboundMessage = OutboundTextMessage | OutboundMediaMessage;
@@ -254,6 +273,25 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
   };
 }
 
+const INVALID_EXTRABODY_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+const MAX_EXTRABODY_JSON_CHARS = 32_768;
+
+/** Validate and copy a plain-object `extraBody` payload (max 32 KiB JSON, safe keys only). */
+export function validateExtraBody(raw: unknown): Record<string, unknown> | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return null;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(raw as Record<string, unknown>)) {
+    if (INVALID_EXTRABODY_KEYS.has(key)) return null;
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(key)) return null;
+    out[key] = (raw as Record<string, unknown>)[key];
+  }
+  if (JSON.stringify(out).length > MAX_EXTRABODY_JSON_CHARS) return null;
+  return out;
+}
+
 export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
@@ -273,16 +311,22 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
         suggestPrompts.push(trimmed);
       }
     }
+    const extraBody = validateExtraBody(obj.extraBody);
+    if (extraBody === null) return null;
     return {
       type: "text",
       text: obj.text,
+      ...(extraBody && Object.keys(extraBody).length > 0 ? { extraBody } : {}),
       ...(obj.format === "markdown" ? { format: "markdown" as const } : {}),
       ...(obj.isWakeup === true ? { isWakeup: true } : {}),
       ...(suggestPrompts ? { suggestPrompts } : {}),
     };
   }
   if (obj.type === "media") {
-    const mediaType = obj.mediaType === "file" ? "file" : obj.mediaType === "image" ? "image" : null;
+    const mediaType =
+      obj.mediaType === "image" || obj.mediaType === "video" || obj.mediaType === "voice" || obj.mediaType === "file"
+        ? obj.mediaType
+        : null;
     if (!mediaType) return null;
     if (!obj.media || typeof obj.media !== "object") return null;
     const mediaObj = obj.media as Record<string, unknown>;
@@ -300,6 +344,8 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
       }
     }
     if (!media) return null;
+    const extraBody = validateExtraBody(obj.extraBody);
+    if (extraBody === null) return null;
     return {
       type: "media",
       mediaType,
@@ -307,6 +353,7 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
       ...(typeof obj.text === "string" && obj.text.length > 0 ? { text: obj.text } : {}),
       ...(typeof obj.fallbackText === "string" && obj.fallbackText.trim().length > 0 ? { fallbackText: obj.fallbackText } : {}),
       ...(typeof obj.fileName === "string" && obj.fileName.trim().length > 0 ? { fileName: obj.fileName.trim().slice(0, 120) } : {}),
+      ...(extraBody && Object.keys(extraBody).length > 0 ? { extraBody } : {}),
     };
   }
   return null;

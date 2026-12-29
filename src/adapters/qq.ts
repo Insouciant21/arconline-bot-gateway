@@ -15,6 +15,18 @@ const VALID_PLAIN_TOKEN = /^[A-Za-z0-9_-]{1,128}$/;
 const VALID_UNIX_TS = /^\d{1,20}$/;
 const MAX_QQ_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024;
 
+function defaultBinaryFileName(fileType: 1 | 2 | 3 | 4, contentType: string): string {
+  const mimeExtMap: Record<string, string> = {
+    "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp",
+    "video/mp4": "mp4", "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav",
+    "audio/ogg": "ogg", "audio/silk": "silk", "application/pdf": "pdf",
+  };
+  const ext = mimeExtMap[contentType.toLowerCase()]
+    ?? (fileType === 1 ? "png" : fileType === 2 ? "mp4" : fileType === 3 ? "silk" : "bin");
+  if (fileType === 1 && (contentType.toLowerCase() === "image/png" || !mimeExtMap[contentType.toLowerCase()])) return "image.png";
+  return `media.${ext}`;
+}
+
 interface QqWebhookPayload {
   op: number;
   id?: string;
@@ -278,6 +290,7 @@ export class QqAdapter implements ChannelAdapter {
         ...(isWakeup ? { isWakeup: true } : {}),
         ...(!isWakeup && target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
         ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
+        ...(message.extraBody ? { extraBody: message.extraBody } : {}),
       });
       return { messageId: res.id };
     }
@@ -307,6 +320,7 @@ export class QqAdapter implements ChannelAdapter {
       ...(message.text ? { content: message.text } : {}),
       ...(target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
       ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
+      ...(message.extraBody ? { extraBody: message.extraBody } : {}),
     });
     return { messageId: res.id };
   }
@@ -317,7 +331,8 @@ export class QqAdapter implements ChannelAdapter {
     message: OutboundMediaMessage,
     ctx: AdapterSendContext,
   ): Promise<string> {
-    const fileType: 1 | 4 = message.mediaType === "file" ? 4 : 1;
+    // Official mapping (富媒体消息概述): 1=image (png/jpg/gif/webp/bmp), 2=video (mp4), 3=voice (silk/mp3/wav/ogg), 4=file.
+    const fileType: 1 | 2 | 3 | 4 = message.mediaType === "image" ? 1 : message.mediaType === "video" ? 2 : message.mediaType === "voice" ? 3 : 4;
 
     if ("url" in message.media) {
       return this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
@@ -355,10 +370,11 @@ export class QqAdapter implements ChannelAdapter {
       throw new Error("Media exceeds QQ 5MB direct upload limit and PUBLIC_BASE_URL is unavailable");
     }
 
+    const resolvedName = message.fileName || stored.meta.fileName || defaultBinaryFileName(fileType, stored.meta.contentType);
     return this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
       fileType,
       fileData: stored.buffer.toString("base64"),
-      ...(message.fileName || stored.meta.fileName ? { fileName: message.fileName || stored.meta.fileName! } : {}),
+      ...(resolvedName ? { fileName: resolvedName } : {}),
     });
   }
 }
