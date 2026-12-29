@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 import { PlatformApiError } from "../adapters/errors.js";
 import { pickAllowedExtra } from "../adapters/extrabody.js";
 import type { QqCredentials, Scene } from "../protocol/types.js";
@@ -5,16 +7,81 @@ import type { QqTokenManager } from "./token.js";
 
 const QQ_API_BASE = "https://api.bot.qq.com";
 const QQ_REQUEST_TIMEOUT_MS = 30_000;
+const QQ_MERGE_TIMEOUT_MS = 60_000;
+const COS_PUT_TIMEOUT_MS = 60_000;
 const TOKEN_INVALID_ERR_CODE = 40011027;
 const SERVER_ERROR_MIN = 50_000_000;
 const SERVER_ERROR_MAX = 59_999_999;
 const MAX_SERVER_ERROR_RETRIES = 2;
+const DEFAULT_UPLOAD_PART_SIZE_BYTES = 5 * 1024 * 1024;
+const MAX_UPLOAD_PART_SIZE_BYTES = 50 * 1024 * 1024;
+const MD5_10M_PREFIX_BYTES = 10_002_432;
+const DEFAULT_PART_CONCURRENCY = 1;
+const MAX_PART_CONCURRENCY = 4;
+const DEFAULT_PART_RETRIES = 3;
+const MAX_PART_RETRY_WINDOW_SECONDS = 240;
+
+/** Return true if the IP address (v4 or v6) is loopback, private, link-local, or otherwise non-public. */
+function isPrivateOrReservedIp(ip: string): boolean {
+  if (isIP(ip) === 4) {
+    const parts = ip.split(".").map(Number);
+    const a = parts[0]!, b = parts[1]!;
+    return (
+      a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) || // CGNAT
+      (a === 169 && b === 254) || // link-local (cloud metadata)
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224 // multicast/reserved
+    );
+  }
+  const lower = ip.toLowerCase();
+  return (
+    lower === "::" || lower === "::1" ||
+    lower.startsWith("fc") || lower.startsWith("fd") ||
+    lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb") ||
+    lower.startsWith("::ffff:127.") || lower.startsWith("::ffff:10.") || lower.startsWith("::ffff:192.168.") || lower.startsWith("::ffff:169.254.")
+  );
+}
+
+function isPrivateIpv4MappedOrDirect(host: string): boolean {
+  const clean = host.toLowerCase().replace(/^\[|\]$/g, "");
+  if (clean === "localhost" || clean.endsWith(".localhost") || clean.endsWith(".local") || clean.endsWith(".internal")) return true;
+  if (isIP(clean) !== 0) return isPrivateOrReservedIp(clean);
+  return false;
+}
+
+async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new PlatformApiError({ platform: "qq", message: "Invalid media URL", retryable: false, deliveryState: "rejected" });
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new PlatformApiError({ platform: "qq", message: "Media URL must use http(s)", retryable: false, deliveryState: "rejected" });
+  }
+  if (url.username || url.password) {
+    throw new PlatformApiError({ platform: "qq", message: "Media URL must not contain credentials", retryable: false, deliveryState: "rejected" });
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host.includes(".") || isPrivateIpv4MappedOrDirect(host)) {
+    throw new PlatformApiError({ platform: "qq", message: "Media URL host is not a public hostname", retryable: false, deliveryState: "rejected" });
+  }
+  return url;
+}
 
 export interface QqUploadFileOptions {
   fileType: 1 | 2 | 3 | 4;
   url?: string;
   fileData?: string;
   fileName?: string;
+  uploadId?: string;
+}
+
+function parsePositiveInt(value: unknown, fallback: number): number {
+  const n = typeof value === "string" && value.trim() !== "" ? Number(value) : typeof value === "number" ? value : NaN;
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
 const QQ_RESERVED_BODY_KEYS = new Set([
@@ -55,6 +122,10 @@ function isServerRetryableErr(errCode: number | undefined): boolean {
   return errCode !== undefined && errCode >= SERVER_ERROR_MIN && errCode <= SERVER_ERROR_MAX;
 }
 
+// Upload-stage errors (`isUpload: true`, srv_send_msg=false -> NO message sent) that official docs say
+// to retry (channel error 40093001, send timeout 850027, proxy error 850012):
+const UPLOAD_RETRYABLE_ERR_CODES = new Set([40093001, 850027, 850012]);
+
 export class QqApiClient {
   constructor(
     private readonly tokenManager: QqTokenManager,
@@ -73,14 +144,16 @@ export class QqApiClient {
     // QQ requires `file_name` for binary (`file_data`) uploads; supply a deterministic
     // default derived from file_type so fallback uploads never omit it.
     const defaultFileName = options.fileType === 1 ? "image.png" : options.fileType === 2 ? "video.mp4" : options.fileType === 3 ? "voice.silk" : "file.bin";
-    const resolvedFileName = options.fileName?.trim() || (options.fileData ? defaultFileName : undefined);
+    const needsFileName = Boolean(options.fileData || options.uploadId);
+    const resolvedFileName = options.fileName?.trim() || (needsFileName ? defaultFileName : undefined);
     const payload = await this.request<{ file_info?: string } & QqErrorBody>(creds, path, {
       file_type: options.fileType,
       srv_send_msg: false,
       ...(options.url ? { url: options.url } : {}),
       ...(options.fileData ? { file_data: options.fileData } : {}),
+      ...(options.uploadId ? { upload_id: options.uploadId } : {}),
       ...(resolvedFileName ? { file_name: resolvedFileName } : {}),
-    }, { isUpload: true });
+    }, { isUpload: true, timeoutMs: options.uploadId ? QQ_MERGE_TIMEOUT_MS : QQ_REQUEST_TIMEOUT_MS });
     if (!payload.file_info) {
       throw new PlatformApiError({
         platform: "qq",
@@ -134,16 +207,325 @@ export class QqApiClient {
     return { id: payload.id };
   }
 
+  /**
+   * Download a Worker-supplied public media URL into gateway memory so QQ does not have to fetch it
+   * cross-border through Cloudflare (which drops large streams via AMS edge routing). No auth headers
+   * are ever forwarded to the remote URL. Bounded by maxBytes and timeout.
+   */
+  async downloadMediaBuffer(
+    url: string,
+    maxBytes: number,
+    timeoutMs = 60_000,
+  ): Promise<{ buffer: Uint8Array; contentType: string; fileNameFromUrl?: string }> {
+    let currentUrl = url;
+    let response: Response | null = null;
+
+    // Follow redirects manually (up to 3 hops) and validate every hop's target host against SSRF.
+    for (let hop = 0; hop <= 3; hop++) {
+      const parsed = await assertPublicHttpUrl(currentUrl);
+      try {
+        response = await this.fetchImpl(parsed.toString(), {
+          signal: AbortSignal.timeout(timeoutMs),
+          redirect: "manual",
+        });
+      } catch (error) {
+        throw new PlatformApiError({
+          platform: "qq",
+          message: `Failed to fetch media URL for chunked upload: ${error instanceof Error ? error.message : String(error)}`,
+          retryable: true,
+          deliveryState: "rejected",
+          cause: error,
+        });
+      }
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => {});
+        if (!location || hop === 3) {
+          throw new PlatformApiError({
+            platform: "qq",
+            message: "Media URL redirected too many times or without Location",
+            retryable: false,
+            deliveryState: "rejected",
+          });
+        }
+        currentUrl = new URL(location, parsed).toString();
+        response = null;
+        continue;
+      }
+      break;
+    }
+
+    if (!response || !response.ok) {
+      const status = response?.status ?? 502;
+      await response?.body?.cancel().catch(() => {});
+      throw new PlatformApiError({
+        platform: "qq",
+        message: `Media URL returned HTTP ${status} during download`,
+        status,
+        retryable: status >= 500 || status === 429,
+        deliveryState: "rejected",
+      });
+    }
+    const declaredLength = Number(response.headers.get("content-length") || 0);
+    if (declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new PlatformApiError({
+        platform: "qq",
+        message: `Media exceeds ${Math.floor(maxBytes / (1024 * 1024))}MB size limit`,
+        retryable: false,
+        deliveryState: "rejected",
+      });
+    }
+    // Stream with size enforcement instead of unbounded arrayBuffer() so chunked Content-Length-less responses can't OOM.
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let received = 0;
+    if (reader) {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.byteLength;
+          if (received > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new PlatformApiError({
+              platform: "qq",
+              message: `Media exceeds ${Math.floor(maxBytes / (1024 * 1024))}MB size limit`,
+              retryable: false,
+              deliveryState: "rejected",
+            });
+          }
+          chunks.push(value);
+        }
+      } catch (error) {
+        if (error instanceof PlatformApiError) throw error;
+        throw new PlatformApiError({
+          platform: "qq",
+          message: `Media URL body stream failed: ${error instanceof Error ? error.message : String(error)}`,
+          retryable: true,
+          deliveryState: "rejected",
+          cause: error,
+        });
+      }
+    }
+    const buffer = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      buffer.set(c, offset);
+      offset += c.byteLength;
+    }
+
+    const contentType = (response.headers.get("content-type") || "application/octet-stream").split(";")[0]!.trim().toLowerCase();
+    let fileNameFromUrl: string | undefined;
+    try {
+      const lastSeg = new URL(currentUrl).pathname.split("/").filter(Boolean).pop();
+      if (lastSeg) fileNameFromUrl = decodeURIComponent(lastSeg).replace(/[\r\n"]/g, "");
+    } catch {
+      // ignore malformed path segment
+    }
+    return { buffer, contentType, ...(fileNameFromUrl ? { fileNameFromUrl } : {}) };
+  }
+
+  /**
+   * Official chunked upload for large local media (`srv_send_msg: false` throughout, so no message is
+   * ever sent to the user unless this method returns a `file_info` string):
+   *   1. POST {sceneBase}/upload_prepare  (file_type, file_size, file_name, md5, sha1, md5_10m)
+   *   2. PUT each part to its presigned COS URL (NO QQ auth header), retrying per upload_config
+   *   3. POST {sceneBase}/upload_part_finish for each finished part
+   *   4. POST {sceneBase}/files with upload_id to merge -> file_info
+   * Single & group endpoints are isolated by QQ; `scene` selects the matching path throughout.
+   */
+  async uploadFileChunked(
+    creds: QqCredentials,
+    scene: Scene,
+    targetId: string,
+    fileType: 1 | 2 | 3 | 4,
+    buffer: Uint8Array,
+    fileName: string,
+  ): Promise<string> {
+    const basePath = scene === "group"
+      ? `/v2/groups/${encodeURIComponent(targetId)}`
+      : `/v2/users/${encodeURIComponent(targetId)}`;
+
+    const md5 = createHash("md5").update(buffer).digest("hex");
+    const sha1 = createHash("sha1").update(buffer).digest("hex");
+    const md5_10m = createHash("md5")
+      .update(buffer.subarray(0, Math.min(buffer.byteLength, MD5_10M_PREFIX_BYTES)))
+      .digest("hex");
+
+    const prepare = await this.request<{
+      upload_id?: string;
+      block_size?: string;
+      parts?: Array<{ index?: number; presigned_url?: string; block_size?: string }>;
+      upload_config?: { concurrency?: number; retry_timeout?: number; retry_delay?: number };
+    } & QqErrorBody>(creds, `${basePath}/upload_prepare`, {
+      file_type: fileType,
+      file_size: String(buffer.byteLength),
+      file_name: fileName,
+      md5,
+      sha1,
+      md5_10m,
+    }, { isUpload: true });
+
+    if (!prepare.upload_id || !Array.isArray(prepare.parts) || prepare.parts.length === 0) {
+      throw new PlatformApiError({
+        platform: "qq",
+        message: "QQ upload_prepare response missing upload_id or parts (no message sent)",
+        status: 200,
+        retryable: true,
+        deliveryState: "rejected",
+      });
+    }
+
+    const uploadId = prepare.upload_id;
+    const defaultBlockSize = parsePositiveInt(prepare.block_size, DEFAULT_UPLOAD_PART_SIZE_BYTES);
+    const rawParts = prepare.parts;
+    // Sort by `index` so parts are processed in deterministic order regardless of server array order.
+    const sortedParts = [...rawParts].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    let cursor = 0;
+    const parts: Array<{
+      index: number;
+      presignedUrl: string;
+      blockSize: number;
+      slice: Uint8Array;
+      md5: string;
+    }> = [];
+    for (let i = 0; i < sortedParts.length; i++) {
+      const p = sortedParts[i]!;
+      const index = Number.isInteger(p.index) && (p.index as number) >= 0 ? (p.index as number) : i;
+      if (typeof p.presigned_url !== "string" || !p.presigned_url.startsWith("https://")) {
+        throw new PlatformApiError({
+          platform: "qq",
+          message: `QQ upload_prepare returned invalid presigned_url for part ${index} (no message sent)`,
+          status: 200,
+          retryable: false,
+          deliveryState: "rejected",
+        });
+      }
+      const blockSize = Math.min(MAX_UPLOAD_PART_SIZE_BYTES, parsePositiveInt(p.block_size, defaultBlockSize));
+      if (cursor >= buffer.byteLength) {
+        throw new PlatformApiError({
+          platform: "qq",
+          message: `QQ upload_prepare returned more parts than file size requires (no message sent)`,
+          status: 200,
+          retryable: false,
+          deliveryState: "rejected",
+        });
+      }
+      const end = Math.min(buffer.byteLength, cursor + blockSize);
+      const slice = buffer.subarray(cursor, end);
+      parts.push({
+        index,
+        presignedUrl: p.presigned_url,
+        blockSize: slice.byteLength,
+        slice,
+        md5: createHash("md5").update(slice).digest("hex"),
+      });
+      cursor = end;
+    }
+
+    const cfg = prepare.upload_config ?? {};
+    const concurrency = Math.min(
+      MAX_PART_CONCURRENCY,
+      Math.max(1, parsePositiveInt(cfg.concurrency, DEFAULT_PART_CONCURRENCY)),
+    );
+    const maxRetries = DEFAULT_PART_RETRIES;
+    const retryDelayMs = Math.min(3_000, Math.max(200, parsePositiveInt(cfg.retry_delay, 1) * 500));
+    const retryWindowSec = Math.min(MAX_PART_RETRY_WINDOW_SECONDS, parsePositiveInt(cfg.retry_timeout, 120));
+    const retryDeadline = Date.now() + retryWindowSec * 1000;
+
+    // Upload parts with bounded concurrency; presigned URLs are self-authenticated (NO QQ auth header).
+    let nextPart = 0;
+    let fatalError: unknown = null;
+    const worker = async () => {
+      while (nextPart < parts.length) {
+        if (fatalError) return;
+        const part = parts[nextPart++]!;
+        try {
+          await this.uploadPartWithRetry(part.presignedUrl, part.index, part.slice, maxRetries, retryDelayMs, retryDeadline);
+          await this.request(creds, `${basePath}/upload_part_finish`, {
+            upload_id: uploadId,
+            part_index: part.index,
+            block_size: String(part.blockSize),
+            md5: part.md5,
+          }, { isUpload: true });
+        } catch (error) {
+          if (!fatalError) fatalError = error;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, parts.length) }, () => worker()));
+
+    if (fatalError) {
+      // Preserve classification: never leak non-PlatformApiError raw throws without context.
+      if (fatalError instanceof PlatformApiError) throw fatalError;
+      throw new PlatformApiError({
+        platform: "qq",
+        message: `QQ chunked upload failed before merge (no message sent): ${fatalError instanceof Error ? fatalError.message : String(fatalError)}`,
+        retryable: true,
+        deliveryState: "rejected",
+        cause: fatalError,
+      });
+    }
+
+    // Final merge at POST .../files with upload_id (official contract: url omitted/empty).
+    return this.uploadFile(creds, scene, targetId, {
+      fileType,
+      fileName,
+      uploadId,
+    });
+  }
+
+  private async uploadPartWithRetry(
+    presignedUrl: string,
+    partIndex: number,
+    slice: Uint8Array,
+    maxRetries: number,
+    retryDelayMs: number,
+    retryDeadline: number,
+  ): Promise<void> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (attempt > 0) {
+        if (Date.now() >= retryDeadline) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(retryDelayMs * attempt, Math.max(0, retryDeadline - Date.now()))));
+      }
+      try {
+        const response = await this.fetchImpl(presignedUrl, {
+          method: "PUT",
+          headers: { "content-length": String(slice.byteLength) },
+          body: slice as Uint8Array<ArrayBuffer>,
+          signal: AbortSignal.timeout(COS_PUT_TIMEOUT_MS),
+        });
+        if (response.ok) return;
+        const text = await response.text().catch(() => "");
+        lastErr = new Error(`COS PUT HTTP ${response.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
+      } catch (error) {
+        lastErr = error;
+      }
+    }
+
+    throw new PlatformApiError({
+      platform: "qq",
+      message: `QQ chunked upload part ${partIndex} failed after retries (no message sent): ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+      retryable: true,
+      deliveryState: "rejected",
+      cause: lastErr,
+    });
+  }
+
   private async request<T extends QqErrorBody>(
     creds: QqCredentials,
     path: string,
     body: unknown,
-    opts: { isUpload?: boolean } = {},
+    opts: { isUpload?: boolean; timeoutMs?: number } = {},
     attempt: { authRetried?: boolean; serverRetries?: number } = {},
   ): Promise<T> {
     // File uploads use srv_send_msg=false: even on timeout/5xx no message was dispatched to the user,
     // so upload-stage failures are always `rejected` (never cached as unknown-delivery under a key).
     const isUpload = opts.isUpload === true;
+    const timeoutMs = opts.timeoutMs ?? QQ_REQUEST_TIMEOUT_MS;
     const uploadFailureState = isUpload
       ? { deliveryState: "rejected" as const, retryable: true }
       : null;
@@ -158,7 +540,7 @@ export class QqApiClient {
           "content-type": "application/json; charset=utf-8",
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(QQ_REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
       // Network error / timeout after request may have reached QQ: delivery outcome is unknown.
@@ -276,15 +658,16 @@ export class QqApiClient {
       });
     }
 
-    // 6. Explicit non-2xx HTTP rejection or non-zero err_code on 200: platform refused the message.
+    // 6. Explicit non-2xx HTTP rejection or non-zero err_code on 200: platform refused the request.
     if (!response.ok || (errCode !== undefined && errCode !== 0)) {
       const codeNum = errCode !== undefined ? errCode : undefined;
+      const uploadRetryable = isUpload && codeNum !== undefined && UPLOAD_RETRYABLE_ERR_CODES.has(codeNum);
       throw new PlatformApiError({
         platform: "qq",
         message: `QQ OpenAPI ${path} rejected (${response.status}${codeNum !== undefined ? `, err_code=${codeNum}` : ""}): ${payload?.message || payload?.msg || rawText.slice(0, 200) || "unknown error"}`,
         status: response.status,
         ...(codeNum !== undefined ? { platformCode: codeNum } : {}),
-        retryable: false,
+        retryable: uploadRetryable,
         deliveryState: "rejected",
         ...(traceId ? { traceId } : {}),
       });

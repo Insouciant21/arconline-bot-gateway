@@ -1,3 +1,5 @@
+import { extname } from "node:path";
+import { PlatformApiError } from "./errors.js";
 import { signValidationChallenge, verifyWebhookSignature } from "../crypto/qq-ed25519.js";
 import type { BotRecord } from "../db/repositories.js";
 import type { BotCredentials, OutboundMediaMessage, OutboundMessage, QqCredentials } from "../protocol/types.js";
@@ -13,13 +15,27 @@ import type {
 const MAX_WEBHOOK_SKEW_SECONDS = 5 * 60;
 const VALID_PLAIN_TOKEN = /^[A-Za-z0-9_-]{1,128}$/;
 const VALID_UNIX_TS = /^\d{1,20}$/;
-const MAX_QQ_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024;
+// Official docs say file_data <=5MiB, but live testing shows base64 above ~1.5-2MiB triggers 850012
+// (`call inner proxy error`). Keep binary direct upload only for small thumbnails (<1MiB) and use
+// official chunked upload (upload_prepare -> COS PUT -> part_finish -> merge) for everything larger.
+const MAX_QQ_DIRECT_UPLOAD_BYTES = 1 * 1024 * 1024;
+// Above this size (or for any file mediaType) skip URL pull & base64 entirely and go straight to chunked upload.
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 5 * 1024 * 1024;
+const QQ_SOFT_LIMIT_BYTES: Record<1 | 2 | 3 | 4, number> = {
+  1: 20 * 1024 * 1024, // image soft limit 20MB
+  2: 30 * 1024 * 1024, // video soft limit 30MB
+  3: 20 * 1024 * 1024, // voice soft limit 20MB
+  4: 200 * 1024 * 1024, // file soft limit 200MB (also hard limit)
+};
+const MAX_CHUNKED_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100MB memory cap per remote URL download
+const CHUNKED_DOWNLOAD_TIMEOUT_MS = 60_000;
 
 function defaultBinaryFileName(fileType: 1 | 2 | 3 | 4, contentType: string): string {
   const mimeExtMap: Record<string, string> = {
     "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/bmp": "bmp",
     "video/mp4": "mp4", "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/x-wav": "wav",
-    "audio/ogg": "ogg", "audio/silk": "silk", "application/pdf": "pdf",
+    "audio/ogg": "ogg", "audio/silk": "silk", "application/pdf": "pdf", "application/zip": "zip",
+    "application/x-zip-compressed": "zip",
   };
   const ext = mimeExtMap[contentType.toLowerCase()]
     ?? (fileType === 1 ? "png" : fileType === 2 ? "mp4" : fileType === 3 ? "silk" : "bin");
@@ -346,15 +362,48 @@ export class QqAdapter implements ChannelAdapter {
     message: OutboundMediaMessage,
     ctx: AdapterSendContext,
   ): Promise<string> {
-    // Official mapping (富媒体消息概述): 1=image (png/jpg/gif/webp/bmp), 2=video (mp4), 3=voice (silk/mp3/wav/ogg), 4=file.
-    const fileType: 1 | 2 | 3 | 4 = message.mediaType === "image" ? 1 : message.mediaType === "video" ? 2 : message.mediaType === "voice" ? 3 : 4;
+    const baseFileType: 1 | 2 | 3 | 4 =
+      message.mediaType === "image" ? 1 : message.mediaType === "video" ? 2 : message.mediaType === "voice" ? 3 : 4;
+    const softLimit = QQ_SOFT_LIMIT_BYTES[baseFileType];
+
+    // File card media (zip, archives, etc.) and media above soft limits are uploaded as file_type=4
+    // per official rich-media rules ("超过软限制降级为文件类型上传").
+    const effectiveFileType = (size: number): 1 | 2 | 3 | 4 =>
+      baseFileType !== 4 && size > softLimit ? 4 : baseFileType;
+
+    const resolveFileName = (size: number, rawName: string | undefined, contentType: string): string => {
+      const ft = effectiveFileType(size);
+      const cleaned = rawName?.trim() ? rawName.trim().split(/[\\/]/).pop()! : "";
+      if (cleaned) {
+        if (extname(cleaned)) return cleaned;
+        // Missing extension: derive from contentType (e.g. zip/png/mp4) so QQ cards and previews work.
+        const derived = defaultBinaryFileName(ft, contentType).split(".").pop()!;
+        return `${cleaned}.${derived}`;
+      }
+      // No fileName given: defaultBinaryFileName maps MIME to extension (application/zip -> media.zip)
+      // with sensible defaults for image (image.png), video (video.mp4 fallback ext mp4), voice (mp3/silk), file (bin).
+      return defaultBinaryFileName(ft, contentType);
+    };
 
     if ("url" in message.media) {
-      return this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
-        fileType,
-        url: message.media.url,
-        ...(message.fileName ? { fileName: message.fileName } : {}),
-      });
+      // Large/non-image media is unreliable via QQ URL pull (cross-border Cloudflare AMS routing drops
+      // large HTTP/2 streams). Fetch it into gateway memory and push directly via chunked COS upload.
+      const needsChunkedByType = message.mediaType === "file" || baseFileType !== 1;
+      if (!needsChunkedByType) {
+        try {
+          return await this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
+            fileType: baseFileType,
+            url: message.media.url,
+            ...(message.fileName ? { fileName: message.fileName } : {}),
+          });
+        } catch (error) {
+          console.warn("[gateway] QQ URL media upload failed, downloading and falling back to chunked upload:", error instanceof Error ? error.message : error);
+        }
+      }
+      const { buffer, contentType, fileNameFromUrl } = await this.downloadRemoteMedia(message.media.url);
+      const ft = effectiveFileType(buffer.byteLength);
+      const resolvedName = message.fileName || fileNameFromUrl || defaultBinaryFileName(ft, contentType);
+      return this.uploadBufferChunked(creds, target, ft, buffer, resolvedName);
     }
 
     const stored = ctx.workerId
@@ -364,6 +413,22 @@ export class QqAdapter implements ChannelAdapter {
       throw new Error("Media not found or expired");
     }
 
+    const size = stored.buffer.byteLength;
+    const fileType = effectiveFileType(size);
+    const resolvedName = message.fileName || stored.meta.fileName || undefined;
+
+    // Files (ZIP etc.) and anything above CHUNKED_UPLOAD_THRESHOLD_BYTES go straight to chunked upload:
+    // avoids Cloudflare AMS detour when QQ pulls URLs, and avoids base64 850012 proxy errors.
+    if (message.mediaType === "file" || size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+      return this.uploadBufferChunked(
+        creds,
+        target,
+        fileType,
+        stored.buffer,
+        resolveFileName(size, resolvedName, stored.meta.contentType),
+      );
+    }
+
     if (ctx.publicBaseUrl) {
       const token = ctx.mediaStore.signDownloadToken(stored.meta.mediaId);
       const signedUrl = `${ctx.publicBaseUrl}/media/${token}`;
@@ -371,25 +436,102 @@ export class QqAdapter implements ChannelAdapter {
         return await this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
           fileType,
           url: signedUrl,
-          ...(message.fileName || stored.meta.fileName ? { fileName: message.fileName || stored.meta.fileName! } : {}),
+          ...(resolvedName ? { fileName: resolvedName } : {}),
         });
       } catch (error) {
-        if (stored.buffer.byteLength > MAX_QQ_DIRECT_UPLOAD_BYTES) {
-          throw error;
+        // Upload stage (srv_send_msg=false) never delivered a message to the user; safe to fall back.
+        if (size > MAX_QQ_DIRECT_UPLOAD_BYTES) {
+          console.warn("[gateway] QQ URL media upload failed for small file, retrying via chunked upload:", error instanceof Error ? error.message : error);
+          return this.uploadBufferChunked(
+            creds,
+            target,
+            fileType,
+            stored.buffer,
+            resolveFileName(size, resolvedName, stored.meta.contentType),
+          );
         }
         console.warn("[gateway] QQ URL media upload failed, retrying with file_data:", error);
       }
     }
 
-    if (stored.buffer.byteLength > MAX_QQ_DIRECT_UPLOAD_BYTES) {
-      throw new Error("Media exceeds QQ 5MB direct upload limit and PUBLIC_BASE_URL is unavailable");
+    if (size <= MAX_QQ_DIRECT_UPLOAD_BYTES) {
+      const finalName = resolvedName || defaultBinaryFileName(fileType, stored.meta.contentType);
+      try {
+        return await this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
+          fileType,
+          fileData: stored.buffer.toString("base64"),
+          fileName: finalName,
+        });
+      } catch (error) {
+        // Only base64-specific proxy failures (850012) benefit from switching transport to chunked upload;
+        // generic /files outages (500/timeout) will fail on chunked endpoints too -> surface for fallbackText.
+        if (error instanceof PlatformApiError && error.platformCode === 850012) {
+          return this.uploadBufferChunked(
+            creds,
+            target,
+            fileType,
+            stored.buffer,
+            resolveFileName(size, resolvedName, stored.meta.contentType),
+          );
+        }
+        throw error;
+      }
     }
 
-    const resolvedName = message.fileName || stored.meta.fileName || defaultBinaryFileName(fileType, stored.meta.contentType);
-    return this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
+    // 1MiB < size <= 5MiB without publicBaseUrl (or above) -> chunked upload directly.
+    return this.uploadBufferChunked(
+      creds,
+      target,
       fileType,
-      fileData: stored.buffer.toString("base64"),
-      ...(resolvedName ? { fileName: resolvedName } : {}),
-    });
+      stored.buffer,
+      resolveFileName(size, resolvedName, stored.meta.contentType),
+    );
+  }
+
+  private async uploadBufferChunked(
+    creds: QqCredentials,
+    target: DeliveryTarget,
+    fileType: 1 | 2 | 3 | 4,
+    buffer: Uint8Array,
+    fileName: string,
+  ): Promise<string> {
+    try {
+      return await this.qqClient.uploadFileChunked(
+        creds,
+        target.scene,
+        target.conversationId,
+        fileType,
+        buffer,
+        fileName,
+      );
+    } catch (error) {
+      // Upload stage uses srv_send_msg=false and merge only produces file_info — NO message has been
+      // sent to the user even on timeout. Ensure deliveryState is never "unknown" so the reply
+      // coordinator never burns a msg_seq or caches a fake "maybe delivered" idempotency record.
+      if (error instanceof PlatformApiError) {
+        throw new PlatformApiError({
+          platform: "qq",
+          message: error.message,
+          ...(error.status !== undefined ? { status: error.status } : {}),
+          ...(error.platformCode !== undefined ? { platformCode: error.platformCode } : {}),
+          retryable: error.retryable,
+          deliveryState: "rejected",
+          ...(error.retryAfterSeconds !== undefined ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
+          ...(error.traceId ? { traceId: error.traceId } : {}),
+          cause: error,
+        });
+      }
+      throw new PlatformApiError({
+        platform: "qq",
+        message: `QQ chunked media upload failed (no message sent): ${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+        deliveryState: "rejected",
+        cause: error,
+      });
+    }
+  }
+
+  private async downloadRemoteMedia(url: string): Promise<{ buffer: Uint8Array; contentType: string; fileNameFromUrl?: string }> {
+    return this.qqClient.downloadMediaBuffer(url, MAX_CHUNKED_DOWNLOAD_BYTES, CHUNKED_DOWNLOAD_TIMEOUT_MS);
   }
 }
