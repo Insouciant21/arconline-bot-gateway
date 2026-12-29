@@ -708,12 +708,45 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       return c.json({ error: `平台 ${bot.platform} 不支持远程 Webhook/菜单同步，请在对应开发者后台手动配置回调地址。` }, 400);
     }
     try {
-      const preview = deps.gatewayRouter.getRoutingPreview(bot.id);
+      const previewC2C = deps.gatewayRouter.getRoutingPreview(bot.id, "c2c");
+      const previewGroup = deps.gatewayRouter.getRoutingPreview(bot.id, "group");
+      const mergedCommands = new Map<string, string>();
+      for (const item of [...previewC2C.platformCommands, ...previewGroup.platformCommands]) {
+        if (!mergedCommands.has(item.command)) mergedCommands.set(item.command, item.description);
+      }
       const result = await adapter.syncPlatformConfig(bot, {
         publicBaseUrl: deps.publicBaseUrl,
-        commands: preview.platformCommands,
+        commands: [...mergedCommands.entries()].map(([command, description]) => ({ command, description })),
+        sceneCommands: {
+          c2c: previewC2C.platformCommands,
+          group: previewGroup.platformCommands,
+        },
       });
-      return c.json({ ok: true, ...result });
+      let writebackSkipped = false;
+      if (result.updatedCredentials) {
+        // Guard against overwriting credentials rotated/edited while sync was in flight.
+        const freshBot = deps.repo.getBot(bot.id);
+        if (
+          freshBot &&
+          freshBot.platform === bot.platform &&
+          JSON.stringify(freshBot.credentials) === JSON.stringify(bot.credentials)
+        ) {
+          deps.repo.updateBot(bot.id, { credentials: result.updatedCredentials });
+        } else {
+          writebackSkipped = true;
+        }
+      }
+      const detailParts = [
+        ...(result.detail ? [result.detail] : []),
+        ...(writebackSkipped ? ["同步期间 Bot 凭据已变更，已跳过用户名回写以避免覆盖新凭据，请重新点击同步。"] : []),
+      ];
+      return c.json({
+        ok: true,
+        webhookSynced: result.webhookSynced,
+        commandsSynced: result.commandsSynced,
+        ...(result.privacyEnabled !== undefined ? { privacyEnabled: result.privacyEnabled } : {}),
+        ...(detailParts.length > 0 ? { detail: detailParts.join(" ") } : {}),
+      });
     } catch (error) {
       return c.json({
         ok: false,

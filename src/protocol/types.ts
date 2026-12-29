@@ -15,6 +15,8 @@ export interface TelegramCredentials {
   botToken: string;
   webhookSecret: string;
   botUsername?: string;
+  /** Additional usernames for a bot (e.g. Bot API 10.5 active_usernames); populated by getMe sync. */
+  botUsernames?: string[];
 }
 
 export type BotCredentials = QqCredentials | TelegramCredentials;
@@ -76,6 +78,7 @@ export interface CanonicalEventEnvelope {
       id: string;
       name?: string;
       username?: string;
+      kind?: "user" | "chat";
     };
     conversation: {
       id: string;

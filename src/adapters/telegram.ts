@@ -7,6 +7,7 @@ import type {
   AdapterWebhookResult,
   ChannelAdapter,
   DeliveryTarget,
+  NormalizedInboundMessage,
   PlatformCommandEntry,
 } from "./types.js";
 
@@ -25,16 +26,22 @@ interface TelegramUser {
 interface TelegramChat {
   id: number;
   type: "private" | "group" | "supergroup" | "channel";
+  title?: string;
+  username?: string;
 }
 
 interface TelegramMessage {
   message_id: number;
   from?: TelegramUser;
+  sender_chat?: TelegramChat;
   chat: TelegramChat;
   text?: string;
   caption?: string;
   photo?: Array<{ file_id: string; width: number; height: number }>;
   document?: { file_id: string; file_name?: string; mime_type?: string };
+  new_chat_members?: unknown[];
+  left_chat_member?: unknown;
+  new_chat_title?: string;
 }
 
 interface TelegramUpdate {
@@ -49,20 +56,47 @@ interface TelegramApiResponse<T> {
   error_code?: number;
 }
 
+interface TelegramBotIdentity {
+  id?: number;
+  username?: string;
+  active_usernames?: string[];
+  can_read_all_group_messages?: boolean;
+}
+
+
 function normalizeTelegramText(
   raw: string,
   scene: "c2c" | "group",
-  botUsername?: string,
+  botUsernames?: string[],
 ): { ignore: boolean; text: string } {
-  const trimmed = raw.trim();
+  let trimmed = raw.trim();
+
+  // Handle leading plain-text mention `@MyBot /cmd` or `@MyBot please do X` in groups.
+  if (scene === "group") {
+    const mentionPrefix = trimmed.match(/^@([A-Za-z0-9_]+)(\s+([\s\S]*))?$/);
+    if (mentionPrefix) {
+      const mentionedUser = mentionPrefix[1]!.toLowerCase();
+      const known = (botUsernames ?? []).map((u) => u.toLowerCase());
+      if (known.length > 0 && known.includes(mentionedUser)) {
+        trimmed = (mentionPrefix[3] ?? "").trim();
+        if (!trimmed) return { ignore: false, text: "" };
+      } else if (known.length === 0) {
+        return { ignore: true, text: "" };
+      } else {
+        // Explicitly addressed to a different account: ignore.
+        return { ignore: true, text: "" };
+      }
+    }
+  }
+
   if (!trimmed.startsWith("/")) return { ignore: false, text: trimmed };
   // Handle Telegram's `/cmd@BotUsername` syntax on the leading command token.
   const match = trimmed.match(/^(\/[a-zA-Z0-9_]+)@([a-zA-Z0-9_]+)(\s[\s\S]*)?$/);
   if (!match) return { ignore: false, text: trimmed };
-  const targetUser = match[2].toLowerCase();
-  const ownUsername = botUsername?.toLowerCase().replace(/^@/, "");
-  if (ownUsername) {
-    if (targetUser !== ownUsername) {
+  const targetUser = match[2]!.toLowerCase();
+  const ownUsernames = (botUsernames ?? []).map((u) => u.toLowerCase().replace(/^@/, ""));
+  if (ownUsernames.length > 0) {
+    if (!ownUsernames.includes(targetUser)) {
       return { ignore: true, text: "" };
     }
     return { ignore: false, text: `${match[1]}${match[3] ?? ""}`.trim() };
@@ -72,6 +106,15 @@ function normalizeTelegramText(
     return { ignore: true, text: "" };
   }
   return { ignore: false, text: `${match[1]}${match[3] ?? ""}`.trim() };
+}
+
+function hasServicePayload(msg: TelegramMessage): boolean {
+  return Boolean(
+    (typeof msg.text === "string" && msg.text.trim()) ||
+    (typeof msg.caption === "string" && msg.caption.trim()) ||
+    msg.document ||
+    (msg.photo && msg.photo.length > 0),
+  );
 }
 
 function formatSenderName(user?: TelegramUser): string | undefined {
@@ -106,9 +149,21 @@ export class TelegramAdapter implements ChannelAdapter {
     const webhookSecret = typeof obj.webhookSecret === "string" && obj.webhookSecret.trim()
       ? obj.webhookSecret.trim()
       : prev?.webhookSecret ?? "";
-    const botUsernameRaw = typeof obj.botUsername === "string"
+    const tokenChanged = Boolean(prev?.botToken && prev.botToken !== botToken);
+    const submittedUsername = typeof obj.botUsername === "string"
       ? obj.botUsername.trim().replace(/^@/, "")
-      : prev?.botUsername;
+      : undefined;
+    let botUsernameRaw: string | undefined;
+    if (tokenChanged) {
+      // Keep a newly typed username, but ignore an unchanged username merely pre-filled by an edit form.
+      const unchangedPrefill = Boolean(
+        submittedUsername && prev?.botUsername && submittedUsername.toLowerCase() === prev.botUsername.toLowerCase(),
+      );
+      botUsernameRaw = !submittedUsername || unchangedPrefill ? undefined : submittedUsername;
+    } else {
+      botUsernameRaw = submittedUsername !== undefined ? submittedUsername || undefined : prev?.botUsername;
+    }
+    const prevUsernames = tokenChanged ? undefined : prev?.botUsernames;
 
     if (!botToken || !/^\d+:[A-Za-z0-9_-]{20,}$/.test(botToken)) {
       throw new Error("Telegram bot requires a valid botToken (e.g. 123456:ABC-DEF...)");
@@ -120,6 +175,7 @@ export class TelegramAdapter implements ChannelAdapter {
       botToken,
       webhookSecret,
       ...(botUsernameRaw ? { botUsername: botUsernameRaw } : {}),
+      ...(prevUsernames && prevUsernames.length > 0 ? { botUsernames: prevUsernames } : {}),
     };
   }
 
@@ -139,7 +195,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
     const ack = Response.json({ ok: true });
     const msg = update.message;
-    if (!msg || typeof update.update_id !== "number" || !msg.chat || !msg.from) {
+    if (!msg || typeof update.update_id !== "number" || !msg.chat || (!msg.from && !msg.sender_chat)) {
       return { response: ack };
     }
 
@@ -147,13 +203,24 @@ export class TelegramAdapter implements ChannelAdapter {
       return { response: ack };
     }
 
+    // Ignore non-content service messages (member joins/leaves, title changes, pinned messages without text, etc.)
+    // unless they also carry user text/caption or supported media.
+    if (!hasServicePayload(msg)) {
+      return { response: ack };
+    }
+
+    const botUsernames: string[] = [];
+    if (creds.botUsername) botUsernames.push(creds.botUsername);
+    for (const u of creds.botUsernames ?? []) {
+      if (u && !botUsernames.some((existing) => existing.toLowerCase() === u.toLowerCase())) botUsernames.push(u);
+    }
+
     const scene = msg.chat.type === "private" ? "c2c" : "group";
     const rawText = msg.text ?? msg.caption ?? "";
-    const normalized = normalizeTelegramText(rawText, scene, creds.botUsername);
+    const normalized = normalizeTelegramText(rawText, scene, botUsernames);
     if (normalized.ignore) {
       return { response: ack };
     }
-    const text = normalized.text;
 
     const attachments: NonNullable<AdapterWebhookResult["inbound"]>["attachments"] = [];
     if (msg.document) {
@@ -166,17 +233,41 @@ export class TelegramAdapter implements ChannelAdapter {
       attachments.push({ type: "image" });
     }
 
+    const text = normalized.text;
+    // Only ignore a post-mention-stripped empty text when it also carries no supported attachments.
+    if (!text && attachments.length === 0) {
+      return { response: ack };
+    }
+
+    // Prefer real human `from` when present; when `sender_chat` is present alongside a Telegram
+    // service placeholder `from` (GroupAnonymousBot 1087968824, Channel 136817688, Telegram 777000)
+    // or the chat itself, surface chat identity with kind="chat" so Workers never bind to a fake user ID.
+    const SERVICE_PLACEHOLDER_USER_IDS = new Set([1087968824, 136817688, 777000]);
+    const useSenderChat = Boolean(msg.sender_chat) && (
+      !msg.from ||
+      SERVICE_PLACEHOLDER_USER_IDS.has(msg.from.id) ||
+      String(msg.from.id) === String(msg.sender_chat!.id)
+    );
+    const sender: NormalizedInboundMessage["sender"] = useSenderChat
+      ? {
+          id: String(msg.sender_chat!.id),
+          kind: "chat",
+          ...(msg.sender_chat!.title ? { name: msg.sender_chat!.title } : {}),
+          ...(msg.sender_chat!.username ? { username: msg.sender_chat!.username } : {}),
+        }
+      : {
+          id: String(msg.from!.id),
+          ...(formatSenderName(msg.from) ? { name: formatSenderName(msg.from) } : {}),
+          ...(msg.from!.username ? { username: msg.from!.username } : {}),
+        };
+
     return {
       response: ack,
       inbound: {
         eventId: `tg:${update.update_id}`,
         scene,
         messageId: String(msg.message_id),
-        sender: {
-          id: String(msg.from.id),
-          ...(formatSenderName(msg.from) ? { name: formatSenderName(msg.from) } : {}),
-          ...(msg.from.username ? { username: msg.from.username } : {}),
-        },
+        sender,
         conversationId: String(msg.chat.id),
         text,
         attachments,
@@ -215,9 +306,57 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async syncPlatformConfig(
     bot: BotRecord,
-    options: { publicBaseUrl: string | null; commands: PlatformCommandEntry[] },
-  ): Promise<{ webhookSynced: boolean; commandsSynced: number; detail?: string }> {
+    options: {
+      publicBaseUrl: string | null;
+      commands: PlatformCommandEntry[];
+      sceneCommands?: Partial<Record<"c2c" | "group", PlatformCommandEntry[]>>;
+    },
+  ): Promise<{
+    webhookSynced: boolean;
+    commandsSynced: number;
+    detail?: string;
+    updatedCredentials?: TelegramCredentials;
+    privacyEnabled?: boolean;
+  }> {
     const creds = bot.credentials as TelegramCredentials;
+    const details: string[] = [];
+    if (!options.publicBaseUrl) {
+      details.push("PUBLIC_BASE_URL 未配置，已跳过 setWebhook，仅同步命令菜单。");
+    }
+
+    // 1. Resolve real bot identity via getMe (fills missing botUsername, keeps botUsernames list).
+    let updatedCredentials: TelegramCredentials | undefined;
+    let privacyEnabled: boolean | undefined;
+    try {
+      const me = await this.callJson<TelegramBotIdentity>(creds.botToken, "getMe", {});
+      if (me && typeof me === "object") {
+        if (typeof me.can_read_all_group_messages === "boolean") {
+          privacyEnabled = !me.can_read_all_group_messages;
+          if (privacyEnabled) {
+            details.push("注意：Bot 当前开启了 Privacy Mode（未开启「接收群内所有消息」），群里的普通文本消息不会推送给网关；若需群聊 default/自然语言交互，请在 @BotFather 关闭 Privacy Mode 或赋予管理员权限。");
+          }
+        }
+        if (typeof me.username === "string" && me.username) {
+          const mainUsername = me.username.replace(/^@/, "");
+          const usernames = [mainUsername, ...(me.active_usernames ?? [])]
+            .map((u) => u.replace(/^@/, ""))
+            .filter((u, idx, arr) => u && arr.findIndex((x) => x.toLowerCase() === u.toLowerCase()) === idx);
+          if (creds.botUsername && creds.botUsername.toLowerCase() !== mainUsername.toLowerCase()) {
+            details.push(`配置的 botUsername "${creds.botUsername}" 与 getMe 实际用户名 "${mainUsername}" 不一致，已自动更正。`);
+          }
+          // Rebuild without spreading `creds.botUsernames` so removed active_usernames don't linger.
+          const baseCreds: TelegramCredentials = { botToken: creds.botToken, webhookSecret: creds.webhookSecret };
+          updatedCredentials = {
+            ...baseCreds,
+            botUsername: mainUsername,
+            ...(usernames.length > 1 ? { botUsernames: usernames } : {}),
+          };
+        }
+      }
+    } catch (error) {
+      details.push(`getMe 获取 Bot 信息失败（已跳过用户名回填）：${error instanceof Error ? error.message : String(error)}`);
+    }
+
     let webhookSynced = false;
     if (options.publicBaseUrl) {
       await this.callJson(creds.botToken, "setWebhook", {
@@ -229,8 +368,7 @@ export class TelegramAdapter implements ChannelAdapter {
     }
 
     // Telegram menu commands only support 1-32 lowercase [a-z0-9_] characters.
-    // Omit unsupported names (e.g. hyphenated commands) rather than rewriting them to unroutable aliases.
-    const tgCommands = options.commands
+    const toTgCommands = (list: PlatformCommandEntry[]) => list
       .map((item) => ({
         command: item.command.replace(/^\/+/, "").toLowerCase(),
         description: (item.description || item.command).slice(0, 256),
@@ -238,14 +376,29 @@ export class TelegramAdapter implements ChannelAdapter {
       .filter((item) => /^[a-z0-9_]{1,32}$/.test(item.command))
       .slice(0, 100);
 
+    const merged = toTgCommands(options.commands);
+    const privateCommands = options.sceneCommands?.c2c ? toTgCommands(options.sceneCommands.c2c) : merged;
+    const groupCommands = options.sceneCommands?.group ? toTgCommands(options.sceneCommands.group) : merged;
+
+    // Set default (backwards-compatible menu) and per-scope menus so c2c-only commands
+    // don't appear in group chat menus.
+    await this.callJson(creds.botToken, "setMyCommands", { commands: privateCommands });
     await this.callJson(creds.botToken, "setMyCommands", {
-      commands: tgCommands,
+      commands: groupCommands,
+      scope: { type: "all_group_chats" },
+    });
+    await this.callJson(creds.botToken, "setMyCommands", {
+      commands: privateCommands,
+      scope: { type: "all_private_chats" },
     });
 
+    const distinctSentCommands = new Set([...privateCommands, ...groupCommands].map((c) => c.command));
     return {
       webhookSynced,
-      commandsSynced: tgCommands.length,
-      ...(!webhookSynced ? { detail: "PUBLIC_BASE_URL 未配置，已跳过 setWebhook，仅同步命令菜单。" } : {}),
+      commandsSynced: distinctSentCommands.size,
+      ...(details.length > 0 ? { detail: details.join(" ") } : {}),
+      ...(updatedCredentials ? { updatedCredentials } : {}),
+      ...(privacyEnabled !== undefined ? { privacyEnabled } : {}),
     };
   }
 

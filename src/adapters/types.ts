@@ -10,6 +10,8 @@ export interface NormalizedInboundMessage {
     id: string;
     name?: string;
     username?: string;
+    /** "user" (default) for a real user, "chat" for anonymous admin / linked-channel posts. */
+    kind?: "user" | "chat";
   };
   conversationId: string;
   text: string;
@@ -80,6 +82,16 @@ export interface ChannelAdapter {
 
   syncPlatformConfig?(
     bot: BotRecord,
-    options: { publicBaseUrl: string | null; commands: PlatformCommandEntry[] },
-  ): Promise<{ webhookSynced: boolean; commandsSynced: number; detail?: string }>;
+    options: {
+      publicBaseUrl: string | null;
+      commands: PlatformCommandEntry[];
+      sceneCommands?: Partial<Record<Scene, PlatformCommandEntry[]>>;
+    },
+  ): Promise<{
+    webhookSynced: boolean;
+    commandsSynced: number;
+    detail?: string;
+    updatedCredentials?: BotCredentials;
+    privacyEnabled?: boolean;
+  }>;
 }
