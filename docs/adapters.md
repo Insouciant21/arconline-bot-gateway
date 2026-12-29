@@ -1,0 +1,58 @@
+# 平台适配器与扩展开发指南
+
+Bot Gateway 通过 `ChannelAdapter` 接口屏蔽不同聊天平台的 Webhook 协议、鉴权方式与发信 API，让后端 Workers 完全无需感知聊天平台细节。
+
+---
+
+## 1. 内置平台能力对照
+
+| 能力 | QQ Official Bot (`qq`) | Telegram Bot (`telegram`) |
+| --- | --- | --- |
+| Webhook 入口 | `POST /webhooks/qq/:botId` | `POST /webhooks/telegram/:botId` |
+| 入站验签 | Ed25519（`X-Signature-Ed25519` + ±5min 时间戳）+ `op=13` 挑战 | `X-Telegram-Bot-Api-Secret-Token` 恒定时间比对 |
+| 支持场景 | `c2c`（`C2C_MESSAGE_CREATE`）、`group`（`GROUP_AT_MESSAGE_CREATE`） | `c2c`（`private`）、`group`（`group` / `supergroup`） |
+| 群聊触发 | `@Bot`（自动剥离 `<@!...>`） | 群消息；自动剥离本 Bot 的 `/cmd@BotName`，忽略发往其他 `@Bot` 的命令 |
+| 单消息回复上限 | `5`（由 `ReplyCoordinator` 串行递增 `msg_seq`） | `20`（通过 `reply_parameters` 回复原消息） |
+| 媒体发送 | 优先签发 `/media/:token` URL 给 QQ 拉取，失败降级 base64 `file_data`（≤5MB），再降级 `fallbackText` | `multipart/form-data` 直传 `sendPhoto` / `sendDocument`；说明超 1024 字符自动拆发后续文本（部分成功返回 `partial: true`） |
+| 远程配置同步 | 需在 QQ 开放平台后台手动填写回调 URL 与 IP 白名单 | 管理台「同步 TG」一键调用 `setWebhook` + `setMyCommands` |
+| 凭据结构 | `{ appId, clientSecret }` | `{ botToken, webhookSecret, botUsername? }` |
+
+---
+
+## 2. 新增平台适配器（如 Discord / 飞书）
+
+只需实现 `src/adapters/types.ts` 中定义的 `ChannelAdapter` 接口：
+
+```ts
+export interface ChannelAdapter {
+  readonly platform: Platform;
+  readonly maxReplyMessages: number;
+
+  // 创建/编辑 Bot 时校验并规范化凭据；编辑时可复用 existing 中的未填密钥
+  validateCredentials(raw: unknown, existing?: BotCredentials): BotCredentials;
+
+  // 验签、处理平台握手挑战，并产出标准化的 NormalizedInboundMessage（或仅返回 ack）
+  handleWebhook(bot: BotRecord, req: Request, nowSeconds: () => number): Promise<AdapterWebhookResult>;
+
+  // 将标准 OutboundMessage 翻译为平台发信/传图 API，支持 fallbackText 降级
+  sendMessage(
+    bot: BotRecord,
+    target: DeliveryTarget,
+    message: OutboundMessage,
+    ctx: AdapterSendContext,
+  ): Promise<AdapterSendResult>;
+
+  // 可选：将 Webhook 地址和当前可见指令菜单同步到平台（供 POST /admin/bots/:id/sync 调用）
+  syncPlatformConfig?(
+    bot: BotRecord,
+    options: { publicBaseUrl: string | null; commands: PlatformCommandEntry[] },
+  ): Promise<{ webhookSynced: boolean; commandsSynced: number; detail?: string }>;
+}
+```
+
+### 接入检查清单
+
+1. **类型注册**：在 `src/protocol/types.ts` 扩展 `Platform` 联合类型、`VALID_PLATFORMS` 和平台凭据接口，并在 `src/db/repositories.ts` 的 `toBotPublicView` 中只暴露非敏感元数据（绝不返回 token / secret）。
+2. **实现适配器**：新建 `src/adapters/<platform>.ts` 实现 `ChannelAdapter`，并在 `src/app.ts` 中通过 `adapters.register(...)` 注册。
+3. **管理台表单**：在 `web/src/components/admin-app.tsx` 的新增/编辑 Bot 弹窗中补充对应平台选项与凭据输入项（编辑时留空保持原密钥不变）。
+4. **测试覆盖**：在 `test/gateway.test.ts` 中覆盖 Webhook 验签失败（401）、事件去重、文本与媒体发送、以及通过同一套 Grants 矩阵路由到 Worker 的端到端测试。

@@ -1,0 +1,414 @@
+# Bot Gateway Protocol v1 规范与 Worker 接入指南
+
+本文档定义 **Bot Gateway** 与后端 **Worker（能力提供方）** 之间的双向 HTTP 通信协议。任何语言、任何运行环境（Cloudflare Workers、Node.js、Python、Go、定时脚本）只要按此协议实现，即可无缝接入网关下的 QQ、Telegram 及未来扩展的聊天平台。
+
+---
+
+## 1. 通信总览
+
+```text
+用户消息 ──► 平台 Webhook ──► Bot Gateway
+                                 │
+              (1) 入站事件        │  POST <worker.endpointUrl>
+              HMAC-SHA256 签名    │  X-Gateway-Action: event | ping
+                                 ▼
+                              Worker
+                                 │
+              ├─ 同步快回复: HTTP 200 { action: "reply", messages: [...] }
+              ├─ 静默忽略:   HTTP 204 或 200 { action: "ignore" }
+              └─ 异步长任务: HTTP 202 { action: "defer", pendingNotice?: {...} }
+                                 │
+              (2) 可选上传图片    │  POST /v1/media   (Bearer <apiToken>)
+              (3) 异步回调回复    │  POST /v1/replies (Bearer <apiToken> + replyToken + Idempotency-Key)
+                                 ▼
+                            Bot Gateway ──► 平台 OpenAPI ──► 用户
+```
+
+- **纯主动推送型服务**（如监控告警、博客评论通知、定时日报）可以不配置 `endpointUrl`，直接持有 `apiToken` 调用 `GET /v1/bots`、`POST /v1/media` 和 `POST /v1/bots/:botId/messages`。
+
+---
+
+## 2. 双向鉴权规范
+
+### 2.1 Gateway → Worker（入站 HMAC-SHA256）
+
+网关发往 `<worker.endpointUrl>` 的所有请求均为 `POST`，`Content-Type: application/json; charset=utf-8`，并携带以下请求头：
+
+| Header | 说明 |
+| --- | --- |
+| `X-Gateway-Action` | `ping` 或 `event` |
+| `X-Gateway-Timestamp` | Unix 秒级时间戳（十进制整数字符串） |
+| `X-Gateway-Delivery-Id` | 投递幂等 ID（`event` 对应平台事件 ID，如 QQ `event_id` 或 `tg:<update_id>`） |
+| `X-Gateway-Signature` | `v1=<hex(HMAC-SHA256(signingSecret, "${timestamp}.${rawBody}"))>` |
+
+**Worker 侧必须执行的校验**：
+1. 校验 `X-Gateway-Timestamp` 为合法整数且 `|nowSec - ts| <= 300`（±5 分钟防重放）；
+2. 用原始请求体字符串 `rawBody` 按 `${timestamp}.${rawBody}` 计算 HMAC-SHA256 十六进制小写摘要，以**恒定时间比较**验证 `v1=<hex>`。
+3. 若 Worker 部署在 Cloudflare Access 后方，仅需在 Access Public path overrides 中放行该单入口路径（例如 `/api/bot/gateway`），由 Worker 内部完成 HMAC 验签。
+
+### 2.2 Worker → Gateway（出站 Bearer + 短期 `replyToken`）
+
+- 所有 `/v1/*` 请求必须携带 `Authorization: Bearer <apiToken>`（在管理台创建 Worker 或轮换 Token 时一次性生成，网关仅存 SHA-256 哈希）。
+- 调用 `POST /v1/replies` 时，还必须携带入站事件中收到的短期签名 `reply.token`（`rpl_...`，默认 5 分钟有效）：
+  - 网关强制校验 `replyToken` 签名、未过期、所属 `workerId` 与当前 Bearer Token 一致，且 `(botId, workerId)` 授权未被吊销。
+- **安全建议（防 SSRF）**：Worker 回调 `/v1/replies` 时应始终使用自己环境变量中固定的 `BOT_GATEWAY_URL` 拼接 `/v1/replies`，不要盲信请求体里的 `reply.endpoint` 向未知主机发送 `apiToken`。
+
+---
+
+## 3. 入站协议（Gateway → Worker）
+
+### 3.1 健康探测与能力发现：`X-Gateway-Action: ping`
+
+管理员在控制台点击「探测 / 同步」或调用 `POST /admin/workers/:id/ping` 时，网关发送：
+
+```json
+{
+  "version": 1,
+  "type": "ping",
+  "workerId": "demo-service",
+  "timestamp": "2026-12-29T08:15:00.000Z"
+}
+```
+
+Worker 返回 `HTTP 200` 合法 JSON：
+
+- **声明指令清单（推荐）**：网关会解析并缓存 `manifest`，用于自动生成路由表、`/help` 与 Telegram `/` 菜单：
+
+```json
+{
+  "ok": true,
+  "name": "Demo Service",
+  "description": "示例子站业务服务",
+  "manifest": {
+    "namespace": "demo",
+    "commands": [
+      {
+        "name": "bind",
+        "aliases": ["/bind"],
+        "description": "绑定当前账号",
+        "usage": "/bind <绑定码>",
+        "scenes": ["c2c"]
+      },
+      {
+        "name": "report",
+        "aliases": ["/report"],
+        "description": "生成并发送最新报告图片",
+        "usage": "/report [image|text]",
+        "scenes": ["c2c", "group"]
+      }
+    ]
+  }
+}
+```
+
+- **仅健康检查**：如果返回 `{"ok": true}`（不含 `manifest` 和 `commands` 字段），网关会**保留此前已缓存的 Manifest** 而不会将其清空；如果返回非 200、非法 JSON 或 `{"ok": false}` 则视为探测失败。
+
+**`manifest` 字段约束**：
+- `namespace` 与每个 `commands[].name` 须满足 `/^[a-z0-9][a-z0-9_-]{0,31}$/`（注意：若希望命令同时出现在 Telegram `/` 菜单中，建议仅使用 `[a-z0-9_]`，不含连字符 `-`）。
+- `commands[].scenes` 可选，取值为 `["c2c"]`、`["group"]` 或 `["c2c", "group"]`；省略时表示跟随 Grant 的 `allowedScenes`。网关会在顶层别名、前缀调用（如 `/demo bind`）和兜底调用上统一强制执行此场景限制。
+
+### 3.2 聊天事件投递：`X-Gateway-Action: event`
+
+```json
+{
+  "version": 1,
+  "deliveryId": "evt_01J...",
+  "timestamp": "2026-12-29T08:15:00.000Z",
+  "bot": {
+    "id": "qq-main",
+    "platform": "qq"
+  },
+  "event": {
+    "type": "message.created",
+    "scene": "c2c",
+    "messageId": "qq_msg_id_123",
+    "sender": {
+      "id": "user_openid_xxx",
+      "name": "可选显示名",
+      "username": "可选用户名"
+    },
+    "conversation": {
+      "id": "user_openid_xxx"
+    },
+    "text": "/report text",
+    "command": {
+      "name": "report",
+      "args": ["text"],
+      "rawArgs": "text",
+      "matchedRoute": "/report"
+    },
+    "attachments": []
+  },
+  "reply": {
+    "endpoint": "https://bot.example.com/v1/replies",
+    "token": "rpl_eyJ...",
+    "expiresAt": "2026-12-29T08:20:00.000Z",
+    "maxMessages": 5
+  }
+}
+```
+
+**字段说明**：
+- `bot.platform`：`"qq"` 或 `"telegram"`（未来可扩展）。
+- `event.scene`：`"c2c"`（私聊）或 `"group"`（群聊）。
+- `event.conversation.id`：私聊时为用户对话 ID（QQ `user_openid` / Telegram `chat.id`），群聊时为群 ID（QQ `group_openid` / Telegram 负数 `chat.id`）。
+- `event.sender.id`：平台内稳定发送者标识（QQ `user_openid` / `member_openid`，Telegram `from.id`）。
+- `event.command`：
+  - 命中前缀（如 `/demo report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/demo"`；
+  - 命中别名（如 `/report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/report"`；
+  - 命中 `default` / `exclusive` 兜底且非 `/` 开头文本时：`command = null`（Worker 直接读 `event.text`）。
+- `reply.maxMessages`：当前平台单条消息允许的被动回复条数上限（QQ 为 `5`，Telegram 为 `20`）。
+
+### 3.3 Worker 的三种合法响应
+
+网关请求默认超时为 `WORKER_TIMEOUT_MS`（15 秒）。Worker 应尽快返回以下三种响应之一：
+
+1. **同步快回复（HTTP `200`）** — 适合耗时短的命令，无需反调出站 API：
+   ```json
+   {
+     "action": "reply",
+     "messages": [
+       { "type": "text", "text": "绑定成功！" }
+     ]
+   }
+   ```
+   `messages` 数量须在 `1 .. reply.maxMessages` 之间，由网关按序发送。
+
+2. **异步长任务（HTTP `202`）** — 适合需要数秒到数分钟的后台任务（如 Cloudflare Workflows、渲染、爬虫、LLM）：
+   ```json
+   {
+     "action": "defer",
+     "pendingNotice": {
+       "delayMs": 2500,
+       "message": { "type": "text", "text": "正在处理，请稍候…" }
+     }
+   }
+   ```
+   - `pendingNotice` 可选；`delayMs` 会被钳制在 `250..30000` 毫秒。
+   - **提前取消与有序排号**：如果 Worker 在 `delayMs` 之内已经通过 `POST /v1/replies` 发回正式回复，网关自动取消 `pendingNotice`；如果 `pendingNotice` 已发出（占用 `msg_seq=1`），随后到达的正式回复会在同一会话串行队列中自动分配 `msg_seq=2`，不会乱序或撞号。
+   - **连接中断保护**：如果 Worker 已先通过 `POST /v1/replies` 成功发回消息，随后原始入站 HTTP 连接才出错，网关不会重复发送“服务暂时不可用”。
+
+3. **静默忽略（HTTP `204` 或 `200 {"action":"ignore"}`）** — 不向用户发送任何消息。
+
+---
+
+## 4. 通用消息结构（`OutboundMessage`）
+
+适用于同步 `reply.messages`、`pendingNotice.message`、`POST /v1/replies` 与 `POST /v1/bots/:botId/messages`：
+
+### 文本消息
+
+```json
+{
+  "type": "text",
+  "text": "纯文本内容（必填，不能为空白）"
+}
+```
+
+### 媒体消息（图片 / 文件）
+
+```json
+{
+  "type": "media",
+  "mediaType": "image",
+  "media": { "mediaId": "med_0123456789abcdef0123456789abcdef" },
+  "text": "可选附带说明文字",
+  "fallbackText": "可选：仅当媒体本身上传/发送失败时由网关自动降级发送的纯文本",
+  "fileName": "可选文件名（如 report.png）"
+}
+```
+
+- `mediaType`：`"image"` 或 `"file"`。
+- `media` 二选一：
+  - `{ "mediaId": "med_..." }`：先通过 `POST /v1/media` 上传后返回的临时媒体 ID（推荐，无需暴露公网图床）；
+  - `{ "url": "https://..." }`：公网 `https://` 直链。
+- **Telegram 长说明行为**：当 `text` 超过 Telegram 1024 字符的 caption 上限时，网关先发图片再补发一条纯文本；若图片已成功送达但补发长文本失败，网关返回 `200 { "ok": true, "messageId": "...", "partial": true }`（不触发 `fallbackText`，也不会让同 `Idempotency-Key` 重试重发图片）。
+
+---
+
+## 5. 出站 API（Worker → Gateway，`/v1/*`）
+
+所有接口均需携带 `Authorization: Bearer <apiToken>`。
+
+### 5.1 查询可见 Bots：`GET /v1/bots`
+
+仅返回当前 Worker 被授权且处于启用状态的 Bot 列表：
+
+```json
+{
+  "bots": [
+    {
+      "id": "qq-main",
+      "platform": "qq",
+      "label": "主力 QQ Bot",
+      "inboundMode": "commands",
+      "allowedScenes": ["c2c", "group"],
+      "allowProactive": true,
+      "proactiveScenes": ["c2c"]
+    }
+  ]
+}
+```
+
+### 5.2 上传临时媒体：`POST /v1/media`
+
+将原始二进制流直接作为 HTTP Body 发送：
+
+- **Headers**：
+  - `Content-Type`（必填）：允许 `image/png`、`image/jpeg`、`image/webp`、`image/gif`、`application/pdf`、`text/plain`、`application/octet-stream`（其他类型返回 `415 UNSUPPORTED_MEDIA_TYPE`）。
+  - `X-File-Name`（可选）：建议文件名。
+- **限制**：默认单文件上限 `10 MiB`（超限返回 `413 MEDIA_TOO_LARGE`），总缓存池上限 `100 MiB`，默认有效期 `5 分钟`；`mediaId` 与上传它的 `workerId` 强绑定，其他 Worker 不可引用。
+- **响应（`201 Created`）**：
+
+```json
+{
+  "mediaId": "med_9a1b2c3d...",
+  "contentType": "image/png",
+  "size": 148290,
+  "expiresAt": "2026-12-29T08:20:00.000Z"
+}
+```
+
+### 5.3 发送异步被动回复：`POST /v1/replies`
+
+- **Headers**：
+  - `Content-Type: application/json`
+  - `Idempotency-Key`（强烈建议）：`^[A-Za-z0-9._:-]{1,128}$`，24 小时内去重（同时保护并发在途请求与已完成重试，防止 Workflow 重试发重消息）。
+- **Body**：
+
+```json
+{
+  "replyToken": "rpl_eyJ...",
+  "message": {
+    "type": "media",
+    "mediaType": "image",
+    "media": { "mediaId": "med_9a1b2c3d..." },
+    "text": "最新报告已生成",
+    "fallbackText": "纯文本报告降级内容"
+  }
+}
+```
+
+- **响应（`200 OK`）**：
+
+```json
+{
+  "ok": true,
+  "seq": 2,
+  "messageId": "platform_msg_id",
+  "fallbackUsed": false,
+  "partial": false
+}
+```
+
+### 5.4 主动推送消息：`POST /v1/bots/:botId/messages`
+
+需要该 `(botId, workerId)` 授权开启 `allowProactive = true` 且目标 `scene` 在 `proactiveScenes` 中。支持 `Idempotency-Key`。
+
+- **Body**：
+
+```json
+{
+  "scene": "c2c",
+  "targetId": "user_openid_or_tg_chat_id",
+  "message": {
+    "type": "text",
+    "text": "[Alert] 备份任务已完成"
+  }
+}
+```
+
+- **响应（`200 OK`）**：`{ "ok": true, "messageId": "..." }`。
+
+### 5.5 常见错误码
+
+| HTTP | `code` | 含义与建议处理 |
+| --- | --- | --- |
+| `400` | `INVALID_JSON` / `INVALID_MESSAGE` / `INVALID_PAYLOAD` / `INVALID_IDEMPOTENCY_KEY` | 请求体或幂等键格式非法，勿原样重试 |
+| `401` | `UNAUTHORIZED` / `INVALID_REPLY_TOKEN` | `apiToken` 无效或 `replyToken` 签名失效/过期（终态，停止重试） |
+| `403` | `FORBIDDEN` / `GRANT_REVOKED` / `SCENE_FORBIDDEN` | 无权操作该 Bot、场景或 `replyToken` 不属于此 Worker（终态） |
+| `404` | `BOT_NOT_FOUND` / `BOT_UNAVAILABLE` | 目标 Bot 不存在或已禁用（终态） |
+| `409` | `IDEMPOTENCY_CONFLICT` | 同一 `Idempotency-Key` 被复用于不同的操作或载荷 |
+| `413` / `415` | `MEDIA_TOO_LARGE` / `UNSUPPORTED_MEDIA_TYPE` | 媒体超限或 MIME 不支持 |
+| `429` | `REPLY_LIMIT_EXCEEDED` | 超过该条消息的被动回复条数上限（终态） |
+| `502` | `DELIVERY_FAILED` | 平台 OpenAPI 调用失败或媒体已过期（可带原 `Idempotency-Key` 有界重试） |
+
+---
+
+## 6. 最小接入示例
+
+### 示例 A：Cloudflare Worker 交互服务（Web Crypto，零依赖）
+
+```ts
+async function verifyGatewaySignature(secret: string, req: Request, rawBody: string): Promise<boolean> {
+  const ts = req.headers.get("x-gateway-timestamp") ?? "";
+  const sig = req.headers.get("x-gateway-signature") ?? "";
+  if (!/^\d{1,20}$/.test(ts) || !sig.startsWith("v1=")) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - Number(ts)) > 300) return false;
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${ts}.${rawBody}`));
+  const expected = "v1=" + [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(sig)),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  return crypto.subtle.timingSafeEqual(a, b);
+}
+
+export async function handleBotGateway(request: Request, env: { BOT_GATEWAY_SIGNING_SECRET: string }) {
+  const rawBody = await request.text();
+  if (!(await verifyGatewaySignature(env.BOT_GATEWAY_SIGNING_SECRET, request, rawBody))) {
+    return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const action = request.headers.get("x-gateway-action");
+  if (action === "ping") {
+    return Response.json({
+      ok: true,
+      name: "MyService",
+      description: "示例子站服务",
+      manifest: {
+        namespace: "demo",
+        commands: [
+          { name: "status", aliases: ["/status"], description: "查看服务状态", scenes: ["c2c", "group"] },
+        ],
+      },
+    });
+  }
+
+  const envelope = JSON.parse(rawBody);
+  if (envelope.event?.command?.name === "status") {
+    return Response.json({
+      action: "reply",
+      messages: [{ type: "text", text: `服务运行正常（来自 ${envelope.bot.platform} / ${envelope.bot.id}）` }],
+    });
+  }
+  return new Response(null, { status: 204 });
+}
+```
+
+### 示例 B：纯主动推送脚本（发图 + 文本通知）
+
+```bash
+# 1. 上传图片换取 mediaId
+MEDIA_ID=$(curl -fsS -X POST "https://bot.example.com/v1/media" \
+  -H "Authorization: Bearer ${BOT_GATEWAY_API_TOKEN}" \
+  -H "Content-Type: image/png" \
+  -H "X-File-Name: report.png" \
+  --data-binary @./report.png | jq -r '.mediaId')
+
+# 2. 通过已授权的 Bot 推送给目标用户
+curl -fsS -X POST "https://bot.example.com/v1/bots/tg-main/messages" \
+  -H "Authorization: Bearer ${BOT_GATEWAY_API_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: daily-report-$(date +%F)" \
+  -d "{\"scene\":\"c2c\",\"targetId\":\"123456789\",\"message\":{\"type\":\"media\",\"mediaType\":\"image\",\"media\":{\"mediaId\":\"${MEDIA_ID}\"},\"text\":\"每日报告已生成\",\"fallbackText\":\"每日报告已生成（图片发送失败）\"}}"
+```
