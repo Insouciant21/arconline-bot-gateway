@@ -580,9 +580,10 @@ export class GatewayRouter {
       }
     } catch (error) {
       console.error(`[gateway] dispatch to worker "${targetWorker.id}" failed:`, error);
-      // Do not send a failure notice if the worker already delivered a real reply via /v1/replies.
-      if (inbound.scene === "c2c" && !this.deps.replyCoordinator.hasReplied(sessionId)) {
-        await this.deps.replyCoordinator.sendReply(bot, replyPayload, {
+      // Enqueue onto the session's serial queue: at actual execution time it re-checks whether a real reply
+      // already succeeded, is still in flight, or ended with unknown/throttled state (timeout / 5xx / 429 / 202).
+      if (inbound.scene === "c2c") {
+        await this.deps.replyCoordinator.enqueueFailureNotice(bot, replyPayload, {
           type: "text",
           text: `服务「${targetWorker.name}」暂时不可用，请稍后重试。`,
         }).catch(() => {});

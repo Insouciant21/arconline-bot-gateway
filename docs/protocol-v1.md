@@ -344,9 +344,9 @@ Worker 返回 `HTTP 200` 合法 JSON：
 | `409` | `IDEMPOTENCY_CONFLICT` | 同一 `Idempotency-Key` 被复用于不同的操作或载荷 |
 | `413` / `415` | `MEDIA_TOO_LARGE` / `UNSUPPORTED_MEDIA_TYPE` | 媒体超限或 MIME 不支持 |
 | `429` | `REPLY_LIMIT_EXCEEDED` | 超过该条消息的被动回复条数上限（终态） |
-| `422` | `DELIVERY_REJECTED` | **平台明确拒绝投递**（用户拒收 `40054013`、群未开主动消息 `40034105`、无好友关系 `40054004`、非群成员 `40034101`、每日 1000 条上限 `40034145/40034146`、参数/权限错误等）。**终态，严禁原样重试**；响应体含 `platformCode`、`retryable: false`、`deliveryState: "rejected"` |
-| `502` | `DELIVERY_UNKNOWN` / `DELIVERY_FAILED` | **投递结果未知**（网络超时、QQ `201/202` 等待人工审核 `304023/304024` 等）：消息可能已到达平台。**切勿更换幂等键盲目重发**，应先通过其他方式确认状态；响应体含 `retryable: false`、`deliveryState: "unknown"` |
-| `503` | `DELIVERY_RETRYABLE` | **可重试的平台临时错误**（QQ `50000000~59999999` 服务端错误——网关已先做 2 次指数退避重试仍失败、HTTP 429 限流）。Worker 可根据 `retryAfter`（秒）或指数退避加随机抖动进行有界重试；响应体含 `retryable: true` |
+| `422` | `DELIVERY_REJECTED` / `DELIVERY_FAILED` | **平台明确拒绝投递或本地未发出即失败**（用户拒收 `40054013`、群未开主动消息 `40034105`、无好友关系 `40054004`、非群成员 `40034101`、每日 1000 条上限 `40034145/40034146`、媒体不存在等）。**终态，严禁原样重试**；响应体含 `retryable: false`、`deliveryState: "rejected"` |
+| `502` | `DELIVERY_UNKNOWN` | **投递结果未知**（消息发送阶段的网络超时/连接中断、响应体读取失败或为空、HTTP 5xx 或 QQ `50000000~59999999` 经网关 2 次退避重试仍失败、QQ `201/202` 异步审核 `304023/304024` 等）：消息可能已到达平台。**一律 `retryable: false`、`deliveryState: "unknown"`**。若请求携带 `Idempotency-Key`，网关会缓存该结果，同键重放只会原样返回此 502 而不会重新调用平台。**切勿更换幂等键盲目重发**（被动回复场景下，网关已为结果未知的发送推进并持久化 `msg_seq`，避免后续回复撞号） |
+| `503` | `DELIVERY_RETRYABLE` | **确定未发出、可安全用原幂等键重试的临时失败**：仅当 `deliveryState: "rejected"` 且 `retryable: true` 时出现——包括平台 `429` 限流（含 `retryAfter` 秒数，Telegram 取 `parameters.retry_after`），以及 QQ 媒体 `/files` **上传阶段**的超时或 5xx（上传 `srv_send_msg=false`，尚未调用 `/messages` 发消息，确定零投递）。网关**不会缓存**此类失败，Worker 按 `retryAfter` 或指数退避+抖动等待后，使用**同一个 `Idempotency-Key` 与原载荷**重试即会真正重新投递 |
 
 **平台错误响应示例**（顶层 `code` 仍可区分，同时提供结构化的 `retryable` / `deliveryState` / `platformCode`）：
 

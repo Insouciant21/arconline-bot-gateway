@@ -559,7 +559,7 @@ export class TelegramAdapter implements ChannelAdapter {
         message: `Telegram ${method} failed (${response.status}): ${description}`,
         status: response.status,
         platformCode: status,
-        retryable: response.status >= 500,
+        retryable: false,
         deliveryState: "unknown",
       });
     }

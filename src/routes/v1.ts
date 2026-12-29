@@ -235,8 +235,8 @@ export function createV1Routes(deps: V1RoutesDeps) {
         }
         return platformErrorResponse(c, error);
       }
-      const msg = error instanceof Error ? error.message : "Upstream delivery failed";
-      return c.json({ error: msg, code: "DELIVERY_FAILED", retryable: false, deliveryState: "rejected" }, 502);
+      const msg = error instanceof Error ? error.message : "Message could not be prepared for delivery";
+      return c.json({ error: msg, code: "DELIVERY_FAILED", retryable: false, deliveryState: "rejected" }, 422);
     }
   });
 
@@ -311,8 +311,8 @@ export function createV1Routes(deps: V1RoutesDeps) {
         }
         return platformErrorResponse(c, error);
       }
-      const msg = error instanceof Error ? error.message : "Upstream delivery failed";
-      return c.json({ error: msg, code: "DELIVERY_FAILED", retryable: false, deliveryState: "rejected" }, 502);
+      const msg = error instanceof Error ? error.message : "Message could not be prepared for delivery";
+      return c.json({ error: msg, code: "DELIVERY_FAILED", retryable: false, deliveryState: "rejected" }, 422);
     }
   });
 

@@ -8,6 +8,8 @@ interface WebhookRoutesDeps {
   adapters: AdapterRegistry;
   router: GatewayRouter;
   scheduleBackground?: (task: Promise<void>) => void;
+  trackWebhookTask?: (task: Promise<unknown>) => void;
+  isShuttingDown?: () => boolean;
   nowSeconds?: () => number;
 }
 
@@ -34,15 +36,41 @@ export function createWebhookRoutes(deps: WebhookRoutesDeps) {
     }
 
     const adapter = deps.adapters.get(platform);
-    const result = await adapter.handleWebhook(bot, c.req.raw, nowSeconds);
 
-    if (result.inbound) {
-      if (deps.repo.recordWebhookEvent(bot.id, result.inbound.eventId)) {
-        schedule(deps.router.handleInboundMessage(bot, result.inbound));
-      }
+    const shutdownResponse = () => {
+      const headers = new Headers({ "content-type": "application/json", "retry-after": "10" });
+      return new Response(JSON.stringify({ error: "Gateway is shutting down, please retry shortly" }), {
+        status: 503,
+        headers,
+      });
+    };
+
+    if (deps.isShuttingDown?.()) {
+      return shutdownResponse();
     }
 
-    return result.response;
+    const handle = async (): Promise<Response> => {
+      const result = await adapter.handleWebhook(bot, c.req.raw, nowSeconds);
+      // Body upload / JSON parsing may still be in progress when SIGTERM arrives and passes middleware.
+      // Re-check synchronously right before touching webhook_events. Because there is no `await` between
+      // this check and `schedule(...)`, recordWebhookEvent + task registration happen atomically with
+      // respect to beginDrain() on the single JS thread.
+      if (deps.isShuttingDown?.()) {
+        return shutdownResponse();
+      }
+
+      if (result.inbound) {
+        if (deps.repo.recordWebhookEvent(bot.id, result.inbound.eventId)) {
+          schedule(deps.router.handleInboundMessage(bot, result.inbound));
+        }
+      }
+
+      return result.response;
+    };
+
+    const pending = handle();
+    deps.trackWebhookTask?.(pending);
+    return pending;
   });
 
   return routes;

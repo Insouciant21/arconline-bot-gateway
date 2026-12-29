@@ -79,14 +79,33 @@ export function createGatewayApp(options: GatewayAppOptions) {
   const inflightBackground = new Set<Promise<void>>();
   let shuttingDown = false;
 
-  const trackAndSchedule = (task: Promise<void>) => {
+  const trackTask = (task: Promise<unknown>, onError?: (err: unknown) => void) => {
     let tracked!: Promise<void>;
     tracked = task
-      .catch((err) => { console.error("[gateway] background inbound handling failed:", err); })
+      .then(() => undefined, (err: unknown) => { onError?.(err); })
       .finally(() => { inflightBackground.delete(tracked); });
     inflightBackground.add(tracked);
+    return tracked;
+  };
+
+  const trackAndSchedule = (task: Promise<void>) => {
+    const tracked = trackTask(task, (err) => console.error("[gateway] background inbound handling failed:", err));
     if (options.scheduleBackground) {
       options.scheduleBackground(tracked);
+    }
+  };
+
+  // Keep an explicit loop in drainAndDispose: tracked webhook handlers finish -> new background tasks
+  // they scheduled are also drained before dispose runs.
+  const drainInflight = async (deadlineMs: number) => {
+    while (inflightBackground.size > 0 && Date.now() < deadlineMs) {
+      await Promise.race([
+        Promise.allSettled([...inflightBackground]),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, Math.max(1, deadlineMs - Date.now()));
+          timer.unref();
+        }),
+      ]);
     }
   };
 
@@ -104,6 +123,10 @@ export function createGatewayApp(options: GatewayAppOptions) {
     adapters,
     router: gatewayRouter,
     scheduleBackground: trackAndSchedule,
+    trackWebhookTask: (task) => {
+      trackTask(task);
+    },
+    isShuttingDown: () => shuttingDown,
     nowSeconds: options.nowSeconds,
   }));
   app.route("/", createMediaRoutes({ mediaStore }));
@@ -147,17 +170,9 @@ export function createGatewayApp(options: GatewayAppOptions) {
   /** Wait for tracked in-flight background tasks up to `timeoutMs`, then dispose internal resources. */
   const drainAndDispose = async (timeoutMs = 15_000) => {
     beginDrain();
-    if (inflightBackground.size > 0) {
-      await Promise.race([
-        Promise.allSettled([...inflightBackground]),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, timeoutMs);
-          timer.unref();
-        }),
-      ]);
-    }
+    await drainInflight(Date.now() + timeoutMs);
     dispose();
   };
 
-  return { app, db, repo, adminEvents, mediaStore, adapters, replySigner, gatewayRouter, dispose, beginDrain, drainAndDispose };
+  return { app, db, repo, adminEvents, mediaStore, adapters, replyCoordinator, replySigner, gatewayRouter, dispose, beginDrain, drainAndDispose };
 }
