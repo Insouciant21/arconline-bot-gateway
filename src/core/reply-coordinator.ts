@@ -8,7 +8,8 @@ interface ReplySession {
   sessionId: string;
   maxMessages: number;
   sentCount: number;
-  hasRealReply: boolean;
+  pendingRealReplies: number;
+  hasDeliveredReply: boolean;
   expiresAt: number;
   chain: Promise<void>;
   pendingTimer: ReturnType<typeof setTimeout> | null;
@@ -42,12 +43,24 @@ export class ReplyCoordinator {
   ensureSession(payload: Pick<ReplyTokenPayload, "sessionId" | "maxMessages" | "exp">): ReplySession {
     const existing = this.sessions.get(payload.sessionId);
     if (existing) return existing;
+
+    let restoredCount = 0;
+    let maxMessages = payload.maxMessages;
+    if (this.repo) {
+      const stored = this.repo.getReplySessionState(payload.sessionId);
+      if (stored) {
+        restoredCount = stored.sentCount;
+        maxMessages = Math.max(payload.maxMessages, stored.maxMessages);
+      }
+    }
+
     const ttlMs = Math.max(1_000, payload.exp - Date.now() + 60_000);
     const session: ReplySession = {
       sessionId: payload.sessionId,
-      maxMessages: payload.maxMessages,
-      sentCount: 0,
-      hasRealReply: false,
+      maxMessages,
+      sentCount: restoredCount,
+      pendingRealReplies: 0,
+      hasDeliveredReply: restoredCount > 0,
       expiresAt: payload.exp,
       chain: Promise.resolve(),
       pendingTimer: null,
@@ -69,11 +82,11 @@ export class ReplyCoordinator {
     message: OutboundMessage,
   ): void {
     const session = this.ensureSession(payload);
-    if (session.hasRealReply || session.pendingTimer) return;
+    if (session.hasDeliveredReply || session.pendingRealReplies > 0 || session.pendingTimer) return;
 
     session.pendingTimer = setTimeout(() => {
       session.pendingTimer = null;
-      if (session.hasRealReply) return;
+      if (session.hasDeliveredReply || session.pendingRealReplies > 0) return;
       void this.enqueueSend(session, bot, payload, message, true).catch((error) => {
         console.warn("[gateway] pending notice failed:", error);
       });
@@ -87,16 +100,28 @@ export class ReplyCoordinator {
     message: OutboundMessage,
   ): Promise<{ seq: number; result: AdapterSendResult }> {
     const session = this.ensureSession(payload);
-    session.hasRealReply = true;
+    session.pendingRealReplies += 1;
     if (session.pendingTimer) {
       clearTimeout(session.pendingTimer);
       session.pendingTimer = null;
     }
-    return this.enqueueSend(session, bot, payload, message, false);
+    const promise = this.enqueueSend(session, bot, payload, message, false);
+    // Roll back the in-flight marker once the send settles (success or failure) so a
+    // failed attempt does not permanently block pendingNotice or error reporting.
+    void promise.then(
+      () => {
+        session.hasDeliveredReply = true;
+        session.pendingRealReplies = Math.max(0, session.pendingRealReplies - 1);
+      },
+      () => {
+        session.pendingRealReplies = Math.max(0, session.pendingRealReplies - 1);
+      },
+    );
+    return promise;
   }
 
   hasReplied(sessionId: string): boolean {
-    return this.sessions.get(sessionId)?.hasRealReply === true;
+    return this.sessions.get(sessionId)?.hasDeliveredReply === true;
   }
 
   dispose(): void {
@@ -115,7 +140,7 @@ export class ReplyCoordinator {
     isNotice: boolean,
   ): Promise<{ seq: number; result: AdapterSendResult }> {
     const run = async (): Promise<{ seq: number; result: AdapterSendResult }> => {
-      if (isNotice && session.hasRealReply) {
+      if (isNotice && (session.hasDeliveredReply || session.pendingRealReplies > 0)) {
         return { seq: session.sentCount, result: {} };
       }
       if (this.repo) {
@@ -149,6 +174,7 @@ export class ReplyCoordinator {
         },
       );
       session.sentCount = seq;
+      this.repo?.recordReplySessionSent(session.sessionId, seq, session.maxMessages, session.expiresAt);
       return { seq, result };
     };
 

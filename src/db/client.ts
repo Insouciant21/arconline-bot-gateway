@@ -75,6 +75,16 @@ export function openDatabase(dbPath: string): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS outbound_idempotency_time_idx ON outbound_idempotency(created_at);
 
+    CREATE TABLE IF NOT EXISTS reply_sessions (
+      session_id TEXT PRIMARY KEY,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      max_messages INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS reply_sessions_expires_idx ON reply_sessions(expires_at);
+
     CREATE TABLE IF NOT EXISTS admin_sessions (
       token_hash TEXT PRIMARY KEY,
       created_at INTEGER NOT NULL,

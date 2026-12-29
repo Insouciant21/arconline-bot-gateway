@@ -76,13 +76,34 @@ export function createGatewayApp(options: GatewayAppOptions) {
   });
 
   const app = new Hono();
+  const inflightBackground = new Set<Promise<void>>();
+  let shuttingDown = false;
+
+  const trackAndSchedule = (task: Promise<void>) => {
+    let tracked!: Promise<void>;
+    tracked = task
+      .catch((err) => { console.error("[gateway] background inbound handling failed:", err); })
+      .finally(() => { inflightBackground.delete(tracked); });
+    inflightBackground.add(tracked);
+    if (options.scheduleBackground) {
+      options.scheduleBackground(tracked);
+    }
+  };
+
   app.get("/", (c) => c.redirect("/admin"));
   app.get("/health", (c) => c.json({ ok: true, timestamp: new Date().toISOString() }));
+  app.use("/webhooks/*", async (c, next) => {
+    if (shuttingDown) {
+      c.header("retry-after", "10");
+      return c.json({ error: "Gateway is shutting down, please retry shortly" }, 503);
+    }
+    await next();
+  });
   app.route("/", createWebhookRoutes({
     repo,
     adapters,
     router: gatewayRouter,
-    scheduleBackground: options.scheduleBackground,
+    scheduleBackground: trackAndSchedule,
     nowSeconds: options.nowSeconds,
   }));
   app.route("/", createMediaRoutes({ mediaStore }));
@@ -109,10 +130,34 @@ export function createGatewayApp(options: GatewayAppOptions) {
   }));
 
   const dispose = () => {
+    shuttingDown = true;
     adminEvents.dispose();
     replyCoordinator.dispose();
     mediaStore.dispose();
   };
 
-  return { app, db, repo, adminEvents, mediaStore, adapters, replySigner, gatewayRouter, dispose };
+  /**
+   * Graceful shutdown step 1: stop accepting new inbound webhooks (returning 503 so platforms
+   * retry later) while allowing already-dispatched background tasks to finish.
+   */
+  const beginDrain = () => {
+    shuttingDown = true;
+  };
+
+  /** Wait for tracked in-flight background tasks up to `timeoutMs`, then dispose internal resources. */
+  const drainAndDispose = async (timeoutMs = 15_000) => {
+    beginDrain();
+    if (inflightBackground.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...inflightBackground]),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    }
+    dispose();
+  };
+
+  return { app, db, repo, adminEvents, mediaStore, adapters, replySigner, gatewayRouter, dispose, beginDrain, drainAndDispose };
 }

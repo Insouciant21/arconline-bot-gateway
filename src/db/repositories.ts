@@ -567,4 +567,27 @@ export class GatewayRepository {
   deleteAdminSession(tokenHash: string): void {
     this.db.prepare("DELETE FROM admin_sessions WHERE token_hash = ?").run(tokenHash);
   }
+
+  // --- Reply session seq tracking (survives process restart so msg_seq never collides) ---
+
+  getReplySessionState(sessionId: string, now = Date.now()): { sentCount: number; maxMessages: number; expiresAt: number } | null {
+    this.db.prepare("DELETE FROM reply_sessions WHERE expires_at <= ?").run(now);
+    const row = this.db.prepare(
+      "SELECT sent_count, max_messages, expires_at FROM reply_sessions WHERE session_id = ?",
+    ).get(sessionId) as { sent_count: number; max_messages: number; expires_at: number } | undefined;
+    return row ? { sentCount: row.sent_count, maxMessages: row.max_messages, expiresAt: row.expires_at } : null;
+  }
+
+  recordReplySessionSent(sessionId: string, seq: number, maxMessages: number, expiresAt: number): void {
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO reply_sessions(session_id, sent_count, max_messages, expires_at, updated_at)
+      VALUES(?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        sent_count = MAX(reply_sessions.sent_count, excluded.sent_count),
+        max_messages = MAX(reply_sessions.max_messages, excluded.max_messages),
+        expires_at = MAX(reply_sessions.expires_at, excluded.expires_at),
+        updated_at = excluded.updated_at
+    `).run(sessionId, seq, maxMessages, expiresAt, now);
+  }
 }

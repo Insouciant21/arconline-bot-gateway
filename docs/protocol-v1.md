@@ -234,6 +234,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - `{ "mediaId": "med_..." }`：先通过 `POST /v1/media` 上传后返回的临时媒体 ID（推荐，无需暴露公网图床）；
   - `{ "url": "https://..." }`：公网 `https://` 直链。
 - **Telegram 长说明行为**：当 `text` 超过 Telegram 1024 字符的 caption 上限时，网关先发图片再补发一条纯文本；若图片已成功送达但补发长文本失败，网关返回 `200 { "ok": true, "messageId": "...", "partial": true }`（不触发 `fallbackText`，也不会让同 `Idempotency-Key` 重试重发图片）。
+- **`fallbackText` 安全边界**：只有在**平台明确拒绝媒体消息（请求确定未送达）**时才发送 `fallbackText`（例如媒体格式被拒）。若发送阶段发生**网络超时、5xx 或 429 限流**（投递结果未知），网关**不会**补发 `fallbackText`，而是返回结构化的 `deliveryState`（见 5.5），避免用户同时收到媒体和兜底文本两条消息。
 
 ---
 
@@ -285,6 +286,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 - **Headers**：
   - `Content-Type: application/json`
   - `Idempotency-Key`（强烈建议）：`^[A-Za-z0-9._:-]{1,128}$`，24 小时内去重（同时保护并发在途请求与已完成重试，防止 Workflow 重试发重消息）。
+  - **投递结果未知的幂等保护**：当平台返回网络超时/5xx 等 `deliveryState: "unknown"` 错误时，网关会**把该失败结果也记录在该 `Idempotency-Key` 下**。后续携带同一 `Idempotency-Key` 重试会返回相同的失败响应而**不会再次调用平台 API**（防止第一条实际已送达时发重）。只有平台明确拒绝（`deliveryState: "rejected"`，确认未送达）或Worker换用新的 `Idempotency-Key` 时才可能发起新投递。
 - **Body**：
 
 ```json
@@ -342,7 +344,25 @@ Worker 返回 `HTTP 200` 合法 JSON：
 | `409` | `IDEMPOTENCY_CONFLICT` | 同一 `Idempotency-Key` 被复用于不同的操作或载荷 |
 | `413` / `415` | `MEDIA_TOO_LARGE` / `UNSUPPORTED_MEDIA_TYPE` | 媒体超限或 MIME 不支持 |
 | `429` | `REPLY_LIMIT_EXCEEDED` | 超过该条消息的被动回复条数上限（终态） |
-| `502` | `DELIVERY_FAILED` | 平台 OpenAPI 调用失败或媒体已过期（可带原 `Idempotency-Key` 有界重试） |
+| `422` | `DELIVERY_REJECTED` | **平台明确拒绝投递**（用户拒收 `40054013`、群未开主动消息 `40034105`、无好友关系 `40054004`、非群成员 `40034101`、每日 1000 条上限 `40034145/40034146`、参数/权限错误等）。**终态，严禁原样重试**；响应体含 `platformCode`、`retryable: false`、`deliveryState: "rejected"` |
+| `502` | `DELIVERY_UNKNOWN` / `DELIVERY_FAILED` | **投递结果未知**（网络超时、QQ `201/202` 等待人工审核 `304023/304024` 等）：消息可能已到达平台。**切勿更换幂等键盲目重发**，应先通过其他方式确认状态；响应体含 `retryable: false`、`deliveryState: "unknown"` |
+| `503` | `DELIVERY_RETRYABLE` | **可重试的平台临时错误**（QQ `50000000~59999999` 服务端错误——网关已先做 2 次指数退避重试仍失败、HTTP 429 限流）。Worker 可根据 `retryAfter`（秒）或指数退避加随机抖动进行有界重试；响应体含 `retryable: true` |
+
+**平台错误响应示例**（顶层 `code` 仍可区分，同时提供结构化的 `retryable` / `deliveryState` / `platformCode`）：
+
+```json
+{
+  "ok": false,
+  "code": "DELIVERY_REJECTED",
+  "error": "QQ OpenAPI /v2/users/.../messages rejected (400, err_code=40054013): 用户拒收消息",
+  "platform": "qq",
+  "platformCode": 40054013,
+  "retryable": false,
+  "deliveryState": "rejected"
+}
+```
+
+**停机保护**：网关收到 `SIGTERM`/`SIGINT`（如 Docker 更新重启）时，会立即停止接收新 Webhook 并返回 `503 + Retry-After: 10`（由 QQ/Telegram 平台稍后重推），同时等待已接收的后台任务在超时时间内完成投递后再关闭数据库与清理会话。`replyToken` 对应的 `msg_seq` 序号已持久化到 SQLite，进程重启后继续使用未过期 token 回复不会与重启前已发出的序号撞号。
 
 ---
 

@@ -1,5 +1,6 @@
 import { constantTimeEqual } from "../crypto/aes.js";
 import type { BotRecord } from "../db/repositories.js";
+import { PlatformApiError } from "./errors.js";
 import type { BotCredentials, OutboundMediaMessage, OutboundMessage, TelegramCredentials } from "../protocol/types.js";
 import type {
   AdapterSendContext,
@@ -54,6 +55,10 @@ interface TelegramApiResponse<T> {
   result?: T;
   description?: string;
   error_code?: number;
+  parameters?: {
+    retry_after?: number;
+    migrate_to_chat_id?: number;
+  };
 }
 
 interface TelegramBotIdentity {
@@ -292,7 +297,14 @@ export class TelegramAdapter implements ChannelAdapter {
     try {
       sent = await this.sendMedia(creds, target, message, ctx);
     } catch (error) {
-      if (message.fallbackText) {
+      // Only send fallbackText when Telegram explicitly rejected the media message
+      // (guaranteed not delivered). Never fall back on network timeouts, 5xx or 429 throttles
+      // where delivery may have succeeded or would compete with a rate-limit window.
+      const safeToFallback = error instanceof PlatformApiError &&
+        error.deliveryState === "rejected" &&
+        !error.retryable &&
+        error.status !== 403; // 403 = bot blocked / kicked: do not push text to an opted-out user.
+      if (message.fallbackText && safeToFallback) {
         const fb = await this.sendText(creds, target, message.fallbackText);
         return { messageId: fb, fallbackUsed: true };
       }
@@ -476,29 +488,91 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   private async callJson<T>(botToken: string, method: string, body: unknown): Promise<T> {
-    const response = await this.fetchImpl(`${TELEGRAM_API_BASE}/bot${botToken}/${method}`, {
-      method: "POST",
-      headers: { "content-type": "application/json; charset=utf-8" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
-    });
-    const payload = await response.json().catch(() => null) as TelegramApiResponse<T> | null;
-    if (!response.ok || !payload?.ok) {
-      throw new Error(`Telegram ${method} failed (${response.status}): ${payload?.description || "unknown error"}`);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${TELEGRAM_API_BASE}/bot${botToken}/${method}`, {
+        method: "POST",
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+      });
+    } catch (error) {
+      throw new PlatformApiError({
+        platform: "telegram",
+        message: `Telegram ${method} network/timeout error (delivery state unknown): ${error instanceof Error ? error.message : String(error)}`,
+        retryable: false,
+        deliveryState: "unknown",
+        cause: error,
+      });
     }
-    return payload.result as T;
+    return this.parseResponse<T>(response, method);
   }
 
   private async callMultipart<T>(botToken: string, method: string, form: FormData): Promise<T> {
-    const response = await this.fetchImpl(`${TELEGRAM_API_BASE}/bot${botToken}/${method}`, {
-      method: "POST",
-      body: form,
-      signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
-    });
-    const payload = await response.json().catch(() => null) as TelegramApiResponse<T> | null;
-    if (!response.ok || !payload?.ok) {
-      throw new Error(`Telegram ${method} failed (${response.status}): ${payload?.description || "unknown error"}`);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${TELEGRAM_API_BASE}/bot${botToken}/${method}`, {
+        method: "POST",
+        body: form,
+        signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+      });
+    } catch (error) {
+      throw new PlatformApiError({
+        platform: "telegram",
+        message: `Telegram ${method} network/timeout error (delivery state unknown): ${error instanceof Error ? error.message : String(error)}`,
+        retryable: false,
+        deliveryState: "unknown",
+        cause: error,
+      });
     }
-    return payload.result as T;
+    return this.parseResponse<T>(response, method);
+  }
+
+  private async parseResponse<T>(response: Response, method: string): Promise<T> {
+    const payload = await response.json().catch(() => null) as TelegramApiResponse<T> | null;
+    if (response.ok && payload?.ok) {
+      return payload.result as T;
+    }
+
+    const status = payload?.error_code ?? response.status;
+    const description = payload?.description || `unknown error`;
+    const retryAfter = payload?.parameters?.retry_after;
+    const migrateToChatId = payload?.parameters?.migrate_to_chat_id;
+
+    // 429 Too Many Requests: explicitly rejected by Telegram before processing.
+    if (status === 429 || response.status === 429) {
+      throw new PlatformApiError({
+        platform: "telegram",
+        message: `Telegram ${method} rate limited (429): ${description}`,
+        status: 429,
+        platformCode: 429,
+        retryable: true,
+        deliveryState: "rejected",
+        retryAfterSeconds: retryAfter ?? 1,
+      });
+    }
+
+    // 5xx or non-JSON gateway responses: Telegram may have processed it upstream -> unknown.
+    if (response.status >= 500 || !payload) {
+      throw new PlatformApiError({
+        platform: "telegram",
+        message: `Telegram ${method} failed (${response.status}): ${description}`,
+        status: response.status,
+        platformCode: status,
+        retryable: response.status >= 500,
+        deliveryState: "unknown",
+      });
+    }
+
+    // Explicit 4xx API rejection (400/401/403/404...): definitely not delivered.
+    throw new PlatformApiError({
+      platform: "telegram",
+      message: `Telegram ${method} failed (${status}): ${description}`,
+      status,
+      platformCode: status,
+      retryable: false,
+      deliveryState: "rejected",
+      ...(migrateToChatId !== undefined ? { migrateToChatId } : {}),
+    });
   }
 }
