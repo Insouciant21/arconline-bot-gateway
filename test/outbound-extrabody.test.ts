@@ -42,6 +42,10 @@ describe("Outbound extraBody pass-through and expanded media types", () => {
     expect(validateOutboundMessage({ type: "text", text: "hi", extraBody: { [ "constructor" ]: {} } })).toBeNull();
     const bigStr = "x".repeat(40_000);
     expect(validateOutboundMessage({ type: "text", text: "hi", extraBody: { payload: bigStr } })).toBeNull();
+    // Multibyte UTF-8 size is measured in bytes (32 KiB), not UTF-16 code units:
+    // 10_900 * 3 + 8 = 32_708 bytes (< 32_768 -> allowed); 11_000 * 3 + 8 = 33_008 bytes (> 32_768 -> rejected).
+    expect(validateOutboundMessage({ type: "text", text: "hi", extraBody: { k: "汉".repeat(10_900) } })).not.toBeNull();
+    expect(validateOutboundMessage({ type: "text", text: "hi", extraBody: { k: "汉".repeat(11_000) } })).toBeNull();
     // __proto__ via JSON.parse
     expect(validateOutboundMessage(JSON.parse('{"type":"text","text":"hi","extraBody":{"__proto__":{"polluted":true}}}')))
       .toBeNull();

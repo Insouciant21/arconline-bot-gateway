@@ -76,7 +76,8 @@ export interface OutboundMediaMessage {
   fileName?: string;
   /**
    * Extra platform-native fields merged into the send-media request (and multipart form for uploads):
-   * Telegram: e.g. `duration`, `width`, `height`, `thumb`/`thumbnail` (URL only), `supports_streaming`, `reply_markup`, `caption_entities`.
+   * Telegram: e.g. `duration`, `width`, `height`, `thumb` (existing file_id or HTTP URL string; custom local-file thumb
+   * upload is not modeled), `supports_streaming`, `reply_markup`, `caption_entities`.
    * QQ: e.g. `keyboard`, `message_reference`.
    * Gateway-owned keys (`chat_id`, `msg_type`, `msg_id`, `msg_seq`, `event_id`, `media`, `msg_type` media fields,
    * `text`, `caption`, `message_thread_id`, `reply_parameters`) are never overridden by `extraBody`.
@@ -274,9 +275,10 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
 }
 
 const INVALID_EXTRABODY_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-const MAX_EXTRABODY_JSON_CHARS = 32_768;
+const MAX_EXTRABODY_JSON_BYTES = 32_768;
+const EXTRA_BODY_TEXT_ENCODER = new TextEncoder();
 
-/** Validate and copy a plain-object `extraBody` payload (max 32 KiB JSON, safe keys only). */
+/** Validate and copy a plain-object `extraBody` payload (max 32 KiB UTF-8 JSON bytes, safe keys only). */
 export function validateExtraBody(raw: unknown): Record<string, unknown> | null | undefined {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -288,7 +290,7 @@ export function validateExtraBody(raw: unknown): Record<string, unknown> | null 
     if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(key)) return null;
     out[key] = (raw as Record<string, unknown>)[key];
   }
-  if (JSON.stringify(out).length > MAX_EXTRABODY_JSON_CHARS) return null;
+  if (EXTRA_BODY_TEXT_ENCODER.encode(JSON.stringify(out)).byteLength > MAX_EXTRABODY_JSON_BYTES) return null;
   return out;
 }
 
