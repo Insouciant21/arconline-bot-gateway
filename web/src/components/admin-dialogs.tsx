@@ -2,7 +2,7 @@ import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
 import { M3eCallout } from "@m3e/react/callout";
 import { M3eFilterChip, M3eFilterChipSet } from "@m3e/react/chips";
-import { M3eDialog } from "@m3e/react/dialog";
+import { M3eDialog, type M3eDialogElement } from "@m3e/react/dialog";
 import { M3eDropdown } from "@m3e/react/dropdown";
 import { M3eIcon } from "@m3e/react/icon";
 import { M3eLoadingIndicator } from "@m3e/react/loading-indicator";
@@ -44,6 +44,24 @@ export interface ConfirmDialogState {
 }
 
 const ALL_MODES: readonly InboundMode[] = ["commands", "default", "exclusive", "disabled"];
+
+function GuardedDialog(props: React.ComponentPropsWithoutRef<typeof M3eDialog>) {
+  const ref = React.useRef<M3eDialogElement>(null);
+
+  React.useLayoutEffect(() => {
+    const host = ref.current;
+    if (!host) return;
+    // Chromium can send a non-cancelable cancel on repeated Escape. M3e only
+    // prevents the cancel event, so also lock the underlying modal itself.
+    void host.updateComplete.then(() => {
+      const dialog = host.shadowRoot?.querySelector("dialog");
+      if (host.disableClose) dialog?.setAttribute("closedby", "none");
+      else dialog?.removeAttribute("closedby");
+    });
+  }, [props.disableClose]);
+
+  return <M3eDialog {...props} ref={ref} />;
+}
 
 function useAnimatedClose(onClose: () => void) {
   const [open, setOpen] = React.useState(true);
@@ -139,7 +157,7 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
   }
 
   return (
-    <M3eDialog
+    <GuardedDialog
       className="gw-dialog"
       open={open}
       dismissible={!saving}
@@ -270,7 +288,7 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
           {saving ? "保存中…" : "保存"}
         </M3eButton>
       </div>
-    </M3eDialog>
+    </GuardedDialog>
   );
 }
 
@@ -357,7 +375,7 @@ export function WorkerEditorDialog({
   }
 
   return (
-    <M3eDialog
+    <GuardedDialog
       className="gw-dialog"
       open={open}
       dismissible={!saving}
@@ -444,7 +462,7 @@ export function WorkerEditorDialog({
           {saving ? "保存中…" : "保存"}
         </M3eButton>
       </div>
-    </M3eDialog>
+    </GuardedDialog>
   );
 }
 
@@ -576,7 +594,7 @@ export function GrantEditorDialog({
   }
 
   return (
-    <M3eDialog
+    <GuardedDialog
       className="gw-dialog-wide"
       open={open}
       dismissible={!saving}
@@ -792,7 +810,7 @@ export function GrantEditorDialog({
           {saving ? "保存中…" : "保存规则"}
         </M3eButton>
       </div>
-    </M3eDialog>
+    </GuardedDialog>
   );
 }
 
@@ -833,7 +851,7 @@ export function SecretRevealDialog({ payload, onClose }: SecretRevealDialogProps
   }, [payload, apiSecretRevealed, signSecretRevealed]);
 
   return (
-    <M3eDialog
+    <GuardedDialog
       className="gw-dialog-wide"
       open={open}
       disableClose
@@ -934,7 +952,7 @@ export function SecretRevealDialog({ payload, onClose }: SecretRevealDialogProps
           我已妥善保存
         </M3eButton>
       </div>
-    </M3eDialog>
+    </GuardedDialog>
   );
 }
 
@@ -952,7 +970,7 @@ export function ConfirmActionDialog({ state, onClose }: ConfirmActionDialogProps
   const [pending, setPending] = React.useState(false);
 
   return (
-    <M3eDialog
+    <GuardedDialog
       className="gw-dialog"
       alert
       open={open}
@@ -995,7 +1013,7 @@ export function ConfirmActionDialog({ state, onClose }: ConfirmActionDialogProps
           {pending ? "处理中…" : state.actionLabel}
         </M3eButton>
       </div>
-    </M3eDialog>
+    </GuardedDialog>
   );
 }
 
