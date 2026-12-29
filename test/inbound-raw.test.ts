@@ -205,6 +205,159 @@ describe("Inbound raw passthrough (event.raw) and non-text content delivery", ()
     }
   });
 
+  it("isolates quoted /start <payload> in raw.reply_to_message from non-owner Workers while passing normal quotes verbatim", async () => {
+    const binderEnvelopes: CanonicalEventEnvelope[] = [];
+    const otherEnvelopes: CanonicalEventEnvelope[] = [];
+    const pending: Promise<void>[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("https://api.telegram.org/")) return Response.json({ ok: true, result: { message_id: 1 } });
+      if (url.includes("tg-binder.example.com")) {
+        binderEnvelopes.push(JSON.parse(String(init?.body || "{}")) as CanonicalEventEnvelope);
+        return Response.json({ action: "ignore" });
+      }
+      if (url.includes("tg-other.example.com")) {
+        otherEnvelopes.push(JSON.parse(String(init?.body || "{}")) as CanonicalEventEnvelope);
+        return Response.json({ action: "ignore" });
+      }
+      return Response.json({ action: "ignore" });
+    }) as typeof fetch;
+
+    const h = createGatewayApp({
+      config: testConfig(),
+      fetchImpl,
+      scheduleBackground: (task) => { pending.push(task); },
+    });
+    const flush = async () => {
+      while (pending.length > 0) await Promise.all(pending.splice(0, pending.length));
+    };
+    let updateId = 1;
+    const postMsg = async (message: Record<string, unknown>) => {
+      const id = updateId++;
+      await h.app.request("http://localhost/webhooks/telegram/tg-b", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": TG_SECRET },
+        body: JSON.stringify({
+          update_id: id,
+          message: { message_id: id, from: { id: 7 }, chat: { id: 7, type: "private" }, ...message },
+        }),
+      });
+      await flush();
+    };
+
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "tg-b", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: TG_SECRET } }),
+      });
+      await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          id: "binder", name: "Binder", endpointUrl: "https://tg-binder.example.com/hook",
+          manifest: { startPrefixes: ["arc"], commands: [{ name: "start" }] },
+        }),
+      });
+      await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "other", name: "Other", endpointUrl: "https://tg-other.example.com/hook", manifest: { commands: [{ name: "run" }] } }),
+      });
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "binder", inboundMode: "default", allowedScenes: ["c2c"], priority: 5 });
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "other", inboundMode: "default", allowedScenes: ["c2c"], priority: 1 });
+
+      // Case 1: unmatched `/start <payload>` (no matching startPrefixes owner) -> local help; user then quotes it to default worker "other".
+      await postMsg({ text: "/start unmatched_bind_token_123" });
+      expect(otherEnvelopes).toHaveLength(0);
+      expect(binderEnvelopes).toHaveLength(0);
+
+      await postMsg({
+        text: "怎么绑定？",
+        reply_to_message: {
+          message_id: 1,
+          from: { id: 7 },
+          text: "/start unmatched_bind_token_123",
+          entities: [{ type: "bot_command", offset: 0, length: 6 }],
+        },
+      });
+      expect(otherEnvelopes).toHaveLength(1);
+      const raw1 = otherEnvelopes[0]!.event.raw as Record<string, unknown>;
+      const quoted1 = raw1.reply_to_message as Record<string, unknown>;
+      expect(quoted1.text).toBeUndefined();
+      expect(quoted1.entities).toBeUndefined();
+      expect(JSON.stringify(otherEnvelopes[0])).not.toContain("unmatched_bind_token_123");
+      expect(quoted1.message_id).toBe(1); // non-secret metadata preserved
+
+      // Case 2: `/start arc_token_xyz` owned by "binder" (grant enabled in c2c) -> quoted by user to default worker "other" -> hidden from "other".
+      await postMsg({
+        text: "看下这个",
+        reply_to_message: { message_id: 2, from: { id: 7 }, text: "/start arc_bind_token_xyz" },
+      });
+      expect(otherEnvelopes).toHaveLength(2);
+      const quoted2 = (otherEnvelopes[1]!.event.raw as Record<string, unknown>).reply_to_message as Record<string, unknown>;
+      expect(quoted2.text).toBeUndefined();
+      expect(JSON.stringify(otherEnvelopes[1])).not.toContain("arc_bind_token_xyz");
+
+      // Normal quote without /start payload -> verbatim (including arbitrary text & entities).
+      const normalQuote = {
+        message_id: 3,
+        from: { id: 42 },
+        text: "普通引用内容 /start 是命令",
+        entities: [{ type: "text_link", offset: 0, length: 2, url: "https://example.com/a" }],
+      };
+      await postMsg({ text: "回复普通内容", reply_to_message: normalQuote });
+      expect(otherEnvelopes[2]!.event.raw!.reply_to_message).toEqual(normalQuote);
+
+      // Case 3: When the deep-link owner itself ("binder") is the recipient (e.g. exclusive grant for binder), quoted payload is passed verbatim.
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "other", inboundMode: "disabled", allowedScenes: ["c2c"], priority: 1 });
+      await postMsg({
+        text: "继续绑定",
+        reply_to_message: { message_id: 4, from: { id: 7 }, text: "/start arc_bind_token_xyz" },
+      });
+      expect(binderEnvelopes.length).toBeGreaterThan(0);
+      const binderLast = binderEnvelopes[binderEnvelopes.length - 1]!;
+      expect((binderLast.event.raw!.reply_to_message as Record<string, unknown>).text).toBe("/start arc_bind_token_xyz");
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+
+  it("handles animation+document dual fields and copies file_size for audio and sticker", async () => {
+    const h = makeHarness();
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "tg-b", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: TG_SECRET } }),
+      });
+      await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "w", name: "W", endpointUrl: "https://tg-worker.example.com/hook" }),
+      });
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "w", inboundMode: "default", allowedScenes: ["c2c"] });
+
+      await h.postTg({
+        animation: { file_id: "ANIM1", mime_type: "video/mp4", file_name: "clip.mp4", file_size: 4096 },
+        document: { file_id: "ANIM1", mime_type: "video/mp4", file_name: "clip.mp4", file_size: 4096 },
+      });
+      expect(h.tgEnvelopes[0]!.event.attachments).toEqual([
+        { type: "animation", mimeType: "video/mp4", fileName: "clip.mp4", size: 4096 },
+      ]);
+
+      await h.postTg({ audio: { file_id: "AUD1", mime_type: "audio/mpeg", file_name: "a.mp3", file_size: 9999 } });
+      expect(h.tgEnvelopes[1]!.event.attachments[0]!.size).toBe(9999);
+
+      await h.postTg({ sticker: { file_id: "STK1", emoji: "🎉", file_size: 2048 } });
+      expect(h.tgEnvelopes[2]!.event.attachments).toEqual([{ type: "sticker", size: 2048 }]);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+
   it("ignores '@Bot'-only stripped empty messages in groups and never spams groups when only commands grants exist", async () => {
     const h = makeHarness();
     try {

@@ -91,6 +91,48 @@ export function resolveStartDeeplinkWorker(
 }
 
 /**
+ * Deep-link start payloads (`/start <payload>`) may carry account-binding tokens. Direct `/start <payload>`
+ * messages are isolated to their `startPrefixes` owner (or local help when unmatched); apply the same
+ * isolation to quoted messages inside `event.raw.reply_to_message` (and nested quote chains) so an unrelated
+ * recipient Worker cannot read the payload out of a user's reply-to quote.
+ * The authorized `startPrefixes` owner itself still receives the verbatim quoted payload.
+ */
+function sanitizeTelegramRawForRecipient(
+  raw: Record<string, unknown>,
+  recipient: WorkerRecord,
+  grants: GrantRecord[],
+  workersById: Map<string, WorkerRecord>,
+  scene: Scene,
+): Record<string, unknown> {
+  const isAuthorizedForPayload = (text: unknown): boolean => {
+    if (typeof text !== "string") return true;
+    const { head, rest } = splitFirstToken(text.trim());
+    if (!TELEGRAM_START_HEAD.test(head.toLowerCase()) || !rest) return true;
+    const owner = resolveStartDeeplinkWorker(grants, workersById, scene, rest, "telegram");
+    return owner?.id === recipient.id;
+  };
+
+  const visit = (msg: Record<string, unknown>, depth: number): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...msg };
+    if (depth >= 8) {
+      delete out.reply_to_message;
+      return out;
+    }
+    if (!isAuthorizedForPayload(msg.text)) {
+      delete out.text;
+      delete out.entities;
+    }
+    const quoted = msg.reply_to_message;
+    if (quoted && typeof quoted === "object" && !Array.isArray(quoted)) {
+      out.reply_to_message = visit(quoted as Record<string, unknown>, depth + 1);
+    }
+    return out;
+  };
+
+  return visit(raw, 0);
+}
+
+/**
  * Find a declared manifest command by canonical name OR by one of its declared aliases.
  * Allows callers to enforce scene restrictions on both `/ops bind` and `/ops <alias>`.
  */
@@ -651,7 +693,14 @@ export class GatewayRouter {
         attachments: inbound.attachments,
         ...(inbound.mentions && inbound.mentions.length > 0 ? { mentions: inbound.mentions } : {}),
         ...(inbound.replyTo ? { replyTo: inbound.replyTo } : {}),
-        ...(inbound.raw ? { raw: inbound.raw } : {}),
+        ...(inbound.raw
+          ? {
+              raw:
+                bot.platform === "telegram"
+                  ? sanitizeTelegramRawForRecipient(inbound.raw, targetWorker, grants, workersById, inbound.scene)
+                  : inbound.raw,
+            }
+          : {}),
       },
       reply: {
         endpoint: replyEndpoint,

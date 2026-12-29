@@ -46,7 +46,7 @@ interface TelegramMessage {
   animation?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number; width?: number; height?: number };
   voice?: { file_id: string; mime_type?: string; file_size?: number };
   audio?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
-  sticker?: { file_id: string; emoji?: string };
+  sticker?: { file_id: string; emoji?: string; file_size?: number };
   video_note?: { file_id: string; length?: number; duration?: number; file_size?: number };
   reply_to_message?: TelegramMessage;
   new_chat_members?: unknown[];
@@ -288,7 +288,16 @@ export class TelegramAdapter implements ChannelAdapter {
     }
 
     const attachments: NonNullable<AdapterWebhookResult["inbound"]>["attachments"] = [];
-    if (msg.document) {
+    // Telegram sends animations with BOTH `animation` and a compatibility `document`:
+    // prefer `animation` so Workers can tell it apart from a regular file.
+    if (msg.animation) {
+      attachments.push({
+        type: "animation",
+        ...(msg.animation.mime_type ? { mimeType: msg.animation.mime_type } : {}),
+        ...(msg.animation.file_name ? { fileName: msg.animation.file_name } : {}),
+        ...(typeof msg.animation.file_size === "number" ? { size: msg.animation.file_size } : {}),
+      });
+    } else if (msg.document) {
       attachments.push({
         type: "file",
         ...(msg.document.mime_type ? { mimeType: msg.document.mime_type } : {}),
@@ -302,12 +311,6 @@ export class TelegramAdapter implements ChannelAdapter {
         ...(msg.video.file_name ? { fileName: msg.video.file_name } : {}),
         ...(typeof msg.video.file_size === "number" ? { size: msg.video.file_size } : {}),
       });
-    } else if (msg.animation) {
-      attachments.push({
-        type: "animation",
-        ...(msg.animation.mime_type ? { mimeType: msg.animation.mime_type } : {}),
-        ...(typeof msg.animation.file_size === "number" ? { size: msg.animation.file_size } : {}),
-      });
     } else if (msg.voice) {
       attachments.push({
         type: "voice",
@@ -319,6 +322,7 @@ export class TelegramAdapter implements ChannelAdapter {
         type: "audio",
         ...(msg.audio.mime_type ? { mimeType: msg.audio.mime_type } : {}),
         ...(msg.audio.file_name ? { fileName: msg.audio.file_name } : {}),
+        ...(typeof msg.audio.file_size === "number" ? { size: msg.audio.file_size } : {}),
       });
     } else if (msg.video_note) {
       attachments.push({
@@ -326,7 +330,10 @@ export class TelegramAdapter implements ChannelAdapter {
         ...(typeof msg.video_note.file_size === "number" ? { size: msg.video_note.file_size } : {}),
       });
     } else if (msg.sticker) {
-      attachments.push({ type: "sticker" });
+      attachments.push({
+        type: "sticker",
+        ...(typeof msg.sticker.file_size === "number" ? { size: msg.sticker.file_size } : {}),
+      });
     } else if (msg.photo?.length) {
       attachments.push({ type: "image" });
     }
