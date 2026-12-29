@@ -11,7 +11,7 @@ Bot Gateway 通过 `ChannelAdapter` 接口屏蔽不同聊天平台的 Webhook �
 | Webhook 入口 | `POST /webhooks/qq/:botId` | `POST /webhooks/telegram/:botId` |
 | 入站验签 | Ed25519（`X-Signature-Ed25519` + ±5min 时间戳）+ `op=13` 挑战 | `X-Telegram-Bot-Api-Secret-Token` 恒定时间比对 |
 | 支持场景 | `c2c`（`C2C_MESSAGE_CREATE`）、`group`（`GROUP_AT_MESSAGE_CREATE`） | `c2c`（`private`）、`group`（`group` / `supergroup`） |
-| 群聊触发 | `@Bot`（自动剥离 `<@!...>`） | 群消息；自动剥离本 Bot 的 `/cmd@BotName`，忽略发往其他 `@Bot` 的命令 |
+| 群聊触发 | `@Bot`（已去除机器人 @ 前缀，仅剥离遗留开头 `<@!...>` 并保留正文其他 @） | `/cmd`、`/cmd@Bot`、`@Bot /cmd`（忽略 `@其他Bot` 与 `/cmd@其他Bot`；忽略无文本/附件的服务消息；匿名管理员发言以 `sender.kind="chat"` 标识） |
 | 单消息回复上限 | 单聊 `4`（平台 C2C 限制）、群聊 `5`（`ReplyCoordinator` 串行递增 `msg_seq`） | `20`（网关侧单消息额度保护，非平台硬限制；通过 `reply_parameters` 回复原消息） |
 | 媒体发送 | 优先签发 `/media/:token` URL 给 QQ 拉取，失败降级 base64 `file_data`（≤5MB，自动补 `file_name`），仅上传失败才降级 `fallbackText` | `multipart/form-data` 直传 `sendPhoto` / `sendDocument`；说明超 1024 字符自动拆发后续文本（部分成功返回 `partial: true`） |
 | 远程配置同步 | 需在 QQ 开放平台后台手动填写回调 URL 与 IP 白名单 | 管理台「同步 TG」一键调用 `setWebhook` + `setMyCommands` |
