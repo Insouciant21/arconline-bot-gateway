@@ -117,6 +117,22 @@ samp,
   display: block;
 }
 
+/* Center icons cleanly inside <m3e-shape> (whose .wrapper is block-level) */
+.gw-shape-inner {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+}
+
+.gw-shape-inner m3e-icon {
+  --m3e-icon-size: 22px;
+}
+
+.gw-empty-shape .gw-shape-inner m3e-icon {
+  --m3e-icon-size: 30px;
+}
+
 /* ==========================================================================
    Auth Shell (Login & Session Check)
    ========================================================================== */
@@ -174,7 +190,7 @@ samp,
   position: absolute;
   inset: 0;
   pointer-events: none;
-  opacity: 0.28;
+  opacity: 0.12;
 }
 
 .gw-auth-hero-shape-a {
@@ -182,7 +198,7 @@ samp,
   right: -36px;
   top: -28px;
   --m3e-shape-size: 180px;
-  --m3e-shape-container-color: var(--md-sys-color-primary);
+  --m3e-shape-container-color: var(--md-sys-color-on-primary-container);
 }
 
 .gw-auth-hero-shape-b {
@@ -190,7 +206,7 @@ samp,
   left: -30px;
   bottom: -44px;
   --m3e-shape-size: 150px;
-  --m3e-shape-container-color: var(--md-sys-color-tertiary);
+  --m3e-shape-container-color: var(--md-sys-color-on-primary-container);
 }
 
 .gw-auth-hero-inner {
@@ -235,10 +251,14 @@ samp,
   gap: 6px;
   padding: 6px 12px;
   border-radius: var(--gw-radius-pill);
-  background: color-mix(in srgb, var(--md-sys-color-surface) 72%, transparent);
+  background: color-mix(in srgb, var(--md-sys-color-surface) 78%, transparent);
   color: var(--md-sys-color-on-surface);
   font-size: 12px;
   font-weight: 600;
+}
+
+.gw-auth-pill m3e-icon {
+  --m3e-icon-size: 16px;
 }
 
 .gw-auth-form-pane {
@@ -311,6 +331,11 @@ samp,
   min-height: 52px;
 }
 
+.gw-rail-column:not(.expanded) .gw-rail-brand {
+  justify-content: center;
+  padding-inline: 0;
+}
+
 .gw-rail-brand-text {
   display: flex;
   flex-direction: column;
@@ -334,18 +359,25 @@ samp,
 .gw-nav-rail {
   background: transparent;
   --m3e-nav-rail-container-color: transparent;
+  --m3e-nav-rail-top-space: 8px;
+  --m3e-nav-rail-inline-padding: 12px;
+  --m3e-nav-rail-compact-width: 84px;
 }
 
 .gw-rail-fab-wrap {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 4px 4px 8px;
+  padding: 4px 4px 6px;
 }
 
 .gw-rail-column.expanded .gw-rail-fab-wrap {
-  justify-content: flex-start;
+  justify-content: stretch;
   padding-inline: 12px;
+}
+
+.gw-rail-create-btn {
+  width: 100%;
 }
 
 .gw-rail-footer {
@@ -358,7 +390,8 @@ samp,
 
 .gw-rail-column.expanded .gw-rail-footer {
   flex-direction: row;
-  justify-content: space-between;
+  justify-content: flex-start;
+  gap: 8px;
   padding-inline: 12px;
 }
 
@@ -420,6 +453,10 @@ samp,
   align-items: center;
   gap: 8px;
   flex: none;
+}
+
+.gw-refresh-mobile {
+  display: none;
 }
 
 .gw-mobile-brand {
@@ -546,11 +583,13 @@ samp,
 }
 
 .gw-kpi-value.origin {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   font-variation-settings: normal;
   line-height: 1.45;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--gw-font-mono);
 }
 
@@ -565,6 +604,7 @@ samp,
 .gw-overview-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  align-items: start;
   gap: 20px;
 }
 
@@ -658,7 +698,14 @@ samp,
 .gw-card-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(390px, 100%), 1fr));
+  align-items: start;
   gap: 16px;
+}
+
+.gw-arrow {
+  font-family: var(--gw-font-sans);
+  font-weight: 500;
+  padding-inline: 2px;
 }
 
 .gw-entity-card {
@@ -803,59 +850,47 @@ samp,
   color: var(--md-sys-color-on-surface-variant);
 }
 
+.gw-manifest-panel {
+  border-radius: var(--gw-radius-md);
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent);
+  --m3e-expansion-panel-container-color: var(--md-sys-color-surface-container-low);
+}
+
+.gw-callout-error-btn {
+  --m3e-filled-button-container-color: var(--md-sys-color-surface);
+  --m3e-filled-button-label-text-color: var(--md-sys-color-error);
+}
+
 /* ==========================================================================
    Dynamic Mesh Node-Link Graph (Grants Topology Canvas)
    ========================================================================== */
 
 .gw-mesh-stage {
-  position: relative;
+  display: flex;
+  flex-direction: column;
   border-radius: var(--gw-radius-xl);
   background-color: var(--md-sys-color-surface-container-low);
-  background-image: radial-gradient(
-    color-mix(in srgb, var(--md-sys-color-outline-variant) 75%, transparent) 1.25px,
-    transparent 1.25px
-  );
-  background-size: 24px 24px;
   border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 60%, transparent);
   overflow: hidden;
-  min-height: 520px;
   user-select: none;
-  touch-action: none;
 }
 
-.gw-mesh-stage.compact {
-  min-height: 360px;
-}
-
-.gw-mesh-toolbar {
-  position: absolute;
-  top: 14px;
-  left: 14px;
-  right: 14px;
-  z-index: 6;
+.gw-mesh-header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  pointer-events: none;
+  padding: 10px 14px;
+  background: var(--md-sys-color-surface-container);
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent);
 }
 
-.gw-mesh-toolbar > * {
-  pointer-events: auto;
-}
-
-.gw-mesh-pill-bar {
+.gw-mesh-zoom-controls {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: var(--gw-radius-pill);
-  background: color-mix(in srgb, var(--md-sys-color-surface-container-high) 90%, transparent);
-  backdrop-filter: blur(10px);
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
-  font-size: 12px;
-  color: var(--md-sys-color-on-surface-variant);
+  gap: 2px;
 }
 
 .gw-mesh-legend {
@@ -880,15 +915,26 @@ samp,
   border-radius: 99px;
 }
 
+.gw-mesh-canvas-wrap {
+  position: relative;
+  background-color: var(--md-sys-color-surface-container-low);
+  background-image: radial-gradient(
+    color-mix(in srgb, var(--md-sys-color-outline-variant) 75%, transparent) 1.25px,
+    transparent 1.25px
+  );
+  background-size: 24px 24px;
+  touch-action: none;
+}
+
 .gw-mesh-svg {
   width: 100%;
-  height: 540px;
+  height: clamp(340px, 48vh, 520px);
   display: block;
   cursor: grab;
 }
 
 .gw-mesh-stage.compact .gw-mesh-svg {
-  height: 370px;
+  height: 310px;
 }
 
 .gw-mesh-svg.panning {
@@ -957,21 +1003,14 @@ samp,
 }
 
 .gw-mesh-inspector {
-  position: absolute;
-  bottom: 14px;
-  left: 14px;
-  right: 14px;
-  z-index: 6;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   padding: 12px 16px;
-  border-radius: var(--gw-radius-lg);
-  background: color-mix(in srgb, var(--md-sys-color-surface-container-high) 94%, transparent);
-  backdrop-filter: blur(12px);
-  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 60%, transparent);
+  background: var(--md-sys-color-surface-container);
+  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 50%, transparent);
 }
 
 /* ==========================================================================
@@ -1091,11 +1130,13 @@ samp,
    ========================================================================== */
 
 .gw-dialog {
-  --m3e-dialog-max-width: 560px;
+  --m3e-dialog-max-width: min(580px, calc(100vw - 32px));
+  --m3e-dialog-max-height: min(88dvh, 800px);
 }
 
 .gw-dialog-wide {
-  --m3e-dialog-max-width: 680px;
+  --m3e-dialog-max-width: min(720px, calc(100vw - 32px));
+  --m3e-dialog-max-height: min(88dvh, 820px);
 }
 
 .gw-dialog-body {
@@ -1317,7 +1358,7 @@ samp,
 
 .gw-custom-seed-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
   padding: 12px 14px;
   border-radius: var(--gw-radius-lg);
@@ -1328,6 +1369,7 @@ samp,
   position: relative;
   width: 48px;
   height: 48px;
+  margin-top: 4px;
   flex: none;
   border-radius: var(--gw-radius-md);
   overflow: hidden;
@@ -1373,7 +1415,7 @@ samp,
 @media (max-width: 720px) {
   .gw-shell {
     grid-template-columns: minmax(0, 1fr);
-    padding-bottom: 84px;
+    padding-bottom: 140px;
   }
 
   .gw-rail-column {
@@ -1390,7 +1432,23 @@ samp,
   }
 
   .gw-top-bar {
-    padding: 14px 16px;
+    padding: 12px 16px;
+    gap: 10px;
+  }
+
+  .gw-top-bar-titles m3e-heading {
+    --m3e-heading-headline-small-font-size: 1.15rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .gw-refresh-desktop {
+    display: none;
+  }
+
+  .gw-refresh-mobile {
+    display: inline-flex;
   }
 
   .gw-mobile-brand {
@@ -1417,6 +1475,11 @@ samp,
     align-self: flex-start;
   }
 
+  .gw-search-bar {
+    width: 100%;
+    max-width: none;
+  }
+
   .gw-bento-kpi {
     gap: 10px;
   }
@@ -1424,6 +1487,14 @@ samp,
   .gw-kpi-card {
     padding: 14px;
     border-radius: var(--gw-radius-lg);
+  }
+
+  .gw-mesh-svg {
+    height: 220px;
+  }
+
+  .gw-mesh-stage.compact .gw-mesh-svg {
+    height: 205px;
   }
 
   .gw-mobile-nav-wrap {
@@ -1437,12 +1508,39 @@ samp,
     border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
   }
 
+  .gw-mobile-nav-wrap m3e-nav-bar {
+    --m3e-nav-bar-vertical-item-width: min(92px, 24vw);
+  }
+
   .gw-mobile-fab-wrap {
     display: block;
     position: fixed;
     right: 16px;
-    bottom: 92px;
+    bottom: 80px;
     z-index: 35;
+  }
+}
+
+@media (max-width: 540px) {
+  .gw-top-bar-subtitle {
+    display: none;
+  }
+
+  .gw-top-bar-titles m3e-heading {
+    --m3e-heading-headline-small-font-size: 1.08rem;
+  }
+
+  .gw-kpi-shape {
+    --m3e-shape-size: 36px;
+  }
+
+  .gw-kpi-shape .gw-shape-inner m3e-icon {
+    --m3e-icon-size: 18px;
+  }
+
+  .gw-kpi-label {
+    font-size: 11px;
+    letter-spacing: 0.02em;
   }
 }
 

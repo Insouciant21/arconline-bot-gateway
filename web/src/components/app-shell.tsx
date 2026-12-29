@@ -1,5 +1,4 @@
 import * as React from "react";
-import { M3eBadge } from "@m3e/react/badge";
 import { M3eButton } from "@m3e/react/button";
 import { M3eFilterChip, M3eFilterChipSet } from "@m3e/react/chips";
 import { M3eDialog } from "@m3e/react/dialog";
@@ -9,6 +8,7 @@ import { M3eFabMenu, M3eFabMenuItem, M3eFabMenuTrigger } from "@m3e/react/fab-me
 import { M3eHeading } from "@m3e/react/heading";
 import { M3eIcon } from "@m3e/react/icon";
 import { M3eIconButton } from "@m3e/react/icon-button";
+import { M3eMenu, M3eMenuItem, M3eMenuTrigger } from "@m3e/react/menu";
 import { M3eNavBar, M3eNavItem } from "@m3e/react/nav-bar";
 import { M3eNavRail } from "@m3e/react/nav-rail";
 import { M3eButtonSegment, M3eSegmentedButton } from "@m3e/react/segmented-button";
@@ -187,31 +187,56 @@ export function AppShell({
           </div>
 
           <div className="gw-rail-fab-wrap">
-            <M3eFab
-              variant="primary"
-              size="small"
-              extended={railExpanded}
-              aria-label="快速新建"
-            >
-              <M3eFabMenuTrigger htmlFor="gw-desktop-fab-menu">
-                <M3eIcon variant="rounded" name="add" />
-              </M3eFabMenuTrigger>
-              {railExpanded ? <span slot="label">快速新建</span> : null}
-            </M3eFab>
-            <M3eFabMenu id="gw-desktop-fab-menu" variant="primary">
-              <M3eFabMenuItem onClick={onCreateBot}>
-                <M3eIcon slot="icon" variant="rounded" name="smart_toy" filled />
-                新增 Bot
-              </M3eFabMenuItem>
-              <M3eFabMenuItem onClick={onCreateWorker}>
-                <M3eIcon slot="icon" variant="rounded" name="dns" filled />
-                新增 Worker
-              </M3eFabMenuItem>
-              <M3eFabMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
-                <M3eIcon slot="icon" variant="rounded" name="add_link" filled />
-                配置可见性授权
-              </M3eFabMenuItem>
-            </M3eFabMenu>
+            {railExpanded ? (
+              <>
+                <M3eButton variant="filled" size="small" className="gw-rail-create-btn">
+                  <M3eIcon slot="icon" variant="rounded" name="add" />
+                  <M3eMenuTrigger htmlFor="gw-rail-create-menu">快速新建</M3eMenuTrigger>
+                </M3eButton>
+                <M3eMenu id="gw-rail-create-menu">
+                  <M3eMenuItem onClick={onCreateBot}>
+                    <M3eIcon slot="icon" variant="rounded" name="smart_toy" />
+                    新增 Bot
+                  </M3eMenuItem>
+                  <M3eMenuItem onClick={onCreateWorker}>
+                    <M3eIcon slot="icon" variant="rounded" name="dns" />
+                    新增 Worker
+                  </M3eMenuItem>
+                  <M3eMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
+                    <M3eIcon slot="icon" variant="rounded" name="add_link" />
+                    配置可见性授权
+                  </M3eMenuItem>
+                </M3eMenu>
+              </>
+            ) : (
+              <>
+                <M3eFab
+                  id="gw-compact-fab"
+                  variant="primary"
+                  size="small"
+                  aria-label="快速新建"
+                >
+                  <M3eFabMenuTrigger htmlFor="gw-desktop-fab-menu">
+                    <M3eIcon variant="rounded" name="add" />
+                  </M3eFabMenuTrigger>
+                </M3eFab>
+                <M3eTooltip htmlFor="gw-compact-fab" position="after">快速新建</M3eTooltip>
+                <M3eFabMenu id="gw-desktop-fab-menu" variant="primary">
+                  <M3eFabMenuItem onClick={onCreateBot}>
+                    <M3eIcon slot="icon" variant="rounded" name="smart_toy" filled />
+                    新增 Bot
+                  </M3eFabMenuItem>
+                  <M3eFabMenuItem onClick={onCreateWorker}>
+                    <M3eIcon slot="icon" variant="rounded" name="dns" filled />
+                    新增 Worker
+                  </M3eFabMenuItem>
+                  <M3eFabMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
+                    <M3eIcon slot="icon" variant="rounded" name="add_link" filled />
+                    配置可见性授权
+                  </M3eFabMenuItem>
+                </M3eFabMenu>
+              </>
+            )}
           </div>
 
           <M3eNavRail
@@ -234,12 +259,7 @@ export function AppShell({
                     name={meta.icon}
                     filled={isSelected}
                   />
-                  {meta.label}
-                  {count !== null && count > 0 ? (
-                    <M3eBadge slot="badge" size="small">
-                      {count}
-                    </M3eBadge>
-                  ) : null}
+                  {railExpanded && count !== null ? `${meta.label} (${count})` : meta.label}
                 </M3eNavItem>
               );
             })}
@@ -301,6 +321,7 @@ export function AppShell({
 
             <div className="gw-top-bar-actions">
               <M3eButton
+                className="gw-refresh-desktop"
                 variant="tonal"
                 size="small"
                 loading={refreshing}
@@ -310,6 +331,16 @@ export function AppShell({
                 <M3eIcon slot="icon" variant="rounded" name="refresh" />
                 刷新
               </M3eButton>
+
+              <M3eIconButton
+                className="gw-refresh-mobile"
+                variant="tonal"
+                disabled={refreshing}
+                aria-label="刷新数据"
+                onClick={onRefresh}
+              >
+                <M3eIcon variant="rounded" name="refresh" />
+              </M3eIconButton>
 
               <M3eIconButton
                 id="gw-topbar-theme-btn"
@@ -336,7 +367,7 @@ export function AppShell({
 
       {/* Mobile Floating FAB Menu */}
       <div className="gw-mobile-fab-wrap">
-        <M3eFab variant="primary" size="medium" aria-label="快速新建">
+        <M3eFab variant="primary" size="small" aria-label="快速新建">
           <M3eFabMenuTrigger htmlFor="gw-mobile-fab-menu">
             <M3eIcon variant="rounded" name="add" />
           </M3eFabMenuTrigger>
@@ -447,6 +478,7 @@ export function AppShell({
                 error={hexInvalid}
                 errorText="请输入 6 位十六进制颜色，如 #5B52D6"
                 hintText="输入合法 Hex 或点击左侧色块实时生成动态色板"
+                hideSubscript="never"
                 onFocus={() => { hexFocusedRef.current = true; }}
                 onBlur={handleHexBlur}
                 onInput={(e) => handleHexInput((e.currentTarget as unknown as { value: string }).value)}

@@ -128,7 +128,9 @@ export function GrantsView({
       {!canConfigure ? (
         <div className="gw-empty-state">
           <M3eShape className="gw-empty-shape" name="soft-burst">
-            <M3eIcon variant="rounded" name="hub" />
+            <span className="gw-shape-inner">
+              <M3eIcon variant="rounded" name="hub" />
+            </span>
           </M3eShape>
           <M3eHeading variant="title" size="large" emphasized>
             需要至少 1 个 Bot 与 1 个 Worker 才能建立连接
@@ -220,9 +222,17 @@ export function GrantsView({
                             </span>
                           </div>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 4, fontSize: 11, opacity: 0.88 }}>
-                            <span>{grant.allowedScenes.map((s) => SCENE_LABELS[s]).join("/")}</span>
-                            {grant.commandPrefix ? <span className="gw-mono">· {grant.commandPrefix}</span> : null}
-                            {grant.allowProactive ? <span>· 可推送</span> : null}
+                            {grant.inboundMode !== "disabled" ? (
+                              <>
+                                <span>{grant.allowedScenes.map((s) => SCENE_LABELS[s]).join("/")}</span>
+                                {grant.commandPrefix ? <span className="gw-mono">· {grant.commandPrefix}</span> : null}
+                                {grant.allowProactive ? <span>· 可推送</span> : null}
+                              </>
+                            ) : grant.allowProactive ? (
+                              <span>推送：{grant.proactiveScenes.map((s) => SCENE_LABELS[s]).join("/")}</span>
+                            ) : (
+                              <span>无入站/出站</span>
+                            )}
                             {!grant.enabled ? <span>· 已停用</span> : null}
                           </div>
                         </button>
@@ -237,7 +247,9 @@ export function GrantsView({
       ) : filteredGrants.length === 0 ? (
         <div className="gw-empty-state">
           <M3eShape className="gw-empty-shape" name="soft-burst">
-            <M3eIcon variant="rounded" name="link" />
+            <span className="gw-shape-inner">
+              <M3eIcon variant="rounded" name="link" />
+            </span>
           </M3eShape>
           <M3eHeading variant="title" size="medium" emphasized>
             {grants.length === 0 ? "尚未配置任何可见性规则" : "没有匹配的规则"}
@@ -258,11 +270,15 @@ export function GrantsView({
                 <div className="gw-entity-header">
                   <div className="gw-entity-title-row">
                     <M3eShape className="gw-entity-avatar qq" name="soft-burst">
-                      <M3eIcon variant="rounded" name="hub" filled />
+                      <span className="gw-shape-inner">
+                        <M3eIcon variant="rounded" name="hub" filled />
+                      </span>
                     </M3eShape>
                     <div className="gw-entity-names">
                       <span className="gw-entity-name gw-mono">
-                        {grant.botId} ↔ {grant.workerId}
+                        {grant.botId}
+                        <span className="gw-arrow">↔</span>
+                        {grant.workerId}
                       </span>
                       <span className="gw-entity-sub">
                         {MODE_LABELS[grant.inboundMode]} · 优先级 P{grant.priority}
@@ -286,11 +302,15 @@ export function GrantsView({
                   <div className="gw-meta-chips">
                     <M3eChipSet>
                       <M3eChip variant="elevated">{MODE_LABELS[grant.inboundMode]}</M3eChip>
-                      {grant.commandPrefix ? <M3eChip>前缀 {grant.commandPrefix}</M3eChip> : null}
-                      <M3eChip>{grant.exposeAliases ? "暴露顶层别名" : "仅前缀路由"}</M3eChip>
-                      {grant.allowedScenes.map((s) => (
-                        <M3eChip key={`in-${s}`}>入站:{SCENE_LABELS[s]}</M3eChip>
-                      ))}
+                      {grant.inboundMode !== "disabled" ? (
+                        <>
+                          {grant.commandPrefix ? <M3eChip>前缀 {grant.commandPrefix}</M3eChip> : null}
+                          <M3eChip>{grant.exposeAliases ? "暴露顶层别名" : "仅前缀路由"}</M3eChip>
+                          {grant.allowedScenes.map((s) => (
+                            <M3eChip key={`in-${s}`}>入站:{SCENE_LABELS[s]}</M3eChip>
+                          ))}
+                        </>
+                      ) : null}
                       {grant.allowProactive ? (
                         grant.proactiveScenes.map((s) => (
                           <M3eChip key={`out-${s}`} variant="elevated">

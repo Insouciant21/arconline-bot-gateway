@@ -136,7 +136,7 @@ export function LoginView({
             <M3eButton
               type="submit"
               variant="filled"
-              size="large"
+              size="medium"
               className="gw-auth-submit"
               loading={pending}
               disabled={pending}

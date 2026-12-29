@@ -45,12 +45,12 @@ interface ConnectDragState {
   moved: boolean;
 }
 
-const NODE_W = 212;
+const NODE_W = 228;
 const NODE_H = 68;
-const BOT_COL_X = 76;
-const WORKER_COL_X = 632;
-const ROW_GAP = 94;
-const TOP_PAD = 76;
+const BOT_COL_X = 52;
+const WORKER_COL_X = 640;
+const ROW_GAP = 92;
+const TOP_PAD = 56;
 
 function modeColor(mode: InboundMode, enabled: boolean): string {
   if (!enabled) return "var(--md-sys-color-outline-variant)";
@@ -84,19 +84,26 @@ function buildAutoLayout(bots: BotItem[], workers: WorkerItem[]): Record<string,
   return positions;
 }
 
-function cubicPath(a: Point, b: Point, yOffset = 0): { d: string; mid: Point } {
-  const dx = Math.max(96, Math.abs(b.x - a.x) * 0.48);
-  const c1x = a.x + dx;
-  const c1y = a.y + yOffset;
-  const c2x = b.x - dx;
-  const c2y = b.y + yOffset;
-  const d = `M ${a.x} ${a.y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${b.x} ${b.y}`;
-  // Midpoint of cubic Bezier at t=0.5
-  const mid = {
-    x: 0.125 * a.x + 0.375 * c1x + 0.375 * c2x + 0.125 * b.x,
-    y: 0.125 * a.y + 0.375 * c1y + 0.375 * c2y + 0.125 * b.y,
+function cubicPoint(a: Point, c1: Point, c2: Point, b: Point, t: number): Point {
+  const u = 1 - t;
+  return {
+    x: u * u * u * a.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * b.x,
+    y: u * u * u * a.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * b.y,
   };
+}
+
+function cubicPath(a: Point, b: Point, yOffset = 0, labelT = 0.5): { d: string; mid: Point } {
+  const dx = Math.max(96, Math.abs(b.x - a.x) * 0.48);
+  const c1 = { x: a.x + dx, y: a.y + yOffset };
+  const c2 = { x: b.x - dx, y: b.y + yOffset };
+  const d = `M ${a.x} ${a.y} C ${c1.x} ${c1.y}, ${c2.x} ${c2.y}, ${b.x} ${b.y}`;
+  const mid = cubicPoint(a, c1, c2, b, labelT);
   return { d, mid };
+}
+
+function truncateText(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  return `${value.slice(0, Math.max(1, maxChars - 1))}…`;
 }
 
 export function GrantsMesh({
@@ -357,39 +364,38 @@ export function GrantsMesh({
     return set;
   }, [grants, hoverNodeKey]);
 
-  const vbHeight = compact ? 370 : 540;
+  const rowsCount = Math.max(bots.length, workers.length, 1);
+  const vbHeight = Math.max(compact ? 310 : 400, TOP_PAD + rowsCount * ROW_GAP + 18);
 
   return (
     <div className={`gw-mesh-stage${compact ? " compact" : ""}`}>
-      {/* Floating Top Bar inside Canvas */}
-      <div className="gw-mesh-toolbar">
-        <div className="gw-mesh-pill-bar">
-          <div className="gw-mesh-legend">
-            <span className="gw-mesh-legend-item">
-              <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-primary)" }} />
-              指令路由
-            </span>
-            <span className="gw-mesh-legend-item">
-              <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-tertiary)" }} />
-              默认兜底
-            </span>
-            <span className="gw-mesh-legend-item">
-              <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-secondary)" }} />
-              独占路由
-            </span>
-            <span className="gw-mesh-legend-item">
-              <span
-                className="gw-mesh-swatch"
-                style={{
-                  background: "repeating-linear-gradient(90deg, var(--md-sys-color-tertiary) 0 4px, transparent 4px 8px)",
-                }}
-              />
-              反向主动推送
-            </span>
-          </div>
+      {/* Docked Top Header Bar (never overlaps SVG nodes or labels) */}
+      <div className="gw-mesh-header">
+        <div className="gw-mesh-legend">
+          <span className="gw-mesh-legend-item">
+            <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-primary)" }} />
+            指令路由
+          </span>
+          <span className="gw-mesh-legend-item">
+            <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-tertiary)" }} />
+            默认兜底
+          </span>
+          <span className="gw-mesh-legend-item">
+            <span className="gw-mesh-swatch" style={{ background: "var(--md-sys-color-secondary)" }} />
+            独占路由
+          </span>
+          <span className="gw-mesh-legend-item">
+            <span
+              className="gw-mesh-swatch"
+              style={{
+                background: "repeating-linear-gradient(90deg, var(--md-sys-color-tertiary) 0 4px, transparent 4px 8px)",
+              }}
+            />
+            反向主动推送
+          </span>
         </div>
 
-        <div className="gw-mesh-pill-bar" style={{ gap: 2, padding: "2px 6px" }}>
+        <div className="gw-mesh-zoom-controls">
           <M3eIconButton
             id={compact ? "gw-mesh-zi-c" : "gw-mesh-zi"}
             aria-label="放大画布"
@@ -419,47 +425,50 @@ export function GrantsMesh({
         </div>
       </div>
 
-      {/* Interactive SVG Topology */}
-      <svg
-        ref={svgRef}
-        className={`gw-mesh-svg${panning ? " panning" : ""}`}
-        viewBox={`0 0 920 ${vbHeight}`}
-        preserveAspectRatio="xMidYMid meet"
-        onPointerDown={handleBackgroundPointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={cancelPointerInteractions}
-        onLostPointerCapture={cancelPointerInteractions}
-      >
-        <g ref={worldGroupRef} transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
-          {/* Column headers */}
-          <text
-            x={BOT_COL_X + 6}
-            y={46}
-            fill="var(--md-sys-color-on-surface-variant)"
-            fontSize="11.5"
-            fontWeight="700"
-            letterSpacing="0.08em"
-          >
-            BOTS · 平台入口 ({bots.length})
-          </text>
-          <text
-            x={WORKER_COL_X + 6}
-            y={46}
-            fill="var(--md-sys-color-on-surface-variant)"
-            fontSize="11.5"
-            fontWeight="700"
-            letterSpacing="0.08em"
-          >
-            WORKERS · 能力提供方 ({workers.length})
-          </text>
+      {/* Interactive SVG Topology (100% unobstructed canvas) */}
+      <div className="gw-mesh-canvas-wrap">
+        <svg
+          ref={svgRef}
+          className={`gw-mesh-svg${panning ? " panning" : ""}`}
+          viewBox={`0 0 920 ${vbHeight}`}
+          preserveAspectRatio="xMidYMid meet"
+          onPointerDown={handleBackgroundPointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={cancelPointerInteractions}
+          onLostPointerCapture={cancelPointerInteractions}
+        >
+          <g ref={worldGroupRef} transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
+            {/* Column headers */}
+            <text
+              x={BOT_COL_X + 6}
+              y={32}
+              fill="var(--md-sys-color-on-surface-variant)"
+              fontSize="11.5"
+              fontWeight="700"
+              letterSpacing="0.08em"
+            >
+              BOTS · 平台入口 ({bots.length})
+            </text>
+            <text
+              x={WORKER_COL_X + 6}
+              y={32}
+              fill="var(--md-sys-color-on-surface-variant)"
+              fontSize="11.5"
+              fontWeight="700"
+              letterSpacing="0.08em"
+            >
+              WORKERS · 能力提供方 ({workers.length})
+            </text>
 
-          {/* Grant Edges */}
-          {grants.map((grant) => {
-            const edgeKey = `${grant.botId}:${grant.workerId}`;
-            const start = botPort(grant.botId);
-            const end = workerPort(grant.workerId);
-            const { d, mid } = cubicPath(start, end);
+            {/* Grant Edges */}
+            {grants.map((grant) => {
+              const edgeKey = `${grant.botId}:${grant.workerId}`;
+              const start = botPort(grant.botId);
+              const end = workerPort(grant.workerId);
+              const slopeDy = end.y - start.y;
+              const labelT = slopeDy > 30 ? 0.66 : slopeDy < -30 ? 0.34 : 0.5;
+              const { d, mid } = cubicPath(start, end, 0, labelT);
             const stroke = modeColor(grant.inboundMode, grant.enabled);
             const dimmed = Boolean(connectedEdgeSet && !connectedEdgeSet.has(edgeKey));
             const isSelected = selectedEdgeKey === edgeKey;
@@ -669,7 +678,7 @@ export function GrantsMesh({
                   fontWeight="700"
                   fill="var(--md-sys-color-on-surface)"
                 >
-                  {(bot.label || bot.id).slice(0, 14)}
+                  {truncateText(bot.label || bot.id, 13)}
                 </text>
                 <text
                   x={62}
@@ -677,7 +686,7 @@ export function GrantsMesh({
                   fontSize="11"
                   fill="var(--md-sys-color-on-surface-variant)"
                 >
-                  {PLATFORM_LABELS[bot.platform]} · {linkCount} 路
+                  {truncateText(`${PLATFORM_LABELS[bot.platform]} · ${linkCount} 路`, 18)}
                 </text>
 
                 {/* Status dot */}
@@ -770,7 +779,7 @@ export function GrantsMesh({
                   fontWeight="700"
                   fill="var(--md-sys-color-on-surface)"
                 >
-                  {worker.name.slice(0, 14)}
+                  {truncateText(worker.name, 14)}
                 </text>
                 <text
                   x={66}
@@ -778,7 +787,10 @@ export function GrantsMesh({
                   fontSize="11"
                   fill="var(--md-sys-color-on-surface-variant)"
                 >
-                  {worker.endpointUrl ? `${cmdCount} 指令 · ${worker.id}` : `仅主动推送 · ${worker.id}`}
+                  {truncateText(
+                    worker.endpointUrl ? `${cmdCount} 指令 · ${worker.id}` : `仅推送 · ${worker.id}`,
+                    18,
+                  )}
                 </text>
 
                 <circle
@@ -802,24 +814,29 @@ export function GrantsMesh({
               </g>
             );
           })}
-        </g>
-      </svg>
+          </g>
+        </svg>
+      </div>
 
-      {/* Floating Bottom Inspector / Interactive Hint Bar */}
+      {/* Docked Bottom Inspector / Interactive Hint Bar */}
       <div className="gw-mesh-inspector">
         {selectedGrant ? (
           <>
             <div className="gw-meta-chips">
               <span className="gw-status-pill primary gw-mono">
-                {selectedGrant.botId} ↔ {selectedGrant.workerId}
+                {selectedGrant.botId}
+                <span className="gw-arrow">↔</span>
+                {selectedGrant.workerId}
               </span>
               <span className="gw-status-pill secondary">{MODE_LABELS[selectedGrant.inboundMode]}</span>
-              {selectedGrant.commandPrefix ? (
+              {selectedGrant.inboundMode !== "disabled" && selectedGrant.commandPrefix ? (
                 <span className="gw-status-pill off gw-mono">前缀 {selectedGrant.commandPrefix}</span>
               ) : null}
-              <span className="gw-status-pill off">
-                入站：{selectedGrant.allowedScenes.map((s) => SCENE_LABELS[s]).join(" / ")}
-              </span>
+              {selectedGrant.inboundMode !== "disabled" ? (
+                <span className="gw-status-pill off">
+                  入站：{selectedGrant.allowedScenes.map((s) => SCENE_LABELS[s]).join(" / ")}
+                </span>
+              ) : null}
               {selectedGrant.allowProactive ? (
                 <span className="gw-status-pill tertiary">
                   推送：{selectedGrant.proactiveScenes.map((s) => SCENE_LABELS[s]).join(" / ")}

@@ -174,7 +174,9 @@ export function BotsView({
       {bots.length === 0 ? (
         <div className="gw-empty-state">
           <M3eShape className="gw-empty-shape" name="9-sided-cookie">
-            <M3eIcon variant="rounded" name="smart_toy" />
+            <span className="gw-shape-inner">
+              <M3eIcon variant="rounded" name="smart_toy" />
+            </span>
           </M3eShape>
           <M3eHeading variant="title" size="large" emphasized>
             尚未注册任何聊天平台 Bot
@@ -190,7 +192,9 @@ export function BotsView({
       ) : filteredBots.length === 0 ? (
         <div className="gw-empty-state">
           <M3eShape className="gw-empty-shape" name="4-leaf-clover">
-            <M3eIcon variant="rounded" name="search" />
+            <span className="gw-shape-inner">
+              <M3eIcon variant="rounded" name="search" />
+            </span>
           </M3eShape>
           <M3eHeading variant="title" size="medium" emphasized>
             没有匹配的 Bot
@@ -224,11 +228,13 @@ export function BotsView({
                       className={`gw-entity-avatar ${bot.platform}`}
                       name={bot.platform === "qq" ? "4-sided-cookie" : "pill"}
                     >
-                      <M3eIcon
-                        variant="rounded"
-                        name={bot.platform === "qq" ? "forum" : "send"}
-                        filled
-                      />
+                      <span className="gw-shape-inner">
+                        <M3eIcon
+                          variant="rounded"
+                          name={bot.platform === "qq" ? "forum" : "send"}
+                          filled
+                        />
+                      </span>
                     </M3eShape>
                     <div className="gw-entity-names">
                       <span className="gw-entity-name">{bot.label || bot.id}</span>
@@ -456,8 +462,9 @@ export function BotsView({
                         </span>
                         {routePreviewBot ? (
                           <M3eButton
-                            variant="outlined"
+                            variant="filled"
                             size="extra-small"
+                            className="gw-callout-error-btn"
                             onClick={() => {
                               const bid = routePreviewBot.id;
                               onCloseRoutePreview();
