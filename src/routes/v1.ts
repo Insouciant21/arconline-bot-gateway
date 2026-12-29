@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import type { AdapterRegistry } from "../adapters/registry.js";
+import { PlatformApiError } from "../adapters/errors.js";
 import { ReplyAuthorizationRevokedError, ReplyCoordinator, ReplyLimitExceededError } from "../core/reply-coordinator.js";
 import { sha256Hex, type GatewayRepository, type WorkerRecord } from "../db/repositories.js";
 import { MediaStore, MediaTooLargeError, UnsupportedMediaTypeError } from "../media/store.js";
@@ -24,6 +25,11 @@ type V1Variables = {
 interface StoredIdempotencyRecord<T> {
   requestHash: string;
   response: T;
+  status?: number;
+}
+
+function platformErrorResponse(c: Context, error: PlatformApiError) {
+  return c.json(error.toApiBody(), error.httpStatus);
 }
 
 export function createV1Routes(deps: V1RoutesDeps) {
@@ -68,6 +74,9 @@ export function createV1Routes(deps: V1RoutesDeps) {
             { error: "Idempotency-Key was already used with a different operation or payload", code: "IDEMPOTENCY_CONFLICT" },
             409,
           );
+        }
+        if (rec.status !== undefined && rec.status !== 200) {
+          return c.json(rec.response as Record<string, unknown>, rec.status as 502);
         }
         return { cached: true, value: rec.response };
       }
@@ -212,8 +221,22 @@ export function createV1Routes(deps: V1RoutesDeps) {
       if (error instanceof ReplyAuthorizationRevokedError) {
         return c.json({ error: error.message, code: "SCENE_FORBIDDEN" }, 403);
       }
-      const msg = error instanceof Error ? error.message : "Upstream delivery failed";
-      return c.json({ error: msg, code: "DELIVERY_FAILED" }, 502);
+      if (error instanceof PlatformApiError) {
+        // Unknown-delivery failures (timeout/5xx/async review) are recorded under the
+        // Idempotency-Key so a client retry cannot cause a duplicate message on the platform.
+        const idempotencyKey = c.req.header("idempotency-key")?.trim();
+        if (idempotencyKey && VALID_IDEMPOTENCY_KEY.test(idempotencyKey) && error.deliveryState === "unknown") {
+          const body = error.toApiBody();
+          deps.repo.saveOutboundIdempotency(
+            worker.id,
+            idempotencyKey,
+            { requestHash: sha256Hex(JSON.stringify({ op: "reply", sessionId: payload.sessionId, message })), response: body, status: error.httpStatus } satisfies StoredIdempotencyRecord<unknown>,
+          );
+        }
+        return platformErrorResponse(c, error);
+      }
+      const msg = error instanceof Error ? error.message : "Message could not be prepared for delivery";
+      return c.json({ error: msg, code: "DELIVERY_FAILED", retryable: false, deliveryState: "rejected" }, 422);
     }
   });
 
@@ -276,8 +299,20 @@ export function createV1Routes(deps: V1RoutesDeps) {
       if (outcome instanceof Response) return outcome;
       return c.json(outcome.value, 200);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "Upstream delivery failed";
-      return c.json({ error: msg, code: "DELIVERY_FAILED" }, 502);
+      if (error instanceof PlatformApiError) {
+        const idempotencyKey = c.req.header("idempotency-key")?.trim();
+        if (idempotencyKey && VALID_IDEMPOTENCY_KEY.test(idempotencyKey) && error.deliveryState === "unknown") {
+          const body = error.toApiBody();
+          deps.repo.saveOutboundIdempotency(
+            worker.id,
+            idempotencyKey,
+            { requestHash: sha256Hex(JSON.stringify({ op: "proactive", botId: bot.id, scene, targetId, message })), response: body, status: error.httpStatus } satisfies StoredIdempotencyRecord<unknown>,
+          );
+        }
+        return platformErrorResponse(c, error);
+      }
+      const msg = error instanceof Error ? error.message : "Message could not be prepared for delivery";
+      return c.json({ error: msg, code: "DELIVERY_FAILED", retryable: false, deliveryState: "rejected" }, 422);
     }
   });
 

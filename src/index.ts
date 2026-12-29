@@ -3,7 +3,7 @@ import { createGatewayApp } from "./app.js";
 import { loadConfig } from "./config.js";
 
 const config = loadConfig();
-const { app, db, dispose } = createGatewayApp({ config });
+const { app, db, beginDrain, drainAndDispose } = createGatewayApp({ config });
 
 const server = serve({
   fetch: app.fetch,
@@ -17,7 +17,8 @@ let shuttingDown = false;
 function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
-  dispose();
+  beginDrain();
+
   const closeIdle = () => {
     if ("closeIdleConnections" in server && typeof server.closeIdleConnections === "function") {
       server.closeIdleConnections();
@@ -25,25 +26,35 @@ function shutdown() {
   };
   let idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   let forceTimer: ReturnType<typeof setTimeout> | null = null;
-  const finish = () => {
+  let finalized = false;
+
+  const finalize = () => {
+    if (finalized) return;
+    finalized = true;
     if (idleSweepTimer !== null) clearInterval(idleSweepTimer);
     if (forceTimer !== null) clearTimeout(forceTimer);
     db.close();
     process.exit(0);
   };
-  server.close(finish);
-  closeIdle();
-  // Periodically close keep-alive sockets as SSE EOFs flush and in-flight requests complete.
-  idleSweepTimer = setInterval(closeIdle, 100);
-  idleSweepTimer.unref();
-  // Allow regular in-flight requests (e.g. worker pings) to drain within their configured timeout.
+
+  // Stop listening for new HTTP connections; existing requests drain naturally.
+  server.close();
+
   const drainTimeoutMs = Math.max(config.workerTimeoutMs + 5_000, 10_000);
+  void drainAndDispose(drainTimeoutMs).then(() => {
+    closeIdle();
+    server.close(() => finalize());
+    closeIdle();
+    idleSweepTimer = setInterval(closeIdle, 100);
+    idleSweepTimer.unref();
+  });
+
   forceTimer = setTimeout(() => {
     if ("closeAllConnections" in server && typeof server.closeAllConnections === "function") {
       server.closeAllConnections();
     }
-    finish();
-  }, drainTimeoutMs);
+    finalize();
+  }, drainTimeoutMs + 3_000);
   forceTimer.unref();
 }
 

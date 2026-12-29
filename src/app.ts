@@ -76,13 +76,57 @@ export function createGatewayApp(options: GatewayAppOptions) {
   });
 
   const app = new Hono();
+  const inflightBackground = new Set<Promise<void>>();
+  let shuttingDown = false;
+
+  const trackTask = (task: Promise<unknown>, onError?: (err: unknown) => void) => {
+    let tracked!: Promise<void>;
+    tracked = task
+      .then(() => undefined, (err: unknown) => { onError?.(err); })
+      .finally(() => { inflightBackground.delete(tracked); });
+    inflightBackground.add(tracked);
+    return tracked;
+  };
+
+  const trackAndSchedule = (task: Promise<void>) => {
+    const tracked = trackTask(task, (err) => console.error("[gateway] background inbound handling failed:", err));
+    if (options.scheduleBackground) {
+      options.scheduleBackground(tracked);
+    }
+  };
+
+  // Keep an explicit loop in drainAndDispose: tracked webhook handlers finish -> new background tasks
+  // they scheduled are also drained before dispose runs.
+  const drainInflight = async (deadlineMs: number) => {
+    while (inflightBackground.size > 0 && Date.now() < deadlineMs) {
+      await Promise.race([
+        Promise.allSettled([...inflightBackground]),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, Math.max(1, deadlineMs - Date.now()));
+          timer.unref();
+        }),
+      ]);
+    }
+  };
+
   app.get("/", (c) => c.redirect("/admin"));
   app.get("/health", (c) => c.json({ ok: true, timestamp: new Date().toISOString() }));
+  app.use("/webhooks/*", async (c, next) => {
+    if (shuttingDown) {
+      c.header("retry-after", "10");
+      return c.json({ error: "Gateway is shutting down, please retry shortly" }, 503);
+    }
+    await next();
+  });
   app.route("/", createWebhookRoutes({
     repo,
     adapters,
     router: gatewayRouter,
-    scheduleBackground: options.scheduleBackground,
+    scheduleBackground: trackAndSchedule,
+    trackWebhookTask: (task) => {
+      trackTask(task);
+    },
+    isShuttingDown: () => shuttingDown,
     nowSeconds: options.nowSeconds,
   }));
   app.route("/", createMediaRoutes({ mediaStore }));
@@ -109,10 +153,26 @@ export function createGatewayApp(options: GatewayAppOptions) {
   }));
 
   const dispose = () => {
+    shuttingDown = true;
     adminEvents.dispose();
     replyCoordinator.dispose();
     mediaStore.dispose();
   };
 
-  return { app, db, repo, adminEvents, mediaStore, adapters, replySigner, gatewayRouter, dispose };
+  /**
+   * Graceful shutdown step 1: stop accepting new inbound webhooks (returning 503 so platforms
+   * retry later) while allowing already-dispatched background tasks to finish.
+   */
+  const beginDrain = () => {
+    shuttingDown = true;
+  };
+
+  /** Wait for tracked in-flight background tasks up to `timeoutMs`, then dispose internal resources. */
+  const drainAndDispose = async (timeoutMs = 15_000) => {
+    beginDrain();
+    await drainInflight(Date.now() + timeoutMs);
+    dispose();
+  };
+
+  return { app, db, repo, adminEvents, mediaStore, adapters, replyCoordinator, replySigner, gatewayRouter, dispose, beginDrain, drainAndDispose };
 }
