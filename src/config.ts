@@ -1,3 +1,4 @@
+import { dirname, resolve } from "node:path";
 import { parseAccessConfig, type AccessConfig } from "./auth/access.js";
 
 export interface GatewayConfig {
@@ -8,8 +9,11 @@ export interface GatewayConfig {
   masterKey: string;
   mediaSigningKey: string;
   dbPath: string;
-  syncPollIntervalMs: number;
-  syncPollTimeoutMs: number;
+  mediaDir: string | null;
+  mediaTtlMs: number;
+  mediaMaxBytes: number;
+  workerTimeoutMs: number;
+  allowPrivateWorkerUrls: boolean;
   /** When set, /admin authenticates exclusively via Cloudflare Access (password login disabled). */
   access?: AccessConfig;
 }
@@ -36,6 +40,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
   if (!access && !adminSecret) {
     throw new Error("Missing required environment variable: ADMIN_SECRET (required unless Cloudflare Access mode is configured)");
   }
+  const dbPath = env.DB_PATH?.trim() || "./data/gateway.db";
+  const mediaDir = env.MEDIA_DIR?.trim()
+    ? env.MEDIA_DIR.trim()
+    : dbPath === ":memory:"
+      ? null
+      : resolve(dirname(dbPath), "media-cache");
+
   return {
     port: positiveInt(env.PORT, 8787),
     host: env.HOST?.trim() || "0.0.0.0",
@@ -43,9 +54,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     adminSecret,
     masterKey,
     mediaSigningKey: env.MEDIA_SIGNING_KEY?.trim() || masterKey,
-    dbPath: env.DB_PATH?.trim() || "./data/gateway.db",
-    syncPollIntervalMs: positiveInt(env.SYNC_POLL_INTERVAL_MS, 1500),
-    syncPollTimeoutMs: positiveInt(env.SYNC_POLL_TIMEOUT_MS, 45_000),
+    dbPath,
+    mediaDir,
+    mediaTtlMs: positiveInt(env.MEDIA_TTL_MS, 5 * 60 * 1000),
+    mediaMaxBytes: positiveInt(env.MEDIA_MAX_BYTES, 10 * 1024 * 1024),
+    workerTimeoutMs: positiveInt(env.WORKER_TIMEOUT_MS, 15_000),
+    allowPrivateWorkerUrls: env.ALLOW_PRIVATE_WORKER_URLS?.trim().toLowerCase() === "true",
     ...(access ? { access } : {}),
   };
 }

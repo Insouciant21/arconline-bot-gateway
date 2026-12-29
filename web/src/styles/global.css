@@ -541,6 +541,59 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   letter-spacing: .12em;
 }
 
+.check-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--ink);
+}
+.check-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.check-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  accent-color: var(--purple);
+}
+.secret-box {
+  display: grid;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-soft);
+}
+.secret-box code {
+  font-size: 11px;
+  word-break: break-all;
+}
+.tag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.tag-chip.accent {
+  border-color: rgba(92, 186, 211, .45);
+  background: rgba(92, 186, 211, .12);
+  color: var(--cyan-deep);
+}
+
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

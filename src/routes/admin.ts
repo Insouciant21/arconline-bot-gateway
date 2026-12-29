@@ -1,11 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { isIP } from "node:net";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono, type Context } from "hono";
-import { WorkersBridgeClient, WorkersBridgeError } from "../bridge/workers-client.js";
-import { constantTimeEqual } from "../crypto/aes.js";
+import type { AdapterRegistry } from "../adapters/registry.js";
 import {
   accessLoginUrl,
   accessLogoutUrl,
@@ -13,10 +11,26 @@ import {
   type AccessConfig,
   type JwksResolver,
 } from "../auth/access.js";
-import type { GatewayRepository, ImageMode } from "../db/repositories.js";
+import type { GatewayRouter } from "../core/router.js";
+import { isAllowedWorkerUrl, WorkerClient, WorkerClientError } from "../core/worker-client.js";
+import { constantTimeEqual } from "../crypto/aes.js";
+import {
+  sha256Hex,
+  toBotPublicView,
+  toWorkerPublicView,
+  type GatewayRepository,
+} from "../db/repositories.js";
+import {
+  normalizePrefix,
+  parseScenes,
+  VALID_INBOUND_MODES,
+  VALID_PLATFORMS,
+  validateManifest,
+  type InboundMode,
+  type Platform,
+} from "../protocol/types.js";
 
 const VALID_ID = /^[a-zA-Z0-9_-]{1,64}$/;
-const VALID_MODES = new Set<ImageMode>(["official", "custom", "text"]);
 const SESSION_COOKIE = "gw_admin_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_WINDOW_MS = 5 * 60 * 1000;
@@ -49,15 +63,14 @@ const MIME_TYPES: Record<string, string> = {
 
 interface AdminRoutesDeps {
   repo: GatewayRepository;
+  adapters: AdapterRegistry;
+  workerClient: WorkerClient;
+  gatewayRouter: GatewayRouter;
   adminSecret: string;
   publicBaseUrl: string | null;
-  bridge: WorkersBridgeClient;
+  allowPrivateWorkerUrls: boolean;
   access?: AccessConfig;
   accessJwks?: JwksResolver;
-}
-
-function sha256Hex(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 function resolveAdminUiDir(): string | null {
@@ -113,9 +126,6 @@ function hasValidOrigin(req: Request, publicBaseUrl: string | null): boolean {
   return origin === requestOrigin || (publicBaseUrl !== null && origin === new URL(publicBaseUrl).origin);
 }
 
-/**
- * Resolve trusted client IP from proxy headers without trusting spoofed leading XFF entries.
- */
 function resolveClientIp(req: Request): string {
   const realIp = req.headers.get("x-real-ip")?.trim();
   if (realIp) return realIp;
@@ -125,27 +135,6 @@ function resolveClientIp(req: Request): string {
     if (parts.length > 0) return parts[parts.length - 1];
   }
   return "unknown";
-}
-
-/**
- * Validate Workers instance baseUrl to prevent SSRF to localhost, private IPs, or Docker internal hosts.
- */
-function isAllowedInstanceUrl(rawUrl: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(rawUrl);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "https:") return false;
-  if (url.username || url.password) return false;
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host || !host.includes(".")) return false;
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
-    return false;
-  }
-  if (isIP(host) !== 0) return false;
-  return true;
 }
 
 export function createAdminRoutes(deps: AdminRoutesDeps) {
@@ -181,8 +170,6 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     });
   };
 
-  // Access mode: protect every /admin and /admin/* path (pages, static bundles, login/logout and API)
-  // with a verified Cloudflare Access JWT. Non-Access deployments keep ADMIN_SECRET / session cookie auth.
   const accessGuard = async (c: Context, next: () => Promise<void>) => {
     if (!deps.access) {
       await next();
@@ -194,7 +181,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       if (pathname === "/admin" || pathname === "/admin/") {
         const logoutUrl = accessLogoutUrl(c.req.raw, deps.publicBaseUrl);
         return new Response(
-          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无权访问 · ArcOnline Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">当前账号无权访问</h1><p style="color:#9aa3c7;line-height:1.6">你已通过 Cloudflare Access 登录，但当前邮箱不在网关允许列表中。</p><a href="${logoutUrl}" style="display:inline-block;margin-top:12px;padding:10px 18px;border-radius:8px;background:#7c6cff;color:#fff;text-decoration:none">退出并切换账号</a></main></body></html>`,
+          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无权访问 · Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">当前账号无权访问</h1><p style="color:#9aa3c7;line-height:1.6">你已通过 Cloudflare Access 登录，但当前邮箱不在网关允许列表中。</p><a href="${logoutUrl}" style="display:inline-block;margin-top:12px;padding:10px 18px;border-radius:8px;background:#7c6cff;color:#fff;text-decoration:none">退出并切换账号</a></main></body></html>`,
           { status: 403, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": ADMIN_CSP } },
         );
       }
@@ -207,7 +194,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       const pathname = new URL(c.req.url).pathname;
       if (pathname === "/admin" || pathname === "/admin/") {
         return new Response(
-          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>认证服务暂不可用 · ArcOnline Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">认证服务暂时不可用</h1><p style="color:#9aa3c7;line-height:1.6">无法连接 Cloudflare Access 公钥服务，请稍后刷新重试。</p></main></body></html>`,
+          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>认证服务暂不可用 · Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">认证服务暂时不可用</h1><p style="color:#9aa3c7;line-height:1.6">无法连接 Cloudflare Access 公钥服务，请稍后刷新重试。</p></main></body></html>`,
           { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": ADMIN_CSP } },
         );
       }
@@ -230,7 +217,6 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
         { status: 401, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
       );
     }
-    // Access uses ambient cookies too, so CSRF origin checks remain mandatory on mutations.
     if (c.req.method !== "GET" && c.req.method !== "HEAD" && !hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
       return c.json({ error: "Invalid origin" }, 403);
     }
@@ -337,7 +323,6 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
   const api = new Hono();
   api.use("*", async (c, next) => {
     if (deps.access) {
-      // Already verified by accessGuard (and CSRF-checked on non-GET/HEAD).
       await next();
       return;
     }
@@ -367,38 +352,70 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     authenticated: true,
     publicBaseUrl: deps.publicBaseUrl,
     authMode: deps.access ? "access" : "password",
+    platforms: deps.adapters.listPlatforms(),
   }));
+
+  // --- Bots (Agents) ---
 
   api.get("/bots", (c) => c.json({ bots: deps.repo.listBots() }));
 
   api.post("/bots", async (c) => {
-    let body: { id?: unknown; appId?: unknown; clientSecret?: unknown; enabled?: unknown };
+    let body: {
+      id?: unknown;
+      platform?: unknown;
+      label?: unknown;
+      credentials?: unknown;
+      enabled?: unknown;
+    };
     try { body = await c.req.json(); } catch { return c.json({ error: "Invalid JSON" }, 400); }
     const id = typeof body.id === "string" ? body.id.trim() : "";
-    const appId = typeof body.appId === "string" ? body.appId.trim() : "";
-    const clientSecret = typeof body.clientSecret === "string" ? body.clientSecret.trim() : "";
-    if (!VALID_ID.test(id) || !appId || !clientSecret) {
-      return c.json({ error: "Invalid id, appId or clientSecret" }, 400);
+    const platform = typeof body.platform === "string" ? body.platform.trim().toLowerCase() : "";
+    if (!VALID_ID.test(id) || !VALID_PLATFORMS.has(platform as Platform)) {
+      return c.json({ error: "Invalid bot id or unsupported platform" }, 400);
     }
+
+    const adapter = deps.adapters.get(platform as Platform);
+    let credentials;
+    try {
+      credentials = adapter.validateCredentials(body.credentials);
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : "Invalid credentials" }, 400);
+    }
+
     const saved = deps.repo.upsertBot({
       id,
-      appId,
-      clientSecret,
+      platform: platform as Platform,
+      label: typeof body.label === "string" ? body.label.trim() || null : null,
+      credentials,
       enabled: typeof body.enabled === "boolean" ? body.enabled : true,
     });
-    return c.json({ bot: { id: saved.id, appId: saved.appId, enabled: saved.enabled, createdAt: saved.createdAt } }, 201);
+    return c.json({ bot: toBotPublicView(saved) }, 201);
   });
 
   api.patch("/bots/:id", async (c) => {
-    let body: { appId?: unknown; clientSecret?: unknown; enabled?: unknown };
+    const existing = deps.repo.getBot(c.req.param("id"));
+    if (!existing) return c.json({ error: "Bot not found" }, 404);
+
+    let body: { label?: unknown; credentials?: unknown; enabled?: unknown };
     try { body = await c.req.json(); } catch { return c.json({ error: "Invalid JSON" }, 400); }
-    const updated = deps.repo.updateBot(c.req.param("id"), {
-      ...(typeof body.appId === "string" && body.appId.trim() ? { appId: body.appId.trim() } : {}),
-      ...(typeof body.clientSecret === "string" && body.clientSecret.trim() ? { clientSecret: body.clientSecret.trim() } : {}),
+
+    let credentials = existing.credentials;
+    if (body.credentials !== undefined) {
+      const adapter = deps.adapters.get(existing.platform);
+      try {
+        credentials = adapter.validateCredentials(body.credentials, existing.credentials);
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.message : "Invalid credentials" }, 400);
+      }
+    }
+
+    const updated = deps.repo.updateBot(existing.id, {
+      ...(body.label !== undefined ? { label: typeof body.label === "string" ? body.label.trim() || null : null } : {}),
+      ...(body.credentials !== undefined ? { credentials } : {}),
       ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
     });
     if (!updated) return c.json({ error: "Bot not found" }, 404);
-    return c.json({ bot: { id: updated.id, appId: updated.appId, enabled: updated.enabled, createdAt: updated.createdAt } });
+    return c.json({ bot: toBotPublicView(updated) });
   });
 
   api.delete("/bots/:id", (c) => {
@@ -406,147 +423,250 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     return removed ? c.json({ ok: true }) : c.json({ error: "Bot not found" }, 404);
   });
 
-  api.get("/instances", (c) => c.json({ instances: deps.repo.listInstances() }));
+  api.get("/bots/:id/routes", (c) => {
+    const bot = deps.repo.getBot(c.req.param("id"));
+    if (!bot) return c.json({ error: "Bot not found" }, 404);
+    return c.json(deps.gatewayRouter.getRoutingPreview(bot.id));
+  });
 
-  api.post("/instances", async (c) => {
+  api.post("/bots/:id/sync", async (c) => {
+    const bot = deps.repo.getBot(c.req.param("id"));
+    if (!bot) return c.json({ error: "Bot not found" }, 404);
+    const adapter = deps.adapters.get(bot.platform);
+    if (!adapter.syncPlatformConfig) {
+      return c.json({ error: `平台 ${bot.platform} 不支持远程 Webhook/菜单同步，请在对应开发者后台手动配置回调地址。` }, 400);
+    }
+    try {
+      const preview = deps.gatewayRouter.getRoutingPreview(bot.id);
+      const result = await adapter.syncPlatformConfig(bot, {
+        publicBaseUrl: deps.publicBaseUrl,
+        commands: preview.platformCommands,
+      });
+      return c.json({ ok: true, ...result });
+    } catch (error) {
+      return c.json({
+        ok: false,
+        error: error instanceof Error ? error.message : "平台配置同步失败",
+      }, 502);
+    }
+  });
+
+  // --- Workers (Providers) ---
+
+  api.get("/workers", (c) => c.json({ workers: deps.repo.listWorkers() }));
+
+  api.post("/workers", async (c) => {
     let body: {
-      baseUrl?: unknown;
-      bridgeSecret?: unknown;
-      imageMode?: unknown;
-      label?: unknown;
+      id?: unknown;
+      name?: unknown;
+      description?: unknown;
+      endpointUrl?: unknown;
+      signingSecret?: unknown;
+      manifest?: unknown;
       enabled?: unknown;
     };
     try { body = await c.req.json(); } catch { return c.json({ error: "Invalid JSON" }, 400); }
-    const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim().replace(/\/+$/, "") : "";
-    const bridgeSecret = typeof body.bridgeSecret === "string" ? body.bridgeSecret.trim() : "";
-    const imageMode = typeof body.imageMode === "string" ? body.imageMode : "official";
-    if (!isAllowedInstanceUrl(baseUrl) || !bridgeSecret || !VALID_MODES.has(imageMode as ImageMode)) {
-      return c.json({ error: "Invalid instance payload (requires public https:// baseUrl)" }, 400);
+    const id = typeof body.id === "string" ? body.id.trim() : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!VALID_ID.test(id) || !name) {
+      return c.json({ error: "Invalid worker id or name" }, 400);
+    }
+    if (deps.repo.getWorker(id)) {
+      return c.json({ error: `Worker "${id}" already exists` }, 409);
     }
 
-    let id = "";
-    let autoLabel: string | null = null;
-    try {
-      const profile = await deps.bridge.getProfile({
-        id: "pending",
-        baseUrl,
-        bridgeSecret,
-        imageMode: imageMode as ImageMode,
-        label: null,
-        enabled: true,
-        createdAt: "",
-      });
-      const resolved = profile.userCode?.trim() ?? "";
-      if (!VALID_ID.test(resolved)) {
-        return c.json({ error: "该实例尚未同步到有效的 Arcaea userCode，请先在面板同步一次。" }, 400);
+    let endpointUrl: string | null = null;
+    if (typeof body.endpointUrl === "string" && body.endpointUrl.trim()) {
+      const candidate = body.endpointUrl.trim();
+      if (!isAllowedWorkerUrl(candidate, deps.allowPrivateWorkerUrls)) {
+        return c.json({ error: "Invalid endpointUrl (requires public https:// URL)" }, 400);
       }
-      id = resolved;
-      autoLabel = profile.name?.trim() || null;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "无法读取实例 userCode";
-      return c.json({ error: `读取实例 userCode 失败：${message}` }, 400);
+      endpointUrl = candidate;
     }
 
-    const saved = deps.repo.upsertInstance({
+    let manifest = null;
+    if (body.manifest !== undefined && body.manifest !== null) {
+      manifest = validateManifest(body.manifest);
+      if (!manifest) return c.json({ error: "Invalid manifest payload" }, 400);
+    }
+
+    const created = deps.repo.createWorker({
       id,
-      baseUrl,
-      bridgeSecret,
-      imageMode: imageMode as ImageMode,
-      label: typeof body.label === "string" ? (body.label.trim() || autoLabel) : autoLabel,
+      name,
+      description: typeof body.description === "string" ? body.description.trim() || null : null,
+      endpointUrl,
+      signingSecret: typeof body.signingSecret === "string" && body.signingSecret.trim()
+        ? body.signingSecret.trim()
+        : undefined,
+      manifest,
       enabled: typeof body.enabled === "boolean" ? body.enabled : true,
     });
+
     return c.json({
-      instance: {
-        id: saved.id,
-        baseUrl: saved.baseUrl,
-        imageMode: saved.imageMode,
-        label: saved.label,
-        enabled: saved.enabled,
-        createdAt: saved.createdAt,
+      worker: toWorkerPublicView(created.worker),
+      credentials: {
+        apiToken: created.apiToken,
+        signingSecret: created.signingSecret,
       },
     }, 201);
   });
 
-  api.patch("/instances/:id", async (c) => {
+  api.patch("/workers/:id", async (c) => {
+    const existing = deps.repo.getWorker(c.req.param("id"));
+    if (!existing) return c.json({ error: "Worker not found" }, 404);
+
     let body: {
-      baseUrl?: unknown;
-      bridgeSecret?: unknown;
-      imageMode?: unknown;
-      label?: unknown;
+      name?: unknown;
+      description?: unknown;
+      endpointUrl?: unknown;
+      signingSecret?: unknown;
+      manifest?: unknown;
       enabled?: unknown;
     };
     try { body = await c.req.json(); } catch { return c.json({ error: "Invalid JSON" }, 400); }
-    if (body.imageMode !== undefined && (typeof body.imageMode !== "string" || !VALID_MODES.has(body.imageMode as ImageMode))) {
-      return c.json({ error: "Invalid imageMode" }, 400);
-    }
-    let nextBaseUrl: string | undefined;
-    if (body.baseUrl !== undefined) {
-      if (typeof body.baseUrl !== "string" || !isAllowedInstanceUrl(body.baseUrl.trim())) {
-        return c.json({ error: "Invalid baseUrl (requires public https:// URL)" }, 400);
+
+    let nextEndpoint: string | null | undefined;
+    if (body.endpointUrl !== undefined) {
+      if (body.endpointUrl === null || (typeof body.endpointUrl === "string" && !body.endpointUrl.trim())) {
+        nextEndpoint = null;
+      } else if (typeof body.endpointUrl === "string" && isAllowedWorkerUrl(body.endpointUrl.trim(), deps.allowPrivateWorkerUrls)) {
+        nextEndpoint = body.endpointUrl.trim();
+      } else {
+        return c.json({ error: "Invalid endpointUrl (requires public https:// URL)" }, 400);
       }
-      nextBaseUrl = body.baseUrl.trim().replace(/\/+$/, "");
     }
-    const updated = deps.repo.updateInstance(c.req.param("id"), {
-      ...(nextBaseUrl ? { baseUrl: nextBaseUrl } : {}),
-      ...(typeof body.bridgeSecret === "string" && body.bridgeSecret.trim() ? { bridgeSecret: body.bridgeSecret.trim() } : {}),
-      ...(typeof body.imageMode === "string" ? { imageMode: body.imageMode as ImageMode } : {}),
-      ...(body.label !== undefined ? { label: typeof body.label === "string" ? body.label.trim() || null : null } : {}),
+
+    let nextManifest = undefined;
+    if (body.manifest !== undefined) {
+      if (body.manifest === null) {
+        nextManifest = null;
+      } else {
+        const parsed = validateManifest(body.manifest);
+        if (!parsed) return c.json({ error: "Invalid manifest payload" }, 400);
+        nextManifest = parsed;
+      }
+    }
+
+    const updated = deps.repo.updateWorker(existing.id, {
+      ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+      ...(body.description !== undefined ? { description: typeof body.description === "string" ? body.description.trim() || null : null } : {}),
+      ...(nextEndpoint !== undefined ? { endpointUrl: nextEndpoint } : {}),
+      ...(typeof body.signingSecret === "string" && body.signingSecret.trim() ? { signingSecret: body.signingSecret.trim() } : {}),
+      ...(nextManifest !== undefined ? { manifest: nextManifest } : {}),
       ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
     });
-    if (!updated) return c.json({ error: "Instance not found" }, 404);
+    if (!updated) return c.json({ error: "Worker not found" }, 404);
+    return c.json({ worker: toWorkerPublicView(updated) });
+  });
+
+  api.post("/workers/:id/rotate-token", (c) => {
+    const rotated = deps.repo.rotateWorkerApiToken(c.req.param("id"));
+    if (!rotated) return c.json({ error: "Worker not found" }, 404);
     return c.json({
-      instance: {
-        id: updated.id,
-        baseUrl: updated.baseUrl,
-        imageMode: updated.imageMode,
-        label: updated.label,
-        enabled: updated.enabled,
-        createdAt: updated.createdAt,
-      },
+      worker: toWorkerPublicView(rotated.worker),
+      apiToken: rotated.apiToken,
     });
   });
 
-  api.post("/instances/:id/test", async (c) => {
-    const instance = deps.repo.getInstance(c.req.param("id"));
-    if (!instance) return c.json({ error: "Instance not found" }, 404);
+  api.post("/workers/:id/ping", async (c) => {
+    const worker = deps.repo.getWorker(c.req.param("id"));
+    if (!worker) return c.json({ error: "Worker not found" }, 404);
+    if (!worker.endpointUrl) {
+      return c.json({ ok: false, message: "该 Worker 未配置 endpointUrl（仅主动推送模式）。" }, 400);
+    }
     try {
-      const b50 = await deps.bridge.getB50(instance);
+      const result = await deps.workerClient.ping(worker);
+      const updated = result.manifest
+        ? deps.repo.updateWorker(worker.id, {
+            manifest: result.manifest,
+            ...(result.description && !worker.description ? { description: result.description } : {}),
+          })
+        : worker;
+      const cmdCount = result.manifest?.commands.length ?? 0;
       return c.json({
         ok: true,
-        status: 200,
-        message: `连接成功（玩家 ${b50.user.name || "未知"}，PTT ${b50.potential.toFixed(3)}，快照 ${b50.snapshotId}）`,
+        latencyMs: result.latencyMs,
+        message: `连接成功（${result.latencyMs}ms，同步到 ${cmdCount} 条指令）`,
+        worker: toWorkerPublicView(updated ?? worker),
       });
     } catch (error) {
-      if (error instanceof WorkersBridgeError && error.status === 404) {
-        return c.json({
-          ok: true,
-          status: 404,
-          message: "桥接鉴权通过，但该实例尚未同步过任何 B50 快照。",
-        });
-      }
       const message = error instanceof Error ? error.message : "连接失败";
       return c.json({
         ok: false,
-        status: error instanceof WorkersBridgeError ? error.status : 502,
+        status: error instanceof WorkerClientError ? error.status : 502,
         message,
       });
     }
   });
 
-  api.delete("/instances/:id", (c) => {
-    const removed = deps.repo.deleteInstance(c.req.param("id"));
-    return removed ? c.json({ ok: true }) : c.json({ error: "Instance not found" }, 404);
+  api.delete("/workers/:id", (c) => {
+    const removed = deps.repo.deleteWorker(c.req.param("id"));
+    return removed ? c.json({ ok: true }) : c.json({ error: "Worker not found" }, 404);
   });
 
-  api.get("/bindings", (c) => c.json({ bindings: deps.repo.listBindings() }));
+  // --- Grants (Bot <-> Worker Visibility & Routing Matrix) ---
 
-  api.delete("/bindings/:botId/:scene/:openid", (c) => {
-    const scene = c.req.param("scene");
-    if (scene !== "c2c") {
-      return c.json({ error: "Invalid scene" }, 400);
+  api.get("/grants", (c) => c.json({ grants: deps.repo.listGrants() }));
+
+  api.put("/grants/:botId/:workerId", async (c) => {
+    const botId = c.req.param("botId");
+    const workerId = c.req.param("workerId");
+    if (!deps.repo.getBot(botId)) return c.json({ error: "Bot not found" }, 404);
+    if (!deps.repo.getWorker(workerId)) return c.json({ error: "Worker not found" }, 404);
+
+    let body: {
+      enabled?: unknown;
+      inboundMode?: unknown;
+      commandPrefix?: unknown;
+      exposeAliases?: unknown;
+      allowedScenes?: unknown;
+      allowProactive?: unknown;
+      proactiveScenes?: unknown;
+      priority?: unknown;
+    };
+    try { body = await c.req.json(); } catch { return c.json({ error: "Invalid JSON" }, 400); }
+
+    const inboundMode = typeof body.inboundMode === "string" ? body.inboundMode : "commands";
+    if (!VALID_INBOUND_MODES.has(inboundMode as InboundMode)) {
+      return c.json({ error: "Invalid inboundMode" }, 400);
     }
-    const removed = deps.repo.deleteBinding(c.req.param("botId"), scene, c.req.param("openid"));
-    return removed ? c.json({ ok: true }) : c.json({ error: "Binding not found" }, 404);
+
+    let commandPrefix: string | null = null;
+    if (typeof body.commandPrefix === "string" && body.commandPrefix.trim()) {
+      commandPrefix = normalizePrefix(body.commandPrefix);
+      if (!commandPrefix) {
+        return c.json({ error: "Invalid commandPrefix (expected e.g. /arc)" }, 400);
+      }
+    }
+
+    const allowedScenes = parseScenes(body.allowedScenes, ["c2c"]);
+    if (allowedScenes.length === 0) {
+      return c.json({ error: "allowedScenes must include at least one of c2c, group" }, 400);
+    }
+    const proactiveScenes = parseScenes(body.proactiveScenes, ["c2c"]);
+    const priorityRaw = body.priority === undefined ? 100 : Number(body.priority);
+    if (!Number.isSafeInteger(priorityRaw) || priorityRaw < 0 || priorityRaw > 10000) {
+      return c.json({ error: "priority must be an integer between 0 and 10000" }, 400);
+    }
+
+    const grant = deps.repo.upsertGrant({
+      botId,
+      workerId,
+      enabled: typeof body.enabled === "boolean" ? body.enabled : true,
+      inboundMode: inboundMode as InboundMode,
+      commandPrefix,
+      exposeAliases: typeof body.exposeAliases === "boolean" ? body.exposeAliases : true,
+      allowedScenes,
+      allowProactive: typeof body.allowProactive === "boolean" ? body.allowProactive : false,
+      proactiveScenes: proactiveScenes.length > 0 ? proactiveScenes : ["c2c"],
+      priority: priorityRaw,
+    });
+    return c.json({ grant });
+  });
+
+  api.delete("/grants/:botId/:workerId", (c) => {
+    const removed = deps.repo.deleteGrant(c.req.param("botId"), c.req.param("workerId"));
+    return removed ? c.json({ ok: true }) : c.json({ error: "Grant not found" }, 404);
   });
 
   router.route("/admin", api);

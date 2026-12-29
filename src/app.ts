@@ -1,56 +1,101 @@
 import { Hono } from "hono";
 import type { DatabaseSync } from "node:sqlite";
-import { WorkersBridgeClient } from "./bridge/workers-client.js";
-import { CommandDispatcher } from "./commands/dispatcher.js";
-import type { GatewayConfig } from "./config.js";
+import { QqAdapter } from "./adapters/qq.js";
+import { AdapterRegistry } from "./adapters/registry.js";
+import { TelegramAdapter } from "./adapters/telegram.js";
 import type { JwksResolver } from "./auth/access.js";
+import type { GatewayConfig } from "./config.js";
+import { ReplyCoordinator } from "./core/reply-coordinator.js";
+import { GatewayRouter } from "./core/router.js";
+import { WorkerClient } from "./core/worker-client.js";
 import { openDatabase } from "./db/client.js";
 import { GatewayRepository } from "./db/repositories.js";
+import { MediaStore } from "./media/store.js";
+import { ReplyTokenSigner } from "./protocol/signing.js";
 import { QqApiClient } from "./qq/client.js";
 import { QqTokenManager } from "./qq/token.js";
-import { MediaProxySigner } from "./render/media-proxy.js";
 import { createAdminRoutes } from "./routes/admin.js";
 import { createMediaRoutes } from "./routes/media.js";
-import { createWebhookRoutes } from "./routes/webhook.js";
+import { createV1Routes } from "./routes/v1.js";
+import { createWebhookRoutes } from "./routes/webhooks.js";
 
 interface GatewayAppOptions {
   config: GatewayConfig;
   db?: DatabaseSync;
   fetchImpl?: typeof fetch;
-  sleep?: (ms: number) => Promise<void>;
   scheduleBackground?: (task: Promise<void>) => void;
+  nowSeconds?: () => number;
   accessJwks?: JwksResolver;
 }
 
 export function createGatewayApp(options: GatewayAppOptions) {
   const db = options.db ?? openDatabase(options.config.dbPath);
   const repo = new GatewayRepository(db, options.config.masterKey);
+  const mediaStore = new MediaStore({
+    signingKey: options.config.mediaSigningKey,
+    mediaDir: options.config.mediaDir,
+    ttlMs: options.config.mediaTtlMs,
+    maxBytes: options.config.mediaMaxBytes,
+  });
+
   const tokenManager = new QqTokenManager(options.fetchImpl);
-  const qq = new QqApiClient(tokenManager, options.fetchImpl);
-  const bridge = new WorkersBridgeClient(options.fetchImpl);
-  const mediaSigner = new MediaProxySigner(options.config.mediaSigningKey);
-  const dispatcher = new CommandDispatcher({
-    config: options.config,
+  const qqClient = new QqApiClient(tokenManager, options.fetchImpl);
+  const adapters = new AdapterRegistry();
+  adapters.register(new QqAdapter(qqClient));
+  adapters.register(new TelegramAdapter(options.fetchImpl));
+
+  const replySigner = new ReplyTokenSigner(options.config.mediaSigningKey);
+  const replyCoordinator = new ReplyCoordinator(adapters, mediaStore, options.config.publicBaseUrl);
+  const workerClient = new WorkerClient({
+    timeoutMs: options.config.workerTimeoutMs,
+    fetchImpl: options.fetchImpl,
+    nowSeconds: options.nowSeconds,
+  });
+  const gatewayRouter = new GatewayRouter({
     repo,
-    bridge,
-    qq,
-    mediaSigner,
-    sleep: options.sleep,
+    adapters,
+    mediaStore,
+    workerClient,
+    replyCoordinator,
+    replySigner,
+    publicBaseUrl: options.config.publicBaseUrl,
   });
 
   const app = new Hono();
   app.get("/", (c) => c.redirect("/admin"));
   app.get("/health", (c) => c.json({ ok: true, timestamp: new Date().toISOString() }));
-  app.route("/", createWebhookRoutes({ repo, dispatcher, scheduleBackground: options.scheduleBackground }));
-  app.route("/", createMediaRoutes({ repo, bridge, mediaSigner }));
+  app.route("/", createWebhookRoutes({
+    repo,
+    adapters,
+    router: gatewayRouter,
+    scheduleBackground: options.scheduleBackground,
+    nowSeconds: options.nowSeconds,
+  }));
+  app.route("/", createMediaRoutes({ mediaStore }));
+  app.route("/", createV1Routes({
+    repo,
+    adapters,
+    mediaStore,
+    replyCoordinator,
+    replySigner,
+    publicBaseUrl: options.config.publicBaseUrl,
+  }));
   app.route("/", createAdminRoutes({
     repo,
+    adapters,
+    workerClient,
+    gatewayRouter,
     adminSecret: options.config.adminSecret,
     publicBaseUrl: options.config.publicBaseUrl,
-    bridge,
+    allowPrivateWorkerUrls: options.config.allowPrivateWorkerUrls,
     ...(options.config.access ? { access: options.config.access } : {}),
     ...(options.accessJwks ? { accessJwks: options.accessJwks } : {}),
   }));
 
-  return { app, db, repo };
+  const dispose = () => {
+    replyCoordinator.dispose();
+    mediaStore.dispose();
+  };
+
+  return { app, db, repo, mediaStore, adapters, replySigner, gatewayRouter, dispose };
 }

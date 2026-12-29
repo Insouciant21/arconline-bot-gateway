@@ -1,0 +1,266 @@
+export type Platform = "qq" | "telegram";
+export type Scene = "c2c" | "group";
+export type InboundMode = "commands" | "default" | "exclusive" | "disabled";
+
+export const VALID_PLATFORMS = new Set<Platform>(["qq", "telegram"]);
+export const VALID_SCENES = new Set<Scene>(["c2c", "group"]);
+export const VALID_INBOUND_MODES = new Set<InboundMode>(["commands", "default", "exclusive", "disabled"]);
+
+export interface QqCredentials {
+  appId: string;
+  clientSecret: string;
+}
+
+export interface TelegramCredentials {
+  botToken: string;
+  webhookSecret: string;
+  botUsername?: string;
+}
+
+export type BotCredentials = QqCredentials | TelegramCredentials;
+
+export interface WorkerCommandSpec {
+  name: string;
+  aliases?: string[];
+  description?: string;
+  usage?: string;
+  scenes?: Scene[];
+}
+
+export interface WorkerManifest {
+  name?: string;
+  description?: string;
+  namespace?: string;
+  commands: WorkerCommandSpec[];
+}
+
+export interface OutboundTextMessage {
+  type: "text";
+  text: string;
+}
+
+export interface OutboundMediaMessage {
+  type: "media";
+  mediaType: "image" | "file";
+  media: { mediaId: string } | { url: string };
+  text?: string;
+  fallbackText?: string;
+  fileName?: string;
+}
+
+export type OutboundMessage = OutboundTextMessage | OutboundMediaMessage;
+
+export interface PendingNoticeSpec {
+  delayMs: number;
+  message: OutboundMessage;
+}
+
+export type WorkerEventResponse =
+  | { action: "ignore" }
+  | { action: "reply"; messages: OutboundMessage[] }
+  | { action: "defer"; pendingNotice?: PendingNoticeSpec };
+
+export interface CanonicalEventEnvelope {
+  version: 1;
+  deliveryId: string;
+  timestamp: string;
+  bot: {
+    id: string;
+    platform: Platform;
+  };
+  event: {
+    type: "message.created";
+    scene: Scene;
+    messageId: string;
+    sender: {
+      id: string;
+      name?: string;
+      username?: string;
+    };
+    conversation: {
+      id: string;
+    };
+    text: string;
+    command: {
+      name: string;
+      args: string[];
+      rawArgs: string;
+      matchedRoute: string;
+    } | null;
+    attachments: Array<{
+      type: string;
+      url?: string;
+      mimeType?: string;
+      fileName?: string;
+    }>;
+  };
+  reply: {
+    endpoint: string;
+    token: string;
+    expiresAt: string;
+    maxMessages: number;
+  };
+}
+
+export interface ReplyTokenPayload {
+  v: 1;
+  sessionId: string;
+  botId: string;
+  platform: Platform;
+  workerId: string;
+  scene: Scene;
+  conversationId: string;
+  senderId: string;
+  replyToMessageId: string;
+  exp: number;
+  maxMessages: number;
+}
+
+const VALID_CMD_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const VALID_ALIAS = /^\/?[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function normalizeCommandToken(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase().replace(/^\/+/, "");
+  return VALID_CMD_NAME.test(trimmed) ? trimmed : null;
+}
+
+export function normalizePrefix(raw: string | null | undefined): string | null {
+  if (raw == null) return null;
+  const trimmed = raw.trim().toLowerCase().replace(/^\/+/, "");
+  if (!trimmed) return null;
+  if (!VALID_CMD_NAME.test(trimmed)) return null;
+  return `/${trimmed}`;
+}
+
+export function parseScenes(raw: unknown, fallback: Scene[] = ["c2c"]): Scene[] {
+  if (!Array.isArray(raw)) return fallback;
+  const seen = new Set<Scene>();
+  for (const item of raw) {
+    if (typeof item === "string" && VALID_SCENES.has(item as Scene)) {
+      seen.add(item as Scene);
+    }
+  }
+  return seen.size > 0 ? [...seen] : [];
+}
+
+export function validateManifest(raw: unknown): WorkerManifest | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const commandsRaw = Array.isArray(obj.commands) ? obj.commands : [];
+  const commands: WorkerCommandSpec[] = [];
+  const seen = new Set<string>();
+
+  for (const item of commandsRaw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === "string" ? normalizeCommandToken(rec.name) : null;
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+
+    const aliases: string[] = [];
+    if (Array.isArray(rec.aliases)) {
+      const aliasSeen = new Set<string>();
+      for (const a of rec.aliases) {
+        if (typeof a !== "string") continue;
+        const t = a.trim().toLowerCase();
+        if (!VALID_ALIAS.test(t)) continue;
+        const normalized = t.startsWith("/") ? t : `/${t}`;
+        if (!aliasSeen.has(normalized)) {
+          aliasSeen.add(normalized);
+          aliases.push(normalized);
+        }
+      }
+    }
+
+    const scenes = Array.isArray(rec.scenes) ? parseScenes(rec.scenes, []) : undefined;
+    commands.push({
+      name,
+      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(typeof rec.description === "string" && rec.description.trim()
+        ? { description: rec.description.trim().slice(0, 200) }
+        : {}),
+      ...(typeof rec.usage === "string" && rec.usage.trim()
+        ? { usage: rec.usage.trim().slice(0, 120) }
+        : {}),
+      ...(scenes && scenes.length > 0 ? { scenes } : {}),
+    });
+  }
+
+  const namespace = typeof obj.namespace === "string" ? normalizeCommandToken(obj.namespace) ?? undefined : undefined;
+  return {
+    ...(typeof obj.name === "string" && obj.name.trim() ? { name: obj.name.trim().slice(0, 64) } : {}),
+    ...(typeof obj.description === "string" && obj.description.trim()
+      ? { description: obj.description.trim().slice(0, 240) }
+      : {}),
+    ...(namespace ? { namespace } : {}),
+    commands,
+  };
+}
+
+export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "text") {
+    if (typeof obj.text !== "string" || !obj.text.trim()) return null;
+    return { type: "text", text: obj.text };
+  }
+  if (obj.type === "media") {
+    const mediaType = obj.mediaType === "file" ? "file" : obj.mediaType === "image" ? "image" : null;
+    if (!mediaType) return null;
+    if (!obj.media || typeof obj.media !== "object") return null;
+    const mediaObj = obj.media as Record<string, unknown>;
+    let media: { mediaId: string } | { url: string } | null = null;
+    if (typeof mediaObj.mediaId === "string" && /^[a-zA-Z0-9_-]{8,128}$/.test(mediaObj.mediaId.trim())) {
+      media = { mediaId: mediaObj.mediaId.trim() };
+    } else if (typeof mediaObj.url === "string") {
+      try {
+        const parsed = new URL(mediaObj.url.trim());
+        if (parsed.protocol === "https:") {
+          media = { url: parsed.toString() };
+        }
+      } catch {
+        media = null;
+      }
+    }
+    if (!media) return null;
+    return {
+      type: "media",
+      mediaType,
+      media,
+      ...(typeof obj.text === "string" && obj.text.length > 0 ? { text: obj.text } : {}),
+      ...(typeof obj.fallbackText === "string" && obj.fallbackText.trim().length > 0 ? { fallbackText: obj.fallbackText } : {}),
+      ...(typeof obj.fileName === "string" && obj.fileName.trim().length > 0 ? { fileName: obj.fileName.trim().slice(0, 120) } : {}),
+    };
+  }
+  return null;
+}
+
+export function validateWorkerEventResponse(status: number, raw: unknown): WorkerEventResponse | null {
+  if (status === 204) return { action: "ignore" };
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.action === "ignore") return { action: "ignore" };
+  if (obj.action === "reply") {
+    if (!Array.isArray(obj.messages) || obj.messages.length === 0 || obj.messages.length > 5) return null;
+    const messages: OutboundMessage[] = [];
+    for (const item of obj.messages) {
+      const msg = validateOutboundMessage(item);
+      if (!msg) return null;
+      messages.push(msg);
+    }
+    return { action: "reply", messages };
+  }
+  if (obj.action === "defer") {
+    if (obj.pendingNotice === undefined || obj.pendingNotice === null) {
+      return { action: "defer" };
+    }
+    if (typeof obj.pendingNotice !== "object") return null;
+    const noticeObj = obj.pendingNotice as Record<string, unknown>;
+    const delayMsRaw = Number(noticeObj.delayMs);
+    const delayMs = Number.isFinite(delayMsRaw) ? Math.min(Math.max(Math.round(delayMsRaw), 250), 30_000) : 2500;
+    const message = validateOutboundMessage(noticeObj.message);
+    if (!message) return null;
+    return { action: "defer", pendingNotice: { delayMs, message } };
+  }
+  return null;
+}

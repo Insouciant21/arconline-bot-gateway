@@ -1,9 +1,9 @@
-name: arconline-qq-gateway
+name: bot-gateway
 
 services:
   gateway:
-    image: arconline-qq-gateway:local
-    container_name: arconline-qq-gateway
+    image: bot-gateway:local
+    container_name: bot-gateway
     build:
       context: .
       network: host
