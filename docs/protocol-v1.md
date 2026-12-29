@@ -235,7 +235,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - **Telegram / 其他平台**：统一按纯文本原样发送 `text`（**不设置 `parse_mode`，不会解析或转义 Markdown 标记**，因此 `**bold**` 会把星号原样展示给用户；希望渲染粗体/链接等样式请优先使用平台原生 HTML/Markdown 或在 Worker 侧按目标平台生成文本）。
 - `suggestPrompts`（可选，仅 QQ 单聊文本/Markdown 生效）：1~3 条自动建议回复文本，每条非空且不超过 20 个字（码点）。网关映射为官方 `suggest_prompt: [{ "text": "..." }]`；点击后用户端会直接发送该建议文本。注意网关入口会对所有出站消息做**统一格式校验**（格式非法在任何场景都返回 `400 INVALID_MESSAGE` / `INVALID_PAYLOAD`），格式合法但用于群聊、Telegram 或其他不支持的场景时会自动忽略、不下发。
 - `isWakeup`（可选，仅 QQ 单聊**主动消息**生效）：设为 `true` 时映射为官方互动召回消息 `is_wakeup: true`——用户主动与机器人对话后 30 天内分 4 个周期（当天、1~3 天、3~7 天、7~30 天）各可下发 1 条召回消息，不受普通主动消息开关限制。
-  - 仅限 `POST /v1/bots/:botId/messages` 主动推送且 `scene: "c2c"` 的 QQ Bot；其他平台或群场景传 `isWakeup: true` 返回 `400 INVALID_PAYLOAD`。
+  - 仅限 `POST /v1/bots/:botId/messages` 主动推送且 `scene: "c2c"` 的 QQ Bot；在该主动推送 API 中向其他平台或群场景传 `isWakeup: true` 会返回 `400 INVALID_PAYLOAD`（被动回复接口 `/v1/replies` 与 `pendingNotice` 中的 `isWakeup` 会被安全忽略，不会报错也不会下发）。
   - 被动回复（`msg_id` 存在）永远不会携带 `is_wakeup`（与官方 `msg_id`/`event_id` 互斥规则一致）；媒体上传失败的 `fallbackText` 降级消息也**不会**携带 `is_wakeup`，避免意外消耗 30 天召回配额。
   - 每个周期上限与触达资格由 QQ 平台判定，超出周期次数会返回平台明确错误（如 `40034122` 召回已达上限）。
 

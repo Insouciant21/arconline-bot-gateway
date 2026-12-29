@@ -319,7 +319,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
           deps.repo.saveOutboundIdempotency(
             worker.id,
             idempotencyKey,
-            { requestHash: sha256Hex(JSON.stringify({ op: "proactive", botId: bot.id, scene, targetId, message })), response: body, status: error.httpStatus } satisfies StoredIdempotencyRecord<unknown>,
+            { requestHash: sha256Hex(JSON.stringify({ op: "proactive", botId: bot.id, scene, targetId, threadId, message })), response: body, status: error.httpStatus } satisfies StoredIdempotencyRecord<unknown>,
           );
         }
         return platformErrorResponse(c, error);
