@@ -115,7 +115,9 @@ export function WorkersView({
       {workers.length === 0 ? (
         <div className="gw-empty-state">
           <M3eShape className="gw-empty-shape" name="8-leaf-clover">
-            <M3eIcon variant="rounded" name="dns" />
+            <span className="gw-shape-inner">
+              <M3eIcon variant="rounded" name="dns" />
+            </span>
           </M3eShape>
           <M3eHeading variant="title" size="large" emphasized>
             尚未注册任何 Worker 能力提供方
@@ -131,7 +133,9 @@ export function WorkersView({
       ) : filteredWorkers.length === 0 ? (
         <div className="gw-empty-state">
           <M3eShape className="gw-empty-shape" name="4-leaf-clover">
-            <M3eIcon variant="rounded" name="search" />
+            <span className="gw-shape-inner">
+              <M3eIcon variant="rounded" name="search" />
+            </span>
           </M3eShape>
           <M3eHeading variant="title" size="medium" emphasized>
             没有匹配的 Worker
@@ -164,11 +168,13 @@ export function WorkersView({
                 <div className="gw-entity-header">
                   <div className="gw-entity-title-row">
                     <M3eShape className="gw-entity-avatar worker" name="8-leaf-clover">
-                      <M3eIcon
-                        variant="rounded"
-                        name={worker.endpointUrl ? "dns" : "notifications_active"}
-                        filled
-                      />
+                      <span className="gw-shape-inner">
+                        <M3eIcon
+                          variant="rounded"
+                          name={worker.endpointUrl ? "dns" : "notifications_active"}
+                          filled
+                        />
+                      </span>
                     </M3eShape>
                     <div className="gw-entity-names">
                       <span className="gw-entity-name">{worker.name}</span>
@@ -248,7 +254,7 @@ export function WorkersView({
                   ) : null}
 
                   {worker.manifest?.commands.length ? (
-                    <M3eExpansionPanel>
+                    <M3eExpansionPanel className="gw-manifest-panel">
                       <span slot="header" style={{ fontSize: 13, fontWeight: 600 }}>
                         Manifest 指令详情（{worker.manifest.commands.length}）
                       </span>

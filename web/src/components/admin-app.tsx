@@ -160,8 +160,8 @@ export function AdminApp() {
   const loadDashboard = React.useCallback(async () => {
     setRefreshing(true);
     try {
-      const [sess, botsRes, workersRes, grantsRes] = await Promise.all([
-        apiFetch<SessionInfo>("/admin/session"),
+      const sess = await apiFetch<SessionInfo>("/admin/session");
+      const [botsRes, workersRes, grantsRes] = await Promise.all([
         apiFetch<{ bots: BotItem[] }>("/admin/bots"),
         apiFetch<{ workers: WorkerItem[] }>("/admin/workers"),
         apiFetch<{ grants: GrantItem[] }>("/admin/grants"),
@@ -885,6 +885,7 @@ export function AdminApp() {
                   label="Bot Username（可选）"
                   placeholder="my_bot"
                   hintText="群聊场景自动去除 /cmd@botUsername 后缀并忽略发往其他机器人的指令"
+                  hideSubscript="never"
                   value={tgUsername}
                   onInput={(e) => setTgUsername((e.currentTarget as unknown as { value: string }).value)}
                 />
@@ -1102,6 +1103,7 @@ export function AdminApp() {
                 label="命令前缀覆盖（可选）"
                 placeholder="/arc"
                 hintText="留空则沿用 Worker Manifest 的 namespace"
+                hideSubscript="never"
                 value={grantPrefix}
                 onInput={(e) => setGrantPrefix((e.currentTarget as unknown as { value: string }).value)}
               />
@@ -1109,6 +1111,7 @@ export function AdminApp() {
               <M3eNumberField
                 label="优先级（0–10000，越小越优先）"
                 hintText="任意整数，留空默认 100"
+                hideSubscript="never"
                 min={0}
                 max={10000}
                 step={1}

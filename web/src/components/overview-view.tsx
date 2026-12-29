@@ -51,9 +51,11 @@ export function OverviewView({
       <section className="gw-bento-kpi" aria-label="核心指标">
         <button type="button" className="gw-kpi-card" onClick={() => onSelectTab("bots")}>
           <div className="gw-kpi-head">
-            <span className="gw-kpi-label">BOTS · 平台入口</span>
+            <span className="gw-kpi-label">BOTS · 入口</span>
             <M3eShape className="gw-kpi-shape primary" name="4-leaf-clover">
-              <M3eIcon variant="rounded" name="smart_toy" filled />
+              <span className="gw-shape-inner">
+                <M3eIcon variant="rounded" name="smart_toy" filled />
+              </span>
             </M3eShape>
           </div>
           <div className="gw-kpi-value">{bots.length}</div>
@@ -66,9 +68,11 @@ export function OverviewView({
 
         <button type="button" className="gw-kpi-card" onClick={() => onSelectTab("workers")}>
           <div className="gw-kpi-head">
-            <span className="gw-kpi-label">WORKERS · 能力提供方</span>
+            <span className="gw-kpi-label">WORKERS · 节点</span>
             <M3eShape className="gw-kpi-shape secondary" name="9-sided-cookie">
-              <M3eIcon variant="rounded" name="dns" filled />
+              <span className="gw-shape-inner">
+                <M3eIcon variant="rounded" name="dns" filled />
+              </span>
             </M3eShape>
           </div>
           <div className="gw-kpi-value">{workers.length}</div>
@@ -81,9 +85,11 @@ export function OverviewView({
 
         <button type="button" className="gw-kpi-card" onClick={() => onSelectTab("grants")}>
           <div className="gw-kpi-head">
-            <span className="gw-kpi-label">VISIBILITY · 路由连线</span>
+            <span className="gw-kpi-label">VISIBILITY · 连线</span>
             <M3eShape className="gw-kpi-shape tertiary" name="soft-burst">
-              <M3eIcon variant="rounded" name="hub" filled />
+              <span className="gw-shape-inner">
+                <M3eIcon variant="rounded" name="hub" filled />
+              </span>
             </M3eShape>
           </div>
           <div className="gw-kpi-value">{grants.length}</div>
@@ -102,12 +108,14 @@ export function OverviewView({
           }}
         >
           <div className="gw-kpi-head">
-            <span className="gw-kpi-label">PUBLIC ORIGIN · 公网源站</span>
+            <span className="gw-kpi-label">PUBLIC ORIGIN</span>
             <M3eShape className="gw-kpi-shape surface" name="arch">
-              <M3eIcon variant="rounded" name="public" />
+              <span className="gw-shape-inner">
+                <M3eIcon variant="rounded" name="public" />
+              </span>
             </M3eShape>
           </div>
-          <div className="gw-kpi-value origin">
+          <div className="gw-kpi-value origin" title={publicBaseUrl ?? undefined}>
             {publicBaseUrl || "未配置 PUBLIC_BASE_URL"}
           </div>
           <div className="gw-kpi-meta">
@@ -163,7 +171,9 @@ export function OverviewView({
             ) : (
               <div className="gw-empty-state" style={{ padding: "36px 20px" }}>
                 <M3eShape className="gw-empty-shape" name="soft-burst">
-                  <M3eIcon variant="rounded" name="hub" />
+                  <span className="gw-shape-inner">
+                    <M3eIcon variant="rounded" name="hub" />
+                  </span>
                 </M3eShape>
                 <M3eHeading variant="title" size="medium" emphasized>
                   拓扑画布准备就绪

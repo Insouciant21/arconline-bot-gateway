@@ -18,7 +18,7 @@ export const THEME_STORAGE_KEY = "gw_m3e_theme_v1";
 export const DEFAULT_THEME: ThemeSettings = {
   color: "#5B52D6",
   scheme: "auto",
-  variant: "expressive",
+  variant: "tonal-spot",
 };
 
 export const SEED_PRESETS: readonly SeedPreset[] = [
@@ -31,9 +31,9 @@ export const SEED_PRESETS: readonly SeedPreset[] = [
 ];
 
 export const VARIANT_OPTIONS: ReadonlyArray<{ value: ThemeVariant; label: string; hint: string }> = [
-  { value: "expressive", label: "Expressive", hint: "鲜活跳色 · MD3e 默认" },
-  { value: "tonal-spot", label: "Tonal Spot", hint: "柔和协调 · 经典 M3" },
-  { value: "vibrant", label: "Vibrant", hint: "高饱和对比" },
+  { value: "tonal-spot", label: "Tonal Spot", hint: "协调柔和 · 推荐默认" },
+  { value: "expressive", label: "Expressive", hint: "撞色鲜活 · 补色强调" },
+  { value: "vibrant", label: "Vibrant", hint: "高饱和活力" },
   { value: "fidelity", label: "Fidelity", hint: "忠实还原种子色" },
 ];
 
