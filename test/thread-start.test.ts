@@ -426,4 +426,60 @@ describe("Telegram forum topic and /start deep links", () => {
       h.db.close();
     }
   });
+
+  it("replaying cached proactive unknown-delivery failure with threadId matches fingerprint (no 409)", async () => {
+    const h = makeHarness();
+    try {
+      // Override fetch to fail Telegram 502 (unknown delivery) once
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "tg", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: SECRET } }),
+      });
+      // Create dedicated harness with failing TG fetch
+      const h2 = createGatewayApp({
+        config: testConfig(),
+        fetchImpl: (async () => new Response("Bad Gateway", { status: 502 })) as typeof fetch,
+      });
+      try {
+        await h2.app.request("http://localhost/admin/bots", {
+          method: "POST",
+          headers: ADMIN_AUTH,
+          body: JSON.stringify({ id: "tg", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: SECRET } }),
+        });
+        const wRes = await h2.app.request("http://localhost/admin/workers", {
+          method: "POST",
+          headers: ADMIN_AUTH,
+          body: JSON.stringify({ id: "p", name: "p" }),
+        });
+        const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+        h2.repo.upsertGrant({ botId: "tg", workerId: "p", allowProactive: true, proactiveScenes: ["group"] });
+
+        const push = (body: Record<string, unknown>, key: string) => h2.app.request("http://localhost/v1/bots/tg/messages", {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": key },
+          body: JSON.stringify(body),
+        });
+
+        // 1. With threadId -> first fails 502 cached, same-key replay must return 502 DELIVERY_UNKNOWN (not 409)
+        const b1 = { scene: "group", targetId: "-100", threadId: 42, message: { type: "text", text: "hi" } };
+        const r1 = await push(b1, "topic-502-key");
+        expect(r1.status).toBe(502);
+        const r2 = await push(b1, "topic-502-key");
+        expect(r2.status).toBe(502);
+        expect((await r2.json() as { code: string }).code).toBe("DELIVERY_UNKNOWN");
+
+        // 2. Without threadId -> unchanged compatibility (no threadId field in fingerprint vs undefined both serialize identically)
+        const b2 = { scene: "group", targetId: "-100", message: { type: "text", text: "hi" } };
+        expect((await push(b2, "plain-502-key")).status).toBe(502);
+        expect((await push(b2, "plain-502-key")).status).toBe(502);
+      } finally {
+        h2.dispose();
+        h2.db.close();
+      }
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
 });
