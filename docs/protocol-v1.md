@@ -141,13 +141,17 @@ Worker 返回 `HTTP 200` 合法 JSON：
       "rawArgs": "text",
       "matchedRoute": "/report"
     },
-    "attachments": []
+    "attachments": [
+      { "type": "image", "url": "https://...", "mimeType": "image/jpeg", "size": 1024, "width": 800, "height": 600 }
+    ],
+    "mentions": [{ "id": "member_openid_xxx", "name": "张三", "isBot": false }],
+    "replyTo": { "refMsgIdx": "REFIDX_xxx", "msgIdx": "REFIDX_yyy" }
   },
   "reply": {
     "endpoint": "https://bot.example.com/v1/replies",
     "token": "rpl_eyJ...",
     "expiresAt": "2026-12-29T08:20:00.000Z",
-    "maxMessages": 5
+    "maxMessages": 4
   }
 }
 ```
@@ -161,7 +165,10 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - 命中前缀（如 `/demo report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/demo"`；
   - 命中别名（如 `/report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/report"`；
   - 命中 `default` / `exclusive` 兜底且非 `/` 开头文本时：`command = null`（Worker 直接读 `event.text`）。
-- `reply.maxMessages`：当前平台单条消息允许的被动回复条数上限（QQ 为 `5`，Telegram 为 `20`）。
+- `reply.maxMessages`：当前平台与场景单条消息允许的被动回复条数上限（QQ 单聊为 `4`、QQ 群聊默认 `5`、Telegram 网关额度为 `20`）。注意 `pendingNotice` 若实际发出也会占用其中一个名额（例如 QQ 单聊先发了「正在处理」，后续正式回复最多还能发 3 条）。
+- `event.text`：QQ 单聊取平台正文；QQ 群聊已剥离机器人自身的 `@` 前缀，**正文中用户 `@` 的其他成员（如 `<@member_openid>`）会保留**。
+- `mentions`（可选）：消息中明确 `@` 的其他用户列表（QQ 群聊场景由平台 `mentions` 提供，已排除机器人自身）。
+- `replyTo`（可选）：QQ 消息上下文索引（`refMsgIdx` 为被引用消息索引，`msgIdx` 为当前消息索引；网关只透传这两个索引字段，绝不透传 `message_scene.ext` 中的 `auth_token`）。
 
 ### 3.3 Worker 的三种合法响应
 

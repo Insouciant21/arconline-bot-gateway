@@ -92,7 +92,19 @@ export interface CanonicalEventEnvelope {
       url?: string;
       mimeType?: string;
       fileName?: string;
+      size?: number;
+      width?: number;
+      height?: number;
     }>;
+    mentions?: Array<{
+      id: string;
+      name?: string;
+      isBot?: boolean;
+    }>;
+    replyTo?: {
+      refMsgIdx?: string;
+      msgIdx?: string;
+    };
   };
   reply: {
     endpoint: string;
