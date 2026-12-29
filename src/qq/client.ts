@@ -1,4 +1,5 @@
 import { PlatformApiError } from "../adapters/errors.js";
+import { pickAllowedExtra } from "../adapters/extrabody.js";
 import type { QqCredentials, Scene } from "../protocol/types.js";
 import type { QqTokenManager } from "./token.js";
 
@@ -10,11 +11,16 @@ const SERVER_ERROR_MAX = 59_999_999;
 const MAX_SERVER_ERROR_RETRIES = 2;
 
 export interface QqUploadFileOptions {
-  fileType: 1 | 4;
+  fileType: 1 | 2 | 3 | 4;
   url?: string;
   fileData?: string;
   fileName?: string;
 }
+
+const QQ_RESERVED_BODY_KEYS = new Set([
+  "msg_type", "content", "markdown", "media", "msg_id", "msg_seq", "event_id", "is_wakeup", "srv_send_msg", "suggest_prompt",
+  "url", "file_data", "file_info", "file_type",
+]);
 
 export interface QqSendMessageOptions {
   msgType: 0 | 2 | 7;
@@ -25,6 +31,7 @@ export interface QqSendMessageOptions {
   media?: { file_info: string };
   msgId?: string;
   msgSeq?: number;
+  extraBody?: Record<string, unknown>;
 }
 
 interface QqErrorBody {
@@ -65,7 +72,7 @@ export class QqApiClient {
       : `/v2/users/${encodeURIComponent(targetId)}/files`;
     // QQ requires `file_name` for binary (`file_data`) uploads; supply a deterministic
     // default derived from file_type so fallback uploads never omit it.
-    const defaultFileName = options.fileType === 1 ? "image.png" : "file.bin";
+    const defaultFileName = options.fileType === 1 ? "image.png" : options.fileType === 2 ? "video.mp4" : options.fileType === 3 ? "voice.silk" : "file.bin";
     const resolvedFileName = options.fileName?.trim() || (options.fileData ? defaultFileName : undefined);
     const payload = await this.request<{ file_info?: string } & QqErrorBody>(creds, path, {
       file_type: options.fileType,
@@ -98,7 +105,9 @@ export class QqApiClient {
       : `/v2/users/${encodeURIComponent(targetId)}/messages`;
     // Official contract: when `markdown` is provided, `content` must be omitted (never send both).
     // `is_wakeup` (interaction recall) is an active message mutually exclusive with `msg_id` / `event_id` / `msg_seq`.
+    const extra = pickAllowedExtra(options.extraBody, QQ_RESERVED_BODY_KEYS);
     const payload = await this.request<QqErrorBody>(creds, path, {
+      ...extra,
       msg_type: options.msgType,
       ...(options.msgType === 2 && options.markdown
         ? { markdown: options.markdown }

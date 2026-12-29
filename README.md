@@ -102,7 +102,8 @@ docker compose up -d --build
 | `DB_PATH` | 否 | `./data/gateway.db` | SQLite 数据库文件路径（测试可传 `:memory:`） |
 | `MEDIA_DIR` | 否 | `<dirname(DB_PATH)>/media-cache` | 临时媒体缓存目录 |
 | `MEDIA_TTL_MS` | 否 | `300000`（5 分钟） | `/v1/media` 上传媒体的过期时间（毫秒） |
-| `MEDIA_MAX_BYTES` | 否 | `10485760`（10 MiB） | 单次媒体上传体积上限（字节） |
+| `MEDIA_MAX_BYTES` | 否 | `52428800`（50 MiB） | 单次媒体上传体积上限（字节），支持视频/音频等媒体 |
+| `MEDIA_MAX_TOTAL_BYTES` | 否 | `536870912`（512 MiB） | 临时媒体总缓存池上限（字节），满时按最旧优先淘汰 |
 | `WORKER_TIMEOUT_MS` | 否 | `15000`（15 秒） | 网关请求 Worker `ping` / `event` 的超时时间（毫秒） |
 | `ALLOW_PRIVATE_WORKER_URLS` | 否 | `false` | 默认仅允许公网 `https://` Worker URL 防 SSRF；设为 `true` 时允许内网 / `http://` Worker |
 

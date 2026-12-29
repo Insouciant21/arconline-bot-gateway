@@ -1,6 +1,7 @@
 import { constantTimeEqual } from "../crypto/aes.js";
 import type { BotRecord } from "../db/repositories.js";
 import { PlatformApiError } from "./errors.js";
+import { pickAllowedExtra } from "./extrabody.js";
 import type { BotCredentials, OutboundMediaMessage, OutboundMessage, TelegramCredentials } from "../protocol/types.js";
 import type {
   AdapterSendContext,
@@ -15,6 +16,25 @@ import type {
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const TELEGRAM_TIMEOUT_MS = 30_000;
 const TELEGRAM_CAPTION_LIMIT = 1024;
+
+const TG_TEXT_RESERVED_KEYS = new Set([
+  "chat_id", "text", "message_thread_id", "reply_parameters",
+  "business_connection_id", "direct_messages_topic_id",
+]);
+
+const TG_MEDIA_RESERVED_KEYS = new Set([
+  "chat_id", "photo", "video", "voice", "document", "caption", "message_thread_id", "reply_parameters",
+  "business_connection_id", "direct_messages_topic_id",
+]);
+
+function mediaMethodAndField(mediaType: OutboundMediaMessage["mediaType"]): { method: string; field: string } {
+  switch (mediaType) {
+    case "image": return { method: "sendPhoto", field: "photo" };
+    case "video": return { method: "sendVideo", field: "video" };
+    case "voice": return { method: "sendVoice", field: "voice" };
+    default: return { method: "sendDocument", field: "document" };
+  }
+}
 const VALID_TG_WEBHOOK_SECRET = /^[A-Za-z0-9_-]{8,256}$/;
 
 interface TelegramUser {
@@ -142,6 +162,10 @@ function extensionForMime(mime: string): string {
     case "image/webp": return "webp";
     case "image/gif": return "gif";
     case "application/pdf": return "pdf";
+    case "video/mp4": return "mp4";
+    case "audio/mpeg": return "mp3";
+    case "audio/ogg": return "ogg";
+    case "audio/opus": return "opus";
     default: return "bin";
   }
 }
@@ -302,7 +326,7 @@ export class TelegramAdapter implements ChannelAdapter {
   ): Promise<AdapterSendResult> {
     const creds = bot.credentials as TelegramCredentials;
     if (message.type === "text") {
-      const sent = await this.sendText(creds, target, message.text);
+      const sent = await this.sendText(creds, target, message.text, message.extraBody);
       return { messageId: sent };
     }
 
@@ -427,11 +451,18 @@ export class TelegramAdapter implements ChannelAdapter {
     };
   }
 
-  private async sendText(creds: TelegramCredentials, target: DeliveryTarget, text: string): Promise<string | undefined> {
+  private async sendText(
+    creds: TelegramCredentials,
+    target: DeliveryTarget,
+    text: string,
+    extraBody?: Record<string, unknown>,
+  ): Promise<string | undefined> {
     const replyId = target.replyToMessageId && /^\d+$/.test(target.replyToMessageId)
       ? Number(target.replyToMessageId)
       : undefined;
+    const extra = pickAllowedExtra(extraBody, TG_TEXT_RESERVED_KEYS);
     const result = await this.callJson<{ message_id?: number }>(creds.botToken, "sendMessage", {
+      ...extra,
       chat_id: target.conversationId,
       ...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
       text,
@@ -448,8 +479,8 @@ export class TelegramAdapter implements ChannelAdapter {
     message: OutboundMediaMessage,
     ctx: AdapterSendContext,
   ): Promise<{ messageId?: string; partial?: boolean }> {
-    const method = message.mediaType === "file" ? "sendDocument" : "sendPhoto";
-    const field = message.mediaType === "file" ? "document" : "photo";
+    const { method, field } = mediaMethodAndField(message.mediaType);
+    const extra = pickAllowedExtra(message.extraBody, TG_MEDIA_RESERVED_KEYS);
     const caption = message.text && message.text.length <= TELEGRAM_CAPTION_LIMIT ? message.text : undefined;
     const overflowText = message.text && message.text.length > TELEGRAM_CAPTION_LIMIT ? message.text : undefined;
     const replyId = target.replyToMessageId && /^\d+$/.test(target.replyToMessageId)
@@ -460,6 +491,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
     if ("url" in message.media) {
       const res = await this.callJson<{ message_id?: number }>(creds.botToken, method, {
+        ...extra,
         chat_id: target.conversationId,
         ...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
         [field]: message.media.url,
@@ -477,6 +509,11 @@ export class TelegramAdapter implements ChannelAdapter {
         throw new Error("Media not found or expired");
       }
       const form = new FormData();
+      // Serialize extraBody into multipart fields: objects/arrays as JSON strings, primitives as strings.
+      for (const [k, v] of Object.entries(extra)) {
+        if (v === undefined || v === null) continue;
+        form.set(k, typeof v === "object" ? JSON.stringify(v) : String(v));
+      }
       form.set("chat_id", target.conversationId);
       if (target.threadId !== undefined) form.set("message_thread_id", String(target.threadId));
       if (caption) form.set("caption", caption);

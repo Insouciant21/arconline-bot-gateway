@@ -230,6 +230,10 @@ Worker 返回 `HTTP 200` 合法 JSON：
 ```
 
 - `text`：必填，不能为空白。
+- `extraBody`（可选，纯对象，JSON ≤32 KiB）：**平台原生字段透传**。网关会把它浅合并进发往平台的发消息请求体，用于传递网关尚未内置建模的平台原生参数：
+  - **QQ**（合入 `/messages` JSON）：例如 `keyboard`（内嵌键盘模板或自定义布局）、`message_reference`（引用展示 `{ "message_id": "REFIDX_..." }`）等。
+  - **Telegram**（合入方法参数 JSON 或 multipart）：例如 `parse_mode`（`"HTML"` / `"MarkdownV2"`）、`entities`、`reply_markup`（`inline_keyboard` / `keyboard` 内联或回复键盘，**无需网关额外支持即可直接使用 TG 原生按钮，回调需自行处理或后续接入 `callback_query`**）、`link_preview_options`、`disable_notification`、`protect_content` 等。
+  - **安全边界（网关保留字段不可被覆盖）**：为保护配额、去重和防越权，网关强制忽略/覆盖 `extraBody` 中的路由与载荷字段——QQ 忽略 `msg_type`/`content`/`markdown`/`media`/`msg_id`/`msg_seq`/`event_id`/`is_wakeup`/`suggest_prompt`；TG 忽略 `chat_id`/`text`/`caption`/`photo`/`video`/`voice`/`document`/`message_thread_id`/`reply_parameters` 等。当出站本身就是被动回复（带 `replyToMessageId`/`msg_id`）时始终按当前消息回复。
 - `format`：可选，`"plain"`（默认）或 `"markdown"`。
   - **QQ**（群聊与单聊均支持原生 Markdown，无需模板 ID）：`"markdown"` 时以 `msg_type: 2` + `markdown: { content: text }` 发送（官方规定传 `markdown` 时 `content` 留空，网关会自动处理）；`"plain"` 或省略时以 `msg_type: 0` 纯文本发送。Markdown 语法与内容安全仍由 QQ 平台审核，语法非法或含不支持链接会被平台明确拒绝。
   - **Telegram / 其他平台**：统一按纯文本原样发送 `text`（**不设置 `parse_mode`，不会解析或转义 Markdown 标记**，因此 `**bold**` 会把星号原样展示给用户；希望渲染粗体/链接等样式请优先使用平台原生 HTML/Markdown 或在 Worker 侧按目标平台生成文本）。
@@ -247,12 +251,19 @@ Worker 返回 `HTTP 200` 合法 JSON：
   "mediaType": "image",
   "media": { "mediaId": "med_0123456789abcdef0123456789abcdef" },
   "text": "可选附带说明文字",
-  "fallbackText": "可选降级纯文本。QQ：仅媒体上传本身失败（尚未发送任何消息）时降级发送，发媒体消息本身返回超时/5xx/限流/202审核中等错误时绝不追加；Telegram：平台明确 4xx 拒绝媒体参数（非 403 封禁、非 429 限流、非超时/5xx）时降级发送",
+  "fallbackText": "可选降级纯文本（不带 extraBody）。QQ：仅媒体上传本身失败（尚未发送任何消息）时降级发送，发媒体消息本身返回超时/5xx/限流/202审核中等错误时绝不追加；Telegram：平台明确 4xx 拒绝媒体参数（如语音编码不受支持）且非 403/429/超时/5xx 时降级发送",
   "fileName": "可选文件名（如 report.png）"
 }
 ```
 
-- `mediaType`：`"image"` 或 `"file"`。
+- `mediaType`：`"image"`、`"video"`、`"voice"` 或 `"file"`（四选一；映射规则见下）。
+  - **Telegram**：`image` → `sendPhoto`（字段 `photo`）；`video` → `sendVideo`（字段 `video`，可经 `extraBody` 传 `duration`/`width`/`height`/`supports_streaming`）。**官方大小限制**：用 `mediaId` 上传走 `multipart/form-data` 时图片最大 10MB、视频/文件最大 50MB；用 `media.url` 让 Telegram 服务器拉取 URL 时图片最大 5MB、视频/文件最大 20MB（超过请用 `mediaId` 上传）；`voice` → `sendVoice`（字段 `voice`，需 opus/ogg、mp3 或 m4a 音频，可经 `extraBody` 传 `duration`）；`file` → `sendDocument`（字段 `document`）。`text` ≤1024 字符作为 `caption`（可用 `extraBody.caption_entities` 传格式化实体），超长拆成后续文本。`extraBody` 在 URL 模式下合入 JSON，在 `mediaId` 上传模式下合入 `multipart/form-data`（对象/数组自动 `JSON.stringify`，布尔/数字转字符串）。
+  - **QQ**：官方富媒体统一流程（先 `/files` 上传拿 `file_info`（`srv_send_msg=false`），再 `/messages` 以 `msg_type=7` + `media: { file_info }` 发送）：
+    - `image` → `file_type: 1`（支持 png/jpg/gif/webp/bmp，直接展示图片，平台软限 20MB）；
+    - `video` → `file_type: 2`（支持 mp4，显示视频封面可播放，平台软限 30MB）；
+    - `voice` → `file_type: 3`（支持 silk/mp3/wav/ogg，显示为语音条，平台软限 20MB）；
+    - `file` → `file_type: 4`（任意文件卡片，200MB）。
+    - `extraBody` 合入发消息 `/messages` 请求体（例如 `keyboard`、`message_reference`）。**注意 QQ 上传大小限制**：网关 `/files` 走 URL 拉取（配置 `PUBLIC_BASE_URL` 时自动签发短链，或 Worker 直接传 `media.url` 公网 https 直链）或 ≤5MB `file_data` base64 上传；未实现 QQ 分片上传（`upload_prepare`/`upload_part_finish`）。超过 5MB 的文件务必确保 `PUBLIC_BASE_URL` 可达或提供公网 `media.url`（QQ 平台拉取超限会返回 `850031`，不会重复发送消息）。
 - `media` 二选一：
   - `{ "mediaId": "med_..." }`：先通过 `POST /v1/media` 上传后返回的临时媒体 ID（推荐，无需暴露公网图床）；
   - `{ "url": "https://..." }`：公网 `https://` 直链。
@@ -291,9 +302,9 @@ Worker 返回 `HTTP 200` 合法 JSON：
 将原始二进制流直接作为 HTTP Body 发送：
 
 - **Headers**：
-  - `Content-Type`（必填）：允许 `image/png`、`image/jpeg`、`image/webp`、`image/gif`、`application/pdf`、`text/plain`、`application/octet-stream`（其他类型返回 `415 UNSUPPORTED_MEDIA_TYPE`）。
+  - `Content-Type`（必填）：允许所有常见非脚本类媒体 MIME —— `image/*`（不含 `image/svg+xml`）、`video/*`、`audio/*`（如 `video/mp4`、`audio/ogg`、`audio/mpeg`、`audio/wav`），以及 `application/pdf`、`text/plain`、`application/json`、`application/octet-stream`、常见 Office 文档与压缩包 MIME。其他类型（如 `text/html`、`image/svg+xml`、`application/javascript` 等可在 `/media/:token` 直链触发脚本执行的类型）返回 `415 UNSUPPORTED_MEDIA_TYPE`。
   - `X-File-Name`（可选）：建议文件名。
-- **限制**：默认单文件上限 `10 MiB`（超限返回 `413 MEDIA_TOO_LARGE`），总缓存池上限 `100 MiB`，默认有效期 `5 分钟`；`mediaId` 与上传它的 `workerId` 强绑定，其他 Worker 不可引用。
+- **限制**：默认单文件上限 `50 MiB`（可用环境变量 `MEDIA_MAX_BYTES` 调整，超限返回 `413 MEDIA_TOO_LARGE`），总缓存池上限默认 `512 MiB`（可用 `MEDIA_MAX_TOTAL_BYTES` 调整，写满时按最旧文件淘汰），默认有效期 `5 分钟`（`MEDIA_TTL_MS` 可调）；`mediaId` 与上传它的 `workerId` 强绑定，其他 Worker 不可引用。
 - **响应（`201 Created`）**：
 
 ```json

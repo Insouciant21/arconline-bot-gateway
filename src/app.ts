@@ -50,6 +50,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     mediaDir: options.config.mediaDir,
     ttlMs: options.config.mediaTtlMs,
     maxBytes: options.config.mediaMaxBytes,
+    ...(options.config.mediaMaxTotalBytes !== undefined ? { maxTotalBytes: options.config.mediaMaxTotalBytes } : {}),
   });
 
   const tokenManager = new QqTokenManager(options.fetchImpl);
