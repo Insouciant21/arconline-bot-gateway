@@ -76,8 +76,8 @@ export interface OutboundMediaMessage {
   fileName?: string;
   /**
    * Extra platform-native fields merged into the send-media request (and multipart form for uploads):
-   * Telegram: e.g. `duration`, `width`, `height`, `thumb` (existing file_id or HTTP URL string; custom local-file thumb
-   * upload is not modeled), `supports_streaming`, `reply_markup`, `caption_entities`.
+   * Telegram: e.g. `duration`, `width`, `height`, `cover` (for `sendVideo`: a Telegram `file_id` or HTTP URL string),
+   * `supports_streaming`, `reply_markup`, `caption_entities`. Uploading separate companion files via `attach://...` (e.g. a local `thumbnail` file) is not modeled.
    * QQ: e.g. `keyboard`, `message_reference`.
    * Gateway-owned keys (`chat_id`, `msg_type`, `msg_id`, `msg_seq`, `event_id`, `media`, `msg_type` media fields,
    * `text`, `caption`, `message_thread_id`, `reply_parameters`) are never overridden by `extraBody`.
