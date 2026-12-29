@@ -90,6 +90,7 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
 
   async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (saving) return;
     setErrorText("");
     setSaving(true);
     try {
@@ -141,7 +142,7 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
     <M3eDialog
       className="gw-dialog"
       open={open}
-      dismissible
+      dismissible={!saving}
       disableClose={saving}
       closeLabel="关闭"
       onClosed={handleClosed}
@@ -188,7 +189,7 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
           />
 
           {botPlatform === "qq" ? (
-            <>
+            <React.Fragment key="qq">
               <M3eTextField
                 label="QQ AppID"
                 required={!editingBot}
@@ -204,9 +205,9 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
                 value={qqSecret}
                 onInput={(e) => setQqSecret((e.currentTarget as unknown as { value: string }).value)}
               />
-            </>
+            </React.Fragment>
           ) : (
-            <>
+            <React.Fragment key="telegram">
               <M3eTextField
                 type="password"
                 passwordToggle
@@ -233,7 +234,7 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
                 value={tgUsername}
                 onInput={(e) => setTgUsername((e.currentTarget as unknown as { value: string }).value)}
               />
-            </>
+            </React.Fragment>
           )}
 
           <div className="gw-switch-row">
@@ -304,6 +305,7 @@ export function WorkerEditorDialog({
 
   async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (saving) return;
     setErrorText("");
     setSaving(true);
     try {
@@ -358,7 +360,7 @@ export function WorkerEditorDialog({
     <M3eDialog
       className="gw-dialog"
       open={open}
-      dismissible
+      dismissible={!saving}
       disableClose={saving}
       closeLabel="关闭"
       onClosed={handleClosed}
@@ -519,6 +521,7 @@ export function GrantEditorDialog({
 
   async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (saving) return;
     setErrorText("");
     if (!grantBotId || !grantWorkerId) {
       setErrorText("请先选择 Bot 与 Worker");
@@ -576,7 +579,7 @@ export function GrantEditorDialog({
     <M3eDialog
       className="gw-dialog-wide"
       open={open}
-      dismissible
+      dismissible={!saving}
       disableClose={saving}
       closeLabel="关闭"
       onClosed={handleClosed}

@@ -16,7 +16,7 @@ import {
 import { AppShell, type NavTab } from "@/components/app-shell";
 import { LoginView, SessionLoadingView } from "@/components/auth-view";
 import { BotsView } from "@/components/bots-view";
-import { GrantsView } from "@/components/grants-view";
+import { GrantsView, type GrantsDisplayMode } from "@/components/grants-view";
 import { OverviewView } from "@/components/overview-view";
 import { WorkersView } from "@/components/workers-view";
 import {
@@ -57,6 +57,7 @@ interface GrantModalState {
 export function AdminApp() {
   const [theme, setTheme] = React.useState<ThemeSettings>(() => loadThemeSettings());
   const [activeTab, setActiveTab] = React.useState<NavTab>(() => parseHashTab());
+  const [grantsDisplayMode, setGrantsDisplayMode] = React.useState<GrantsDisplayMode>("mesh");
   const [visitedTabs, setVisitedTabs] = React.useState<Set<NavTab>>(() => new Set([activeTab]));
 
   const [checkingSession, setCheckingSession] = React.useState(true);
@@ -114,6 +115,10 @@ export function AdminApp() {
     }
   }, []);
 
+  const openMesh = React.useCallback(() => {
+    setGrantsDisplayMode("mesh");
+    selectTab("grants");
+  }, [selectTab]);
   const goToBots = React.useCallback(() => selectTab("bots"), [selectTab]);
   const goToWorkers = React.useCallback(() => selectTab("workers"), [selectTab]);
 
@@ -166,6 +171,7 @@ export function AdminApp() {
     if (!authenticated) {
       setLiveSyncStatus("connecting");
       setVisitedTabs(new Set([parseHashTab()]));
+      setGrantsDisplayMode("mesh");
       setBotModal(null);
       setWorkerModal(null);
       setGrantModal(null);
@@ -555,6 +561,7 @@ export function AdminApp() {
               workers={workers}
               grants={grants}
               publicBaseUrl={session.publicBaseUrl}
+              onOpenMesh={openMesh}
               onSelectTab={selectTab}
               onAddBot={openNewBotModal}
               onAddWorker={openNewWorkerModal}
@@ -602,6 +609,8 @@ export function AdminApp() {
         {visitedTabs.has("grants") ? (
           <div className="gw-tab-panel" hidden={activeTab !== "grants"}>
             <GrantsView
+              displayMode={grantsDisplayMode}
+              onDisplayModeChange={setGrantsDisplayMode}
               bots={bots}
               workers={workers}
               grants={grants}

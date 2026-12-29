@@ -44,7 +44,6 @@ interface DragNodeState {
 }
 
 interface ConnectDragState {
-  inverse: DOMMatrix;
   fromKind: "bot" | "worker";
   fromId: string;
   fromPort: Point;
@@ -257,9 +256,16 @@ export const GrantsMesh = React.memo(function GrantsMesh({
     });
   };
 
+  // Scrolling while dragging a connection changes the screen position of every port.
+  const connectionPoint = (clientX: number, clientY: number) => {
+    const inverse = worldGroupRef.current?.getScreenCTM()?.inverse();
+    return inverse ? pointerPoint(inverse, clientX, clientY) : null;
+  };
+
   const applyPointerCoords = (clientX: number, clientY: number) => {
     if (connectDrag) {
-      const world = pointerPoint(connectDrag.inverse, clientX, clientY);
+      const world = connectionPoint(clientX, clientY);
+      if (!world) return cancelPointerInteractions();
       const moved =
         connectDrag.moved ||
         Math.hypot(clientX - connectDrag.startClient.x, clientY - connectDrag.startClient.y) > 5;
@@ -337,7 +343,8 @@ export const GrantsMesh = React.memo(function GrantsMesh({
       if (!didMove) {
         handlePortTap(connectDrag.fromKind, connectDrag.fromId);
       } else {
-        const pt = pointerPoint(connectDrag.inverse, e.clientX, e.clientY);
+        const pt = connectionPoint(e.clientX, e.clientY);
+        if (!pt) return cancelPointerInteractions();
         if (connectDrag.fromKind === "bot") {
           const hitWorker = workers.find((w) => {
             const p = positions[`worker:${w.id}`];
@@ -386,12 +393,9 @@ export const GrantsMesh = React.memo(function GrantsMesh({
 
   const startPortConnect = (kind: "bot" | "worker", id: string, e: React.PointerEvent) => {
     e.stopPropagation();
-    const inverse = worldGroupRef.current?.getScreenCTM()?.inverse();
-    if (!inverse) return;
     svgRef.current?.setPointerCapture(e.pointerId);
     const port = kind === "bot" ? botPort(id) : workerPort(id);
     setConnectDrag({
-      inverse,
       fromKind: kind,
       fromId: id,
       fromPort: port,
