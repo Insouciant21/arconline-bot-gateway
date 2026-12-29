@@ -234,7 +234,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 ```
 
 - `text`：必填，不能为空白。
-- `extraBody`（可选，纯对象，JSON ≤32 KiB）：**平台原生字段透传**。网关会把它浅合并进发往平台的发消息请求体，用于传递网关尚未内置建模的平台原生参数：
+- `extraBody`（可选，纯对象，JSON 序列化后 UTF-8 ≤32 KiB）：**平台原生字段透传**。网关会把它浅合并进发往平台的发消息请求体，用于传递网关尚未内置建模的平台原生参数：
   - **QQ**（合入 `/messages` JSON）：例如 `keyboard`（内嵌键盘模板或自定义布局）、`message_reference`（引用展示 `{ "message_id": "REFIDX_..." }`）等。
   - **Telegram**（合入方法参数 JSON 或 multipart）：例如 `parse_mode`（`"HTML"` / `"MarkdownV2"`）、`entities`、`reply_markup`（`inline_keyboard` / `keyboard` 内联或回复键盘，**无需网关额外支持即可直接使用 TG 原生按钮，回调需自行处理或后续接入 `callback_query`**）、`link_preview_options`、`disable_notification`、`protect_content` 等。
   - **安全边界（网关保留字段不可被覆盖）**：为保护配额、去重和防越权，网关强制忽略/覆盖 `extraBody` 中的路由与载荷字段——QQ 忽略 `msg_type`/`content`/`markdown`/`media`/`msg_id`/`msg_seq`/`event_id`/`is_wakeup`/`suggest_prompt`；TG 忽略 `chat_id`/`text`/`caption`/`photo`/`video`/`voice`/`document`/`message_thread_id`/`reply_parameters` 等。当出站本身就是被动回复（带 `replyToMessageId`/`msg_id`）时始终按当前消息回复。
@@ -261,7 +261,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 ```
 
 - `mediaType`：`"image"`、`"video"`、`"voice"` 或 `"file"`（四选一；映射规则见下）。
-  - **Telegram**：`image` → `sendPhoto`（字段 `photo`）；`video` → `sendVideo`（字段 `video`，可经 `extraBody` 传 `duration`/`width`/`height`/`supports_streaming`）。**官方大小限制**：用 `mediaId` 上传走 `multipart/form-data` 时图片最大 10MB、视频/文件最大 50MB；用 `media.url` 让 Telegram 服务器拉取 URL 时图片最大 5MB、视频/文件最大 20MB（超过请用 `mediaId` 上传）；`voice` → `sendVoice`（字段 `voice`，需 opus/ogg、mp3 或 m4a 音频，可经 `extraBody` 传 `duration`）；`file` → `sendDocument`（字段 `document`）。`text` ≤1024 字符作为 `caption`（可用 `extraBody.caption_entities` 传格式化实体），超长拆成后续文本。`extraBody` 在 URL 模式下合入 JSON，在 `mediaId` 上传模式下合入 `multipart/form-data`（对象/数组自动 `JSON.stringify`，布尔/数字转字符串）。
+  - **Telegram**：`image` → `sendPhoto`（字段 `photo`）；`video` → `sendVideo`（字段 `video`，可经 `extraBody` 传 `duration`/`width`/`height`/`supports_streaming`）。**官方大小限制**：用 `mediaId` 上传走 `multipart/form-data` 时图片最大 10MB、视频/文件最大 50MB；用 `media.url` 让 Telegram 服务器拉取 URL 时图片最大 5MB、视频/文件最大 20MB（超过请用 `mediaId` 上传）；`voice` → `sendVoice`（字段 `voice`，需 opus/ogg、mp3 或 m4a 音频，可经 `extraBody` 传 `duration`）；`file` → `sendDocument`（字段 `document`）。`text` ≤1024 字符作为 `caption`（可用 `extraBody.caption_entities` 传格式化实体），超长拆成后续文本。`extraBody` 在 URL 模式下合入 JSON，在 `mediaId` 上传模式下合入 `multipart/form-data`（对象/数组自动 `JSON.stringify`，布尔/数字转字符串）。自定义缩略图可在 `extraBody.thumb` 传已有的 Telegram `file_id` 或 HTTP URL 字符串（本地缩略图文件单独上传未建模，GIF 封面等由平台自动生成）。
   - **QQ**：官方富媒体统一流程（先 `/files` 上传拿 `file_info`（`srv_send_msg=false`），再 `/messages` 以 `msg_type=7` + `media: { file_info }` 发送）：
     - `image` → `file_type: 1`（支持 png/jpg/gif/webp/bmp，直接展示图片，平台软限 20MB）；
     - `video` → `file_type: 2`（支持 mp4，显示视频封面可播放，平台软限 30MB）；
