@@ -65,12 +65,22 @@ function cleanText(raw: string | undefined): string {
  * still prepend `<@!botId>` (or `<@botId>`). Strip only leading mention tokens so mentions of
  * other users inside the message body are preserved.
  */
-function stripLeadingGroupMention(raw: string | undefined): string {
+function stripLeadingGroupMention(raw: string | undefined, mentions?: QqMessageData["mentions"]): string {
+  // Only strip leading `<@...>` tokens that are confirmed (via `mentions[].is_you`) to be this bot itself.
+  // A user typing `<@member_2> /run a` (mentioning another member first) must NOT lose that mention.
+  const botIds = new Set<string>();
+  for (const m of mentions ?? []) {
+    if (m?.is_you === true) {
+      if (m.id) botIds.add(m.id);
+      if (m.member_openid) botIds.add(m.member_openid);
+    }
+  }
   let text = raw || "";
+  if (botIds.size === 0) return text.trim();
   while (true) {
-    const next = text.replace(/^\s*<@!?\w+>\s*/, "");
-    if (next === text) break;
-    text = next;
+    const match = text.match(/^\s*<@!?([A-Za-z0-9_-]+)>\s*/);
+    if (!match || !botIds.has(match[1]!)) break;
+    text = text.slice(match[0].length);
   }
   return text.trim();
 }
@@ -234,8 +244,8 @@ export class QqAdapter implements ChannelAdapter {
           messageId,
           sender: { id: senderId },
           conversationId: data.group_openid,
-          // Preserve body mentions (e.g. `@张三`); only strip any legacy leading mention prefix.
-          text: stripLeadingGroupMention(data.content),
+          // Preserve body mentions (e.g. `@张三`); only strip leading mention tokens matching our bot identity.
+          text: stripLeadingGroupMention(data.content, data.mentions),
           attachments,
           ...(mentions.length > 0 ? { mentions } : {}),
           ...(replyTo ? { replyTo } : {}),
@@ -255,10 +265,18 @@ export class QqAdapter implements ChannelAdapter {
   ): Promise<AdapterSendResult> {
     const creds = bot.credentials as QqCredentials;
     if (message.type === "text") {
+      const isMarkdown = message.format === "markdown";
+      // `suggest_prompt` is documented for C2C messages only; `is_wakeup` recall is C2C proactive only.
+      const suggestPrompt = target.scene === "c2c" && message.suggestPrompts?.length
+        ? message.suggestPrompts.map((text) => ({ text }))
+        : undefined;
+      const isWakeup = target.scene === "c2c" && !target.replyToMessageId && message.isWakeup === true;
       const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
-        msgType: 0,
-        content: message.text,
-        ...(target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
+        msgType: isMarkdown ? 2 : 0,
+        ...(!isMarkdown ? { content: message.text } : { markdown: { content: message.text } }),
+        ...(suggestPrompt ? { suggestPrompt } : {}),
+        ...(isWakeup ? { isWakeup: true } : {}),
+        ...(!isWakeup && target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
         ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
       });
       return { messageId: res.id };

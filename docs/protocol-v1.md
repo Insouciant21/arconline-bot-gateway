@@ -116,7 +116,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 ```json
 {
   "version": 1,
-  "deliveryId": "evt_01J...",
+  "deliveryId": "qq_msg_id_123",
   "timestamp": "2026-12-29T08:15:00.000Z",
   "bot": {
     "id": "qq-main",
@@ -144,7 +144,6 @@ Worker 返回 `HTTP 200` 合法 JSON：
     "attachments": [
       { "type": "image", "url": "https://...", "mimeType": "image/jpeg", "size": 1024, "width": 800, "height": 600 }
     ],
-    "mentions": [{ "id": "member_openid_xxx", "name": "张三", "isBot": false }],
     "replyTo": { "refMsgIdx": "REFIDX_xxx", "msgIdx": "REFIDX_yyy" }
   },
   "reply": {
@@ -166,7 +165,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - 命中别名（如 `/report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/report"`；
   - 命中 `default` / `exclusive` 兜底且非 `/` 开头文本时：`command = null`（Worker 直接读 `event.text`）。
 - `reply.maxMessages`：当前平台与场景单条消息允许的被动回复条数上限（QQ 单聊为 `4`、QQ 群聊默认 `5`、Telegram 网关额度为 `20`）。注意 `pendingNotice` 若实际发出也会占用其中一个名额（例如 QQ 单聊先发了「正在处理」，后续正式回复最多还能发 3 条）。
-- `event.text`：QQ 单聊取平台正文；QQ 群聊已剥离机器人自身的 `@` 前缀，**正文中用户 `@` 的其他成员（如 `<@member_openid>`）会保留**。
+- `event.text`：QQ 单聊取平台正文；QQ 群聊仅在平台 `mentions` 标记 `is_you: true` 确认是机器人自身时剥离开头的 `@机器人` 前缀，**正文中或开头用户 `@` 的其他成员（如 `<@member_openid>`）都会保留**（群场景 `mentions` 非空时其结构见 `event.mentions`）。
 - `mentions`（可选）：消息中明确 `@` 的其他用户列表（QQ 群聊场景由平台 `mentions` 提供，已排除机器人自身）。
 - `replyTo`（可选）：QQ 消息上下文索引（`refMsgIdx` 为被引用消息索引，`msgIdx` 为当前消息索引；网关只透传这两个索引字段，绝不透传 `message_scene.ext` 中的 `auth_token`）。
 
@@ -207,14 +206,27 @@ Worker 返回 `HTTP 200` 合法 JSON：
 
 适用于同步 `reply.messages`、`pendingNotice.message`、`POST /v1/replies` 与 `POST /v1/bots/:botId/messages`：
 
-### 文本消息
+### 文本消息（纯文本 / Markdown）
 
 ```json
 {
   "type": "text",
-  "text": "纯文本内容（必填，不能为空白）"
+  "text": "**今日报告** 已生成：\n- 指标 A：+12%\n- 指标 B：持平",
+  "format": "markdown",
+  "suggestPrompts": ["展开详情", "换个口径统计"],
+  "isWakeup": false
 }
 ```
+
+- `text`：必填，不能为空白。
+- `format`：可选，`"plain"`（默认）或 `"markdown"`。
+  - **QQ**（群聊与单聊均支持原生 Markdown，无需模板 ID）：`"markdown"` 时以 `msg_type: 2` + `markdown: { content: text }` 发送（官方规定传 `markdown` 时 `content` 留空，网关会自动处理）；`"plain"` 或省略时以 `msg_type: 0` 纯文本发送。Markdown 语法与内容安全仍由 QQ 平台审核，语法非法或含不支持链接会被平台明确拒绝。
+  - **Telegram / 其他平台**：统一按纯文本原样发送 `text`（**不设置 `parse_mode`，不会解析或转义 Markdown 标记**，因此 `**bold**` 会把星号原样展示给用户；希望渲染粗体/链接等样式请优先使用平台原生 HTML/Markdown 或在 Worker 侧按目标平台生成文本）。
+- `suggestPrompts`（可选，仅 QQ 单聊文本/Markdown 生效）：1~3 条自动建议回复文本，每条非空且不超过 20 个字（码点）。网关映射为官方 `suggest_prompt: [{ "text": "..." }]`；点击后用户端会直接发送该建议文本。注意网关入口会对所有出站消息做**统一格式校验**（格式非法在任何场景都返回 `400 INVALID_MESSAGE` / `INVALID_PAYLOAD`），格式合法但用于群聊、Telegram 或其他不支持的场景时会自动忽略、不下发。
+- `isWakeup`（可选，仅 QQ 单聊**主动消息**生效）：设为 `true` 时映射为官方互动召回消息 `is_wakeup: true`——用户主动与机器人对话后 30 天内分 4 个周期（当天、1~3 天、3~7 天、7~30 天）各可下发 1 条召回消息，不受普通主动消息开关限制。
+  - 仅限 `POST /v1/bots/:botId/messages` 主动推送且 `scene: "c2c"` 的 QQ Bot；其他平台或群场景传 `isWakeup: true` 返回 `400 INVALID_PAYLOAD`。
+  - 被动回复（`msg_id` 存在）永远不会携带 `is_wakeup`（与官方 `msg_id`/`event_id` 互斥规则一致）；媒体上传失败的 `fallbackText` 降级消息也**不会**携带 `is_wakeup`，避免意外消耗 30 天召回配额。
+  - 每个周期上限与触达资格由 QQ 平台判定，超出周期次数会返回平台明确错误（如 `40034122` 召回已达上限）。
 
 ### 媒体消息（图片 / 文件）
 
@@ -224,7 +236,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   "mediaType": "image",
   "media": { "mediaId": "med_0123456789abcdef0123456789abcdef" },
   "text": "可选附带说明文字",
-  "fallbackText": "可选：仅当媒体本身上传/发送失败时由网关自动降级发送的纯文本",
+  "fallbackText": "可选降级纯文本。QQ：仅媒体上传本身失败（尚未发送任何消息）时降级发送，发媒体消息本身返回超时/5xx/限流/202审核中等错误时绝不追加；Telegram：平台明确 4xx 拒绝媒体参数（非 403 封禁、非 429 限流、非超时/5xx）时降级发送",
   "fileName": "可选文件名（如 report.png）"
 }
 ```
@@ -233,6 +245,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 - `media` 二选一：
   - `{ "mediaId": "med_..." }`：先通过 `POST /v1/media` 上传后返回的临时媒体 ID（推荐，无需暴露公网图床）；
   - `{ "url": "https://..." }`：公网 `https://` 直链。
+- **QQ 与 Telegram 的 `fallbackText` 差异**：QQ 只在媒体 `/files` **上传阶段**失败（此时 `srv_send_msg=false`，确定没有任何消息发给用户）时发送 `fallbackText`；一旦进入 `/messages` 发媒体消息阶段，任何超时、5xx、429 或 202 异步审核结果都会原样向上抛出，绝不追加 `fallbackText`。Telegram 在 `sendPhoto`/`sendDocument` 返回明确的非 403/429 `4xx` 参数错误（如图片尺寸非法 `PHOTO_INVALID_DIMENSIONS`）时会补发 `fallbackText`，但在超时、5xx、429 或 403（机器人被封禁/踢出）时不会补发。
 - **Telegram 长说明行为**：当 `text` 超过 Telegram 1024 字符的 caption 上限时，网关先发图片再补发一条纯文本；若图片已成功送达但补发长文本失败，网关返回 `200 { "ok": true, "messageId": "...", "partial": true }`（不触发 `fallbackText`，也不会让同 `Idempotency-Key` 重试重发图片）。
 - **`fallbackText` 安全边界**：只有在**平台明确拒绝媒体消息（请求确定未送达）**时才发送 `fallbackText`（例如媒体格式被拒）。若发送阶段发生**网络超时、5xx 或 429 限流**（投递结果未知），网关**不会**补发 `fallbackText`，而是返回结构化的 `deliveryState`（见 5.5），避免用户同时收到媒体和兜底文本两条消息。
 
