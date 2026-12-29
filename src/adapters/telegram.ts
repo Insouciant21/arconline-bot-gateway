@@ -2,7 +2,14 @@ import { constantTimeEqual } from "../crypto/aes.js";
 import type { BotRecord } from "../db/repositories.js";
 import { PlatformApiError } from "./errors.js";
 import { pickAllowedExtra } from "./extrabody.js";
-import type { BotCredentials, OutboundMediaMessage, OutboundMessage, TelegramCredentials } from "../protocol/types.js";
+import {
+  TELEGRAM_CAPTION_LIMIT,
+  type BotCredentials,
+  type OutboundMediaGroupMessage,
+  type OutboundMediaMessage,
+  type OutboundMessage,
+  type TelegramCredentials,
+} from "../protocol/types.js";
 import type {
   AdapterSendContext,
   AdapterSendResult,
@@ -15,7 +22,7 @@ import type {
 
 const TELEGRAM_API_BASE = "https://api.telegram.org";
 const TELEGRAM_TIMEOUT_MS = 30_000;
-const TELEGRAM_CAPTION_LIMIT = 1024;
+const TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024;
 
 const TG_TEXT_RESERVED_KEYS = new Set([
   "chat_id", "text", "message_thread_id", "reply_parameters",
@@ -26,6 +33,14 @@ const TG_MEDIA_RESERVED_KEYS = new Set([
   "chat_id", "photo", "video", "voice", "document", "caption", "message_thread_id", "reply_parameters",
   "business_connection_id", "direct_messages_topic_id",
 ]);
+const TG_MEDIA_GROUP_RESERVED_KEYS = new Set([...TG_MEDIA_RESERVED_KEYS, "media", "text"]);
+
+function setMultipartFields(form: FormData, fields: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined || value === null) continue;
+    form.set(key, typeof value === "object" ? JSON.stringify(value) : String(value));
+  }
+}
 
 function mediaMethodAndField(mediaType: OutboundMediaMessage["mediaType"]): { method: string; field: string } {
   switch (mediaType) {
@@ -430,6 +445,7 @@ export class TelegramAdapter implements ChannelAdapter {
       const sent = await this.sendText(creds, target, message.text, message.extraBody);
       return { messageId: sent };
     }
+    if (message.type === "mediaGroup") return this.sendMediaGroup(creds, target, message, ctx);
 
     let sent: { messageId?: string; partial?: boolean };
     try {
@@ -610,11 +626,7 @@ export class TelegramAdapter implements ChannelAdapter {
         throw new Error("Media not found or expired");
       }
       const form = new FormData();
-      // Serialize extraBody into multipart fields: objects/arrays as JSON strings, primitives as strings.
-      for (const [k, v] of Object.entries(extra)) {
-        if (v === undefined || v === null) continue;
-        form.set(k, typeof v === "object" ? JSON.stringify(v) : String(v));
-      }
+      setMultipartFields(form, extra);
       form.set("chat_id", target.conversationId);
       if (target.threadId !== undefined) form.set("message_thread_id", String(target.threadId));
       if (caption) form.set("caption", caption);
@@ -639,6 +651,59 @@ export class TelegramAdapter implements ChannelAdapter {
       }
     }
     return { messageId: sentId };
+  }
+
+  private async sendMediaGroup(
+    creds: TelegramCredentials,
+    target: DeliveryTarget,
+    message: OutboundMediaGroupMessage,
+    ctx: AdapterSendContext,
+  ): Promise<AdapterSendResult> {
+    const replyId = target.replyToMessageId && /^\d+$/.test(target.replyToMessageId)
+      ? Number(target.replyToMessageId)
+      : undefined;
+    const fields = {
+      ...pickAllowedExtra(message.extraBody, TG_MEDIA_GROUP_RESERVED_KEYS),
+      chat_id: target.conversationId,
+      ...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
+      ...(replyId !== undefined ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } } : {}),
+    };
+    const form = new FormData();
+    setMultipartFields(form, fields);
+    const media: Array<{ type: "photo"; media: string; caption?: string }> = [];
+    let hasUploads = false;
+    for (const [index, source] of message.media.entries()) {
+      let reference: string;
+      if ("url" in source) {
+        reference = source.url;
+      } else {
+        const stored = ctx.workerId && await ctx.mediaStore.getForWorker(source.mediaId, ctx.workerId);
+        if (!stored) throw new Error("Album photo not found or expired");
+        if (!stored.meta.contentType.startsWith("image/")) throw new Error("An album attachment must be an image");
+        if (stored.meta.size > TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES) throw new Error("An album photo exceeds 10 MiB");
+        const part = `album_photo_${index}`;
+        const fileName = stored.meta.fileName || `photo.${extensionForMime(stored.meta.contentType)}`;
+        form.set(part, new Blob([stored.buffer], { type: stored.meta.contentType }), fileName);
+        reference = `attach://${part}`;
+        hasUploads = true;
+      }
+      media.push({ type: "photo", media: reference, ...(index === 0 && message.text ? { caption: message.text } : {}) });
+    }
+
+    form.set("media", JSON.stringify(media));
+    type SentPhoto = { message_id: number };
+    const sent = hasUploads
+      ? await this.callMultipart<SentPhoto[]>(creds.botToken, "sendMediaGroup", form)
+      : await this.callJson<SentPhoto[]>(creds.botToken, "sendMediaGroup", { ...fields, media });
+    if (!Array.isArray(sent) || sent.length !== media.length ||
+      !sent.every((photo) => Number.isSafeInteger(photo?.message_id) && photo.message_id >= 0)) {
+      throw new PlatformApiError({
+        platform: "telegram", message: "Telegram sendMediaGroup returned an incomplete result",
+        retryable: false, deliveryState: "unknown",
+      });
+    }
+    const messageIds = sent.map((photo) => String(photo.message_id));
+    return { messageId: messageIds[0], messageIds };
   }
 
   private async callJson<T>(botToken: string, method: string, body: unknown): Promise<T> {
@@ -684,7 +749,7 @@ export class TelegramAdapter implements ChannelAdapter {
 
   private async parseResponse<T>(response: Response, method: string): Promise<T> {
     const payload = await response.json().catch(() => null) as TelegramApiResponse<T> | null;
-    if (response.ok && payload?.ok) {
+    if (response.ok && payload?.ok === true) {
       return payload.result as T;
     }
 
@@ -707,7 +772,7 @@ export class TelegramAdapter implements ChannelAdapter {
     }
 
     // 5xx or non-JSON gateway responses: Telegram may have processed it upstream -> unknown.
-    if (response.status >= 500 || !payload) {
+    if (response.status >= 500 || status >= 500 || !payload || (response.ok && (payload.ok !== false || status < 400))) {
       throw new PlatformApiError({
         platform: "telegram",
         message: `Telegram ${method} failed (${response.status}): ${description}`,

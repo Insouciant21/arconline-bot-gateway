@@ -211,6 +211,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
             ok: true,
             seq: sent.seq,
             ...(sent.result.messageId ? { messageId: sent.result.messageId } : {}),
+            ...(sent.result.messageIds ? { messageIds: sent.result.messageIds } : {}),
             ...(sent.result.fallbackUsed ? { fallbackUsed: true } : {}),
             ...(sent.result.partial ? { partial: true } : {}),
           };
@@ -308,6 +309,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
           return {
             ok: true,
             ...(sent.messageId ? { messageId: sent.messageId } : {}),
+            ...(sent.messageIds ? { messageIds: sent.messageIds } : {}),
             ...(sent.fallbackUsed ? { fallbackUsed: true } : {}),
             ...(sent.partial ? { partial: true } : {}),
           };

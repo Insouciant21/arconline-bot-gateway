@@ -42,7 +42,7 @@ export interface StoredMediaMeta {
 interface InternalEntry {
   meta: StoredMediaMeta;
   filePath?: string;
-  buffer?: Buffer;
+  buffer?: Buffer<ArrayBuffer>;
 }
 
 export interface MediaStoreOptions {
@@ -260,7 +260,7 @@ export class MediaStore {
     return entry;
   }
 
-  private async loadBuffer(entry: InternalEntry): Promise<{ meta: StoredMediaMeta; buffer: Buffer } | null> {
+  private async loadBuffer(entry: InternalEntry): Promise<{ meta: StoredMediaMeta; buffer: Buffer<ArrayBuffer> } | null> {
     try {
       const buffer = entry.buffer ?? (entry.filePath ? await readFile(entry.filePath) : undefined);
       return buffer ? { meta: { ...entry.meta }, buffer } : null;

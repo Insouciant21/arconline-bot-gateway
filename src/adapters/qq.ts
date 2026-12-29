@@ -1,5 +1,5 @@
 import { extname } from "node:path";
-import { PlatformApiError } from "./errors.js";
+import { PlatformApiError, unsupportedMediaGroupError } from "./errors.js";
 import { signValidationChallenge, verifyWebhookSignature } from "../crypto/qq-ed25519.js";
 import type { BotRecord } from "../db/repositories.js";
 import type { BotCredentials, OutboundMediaMessage, OutboundMessage, QqCredentials } from "../protocol/types.js";
@@ -309,6 +309,9 @@ export class QqAdapter implements ChannelAdapter {
     message: OutboundMessage,
     ctx: AdapterSendContext,
   ): Promise<AdapterSendResult> {
+    if (message.type === "mediaGroup") {
+      throw unsupportedMediaGroupError("qq");
+    }
     const creds = bot.credentials as QqCredentials;
     if (message.type === "text") {
       const isMarkdown = message.format === "markdown";
