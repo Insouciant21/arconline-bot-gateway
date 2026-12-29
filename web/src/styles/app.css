@@ -61,6 +61,18 @@ samp,
   font-variant-numeric: tabular-nums;
 }
 
+.gw-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* Boot fallback while React island mounts */
 .gw-boot-fallback {
   min-height: 100dvh;
@@ -573,8 +585,12 @@ samp,
   flex-wrap: wrap;
   align-items: center;
   gap: 12px;
-  min-width: 0;
-  flex: 1;
+  flex: 1 1 auto;
+  max-width: 100%;
+}
+
+.gw-view-toolbar-left m3e-segmented-button {
+  max-width: 100%;
 }
 
 .gw-search-bar {
@@ -1384,6 +1400,21 @@ samp,
   .gw-content-scroll {
     padding: 16px;
     gap: 18px;
+  }
+
+  .gw-view-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .gw-view-toolbar-left {
+    width: 100%;
+    flex: 0 0 auto;
+    overflow-x: auto;
+  }
+
+  .gw-view-toolbar > m3e-button {
+    align-self: flex-start;
   }
 
   .gw-bento-kpi {

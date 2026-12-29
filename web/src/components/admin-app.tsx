@@ -11,6 +11,7 @@ import { M3eDropdown } from "@m3e/react/dropdown";
 import { M3eIcon } from "@m3e/react/icon";
 import { M3eNumberField } from "@m3e/react/number-field";
 import { M3eOption } from "@m3e/react/option";
+import { M3eSecret, M3eSecretToggle } from "@m3e/react/secret";
 import { M3eSwitch } from "@m3e/react/switch";
 import { M3eTextField } from "@m3e/react/text-field";
 import { AppShell, type NavTab } from "@/components/app-shell";
@@ -18,9 +19,10 @@ import { LoginView, SessionLoadingView } from "@/components/auth-view";
 import { BotsView } from "@/components/bots-view";
 import { GrantsView } from "@/components/grants-view";
 import { OverviewView } from "@/components/overview-view";
-import { WorkersView, type RevealedSecretPayload } from "@/components/workers-view";
+import { WorkersView } from "@/components/workers-view";
 import {
   apiFetch,
+  copyToClipboard,
   MODE_DESCRIPTIONS,
   MODE_ICONS,
   MODE_LABELS,
@@ -36,6 +38,13 @@ import {
   type WorkerItem,
 } from "@/lib/api";
 import { applyThemeToRoot, loadThemeSettings, type ThemeSettings } from "@/lib/theme";
+
+interface RevealedSecretPayload {
+  title: string;
+  workerId: string;
+  apiToken: string;
+  signingSecret?: string;
+}
 
 const ALL_MODES: readonly InboundMode[] = ["commands", "default", "exclusive", "disabled"];
 
@@ -70,6 +79,7 @@ export function AdminApp() {
 
   // Bot modal
   const [botModalOpen, setBotModalOpen] = React.useState(false);
+  const [botFormSession, setBotFormSession] = React.useState(0);
   const [editingBot, setEditingBot] = React.useState<BotItem | null>(null);
   const [botId, setBotId] = React.useState("");
   const [botPlatform, setBotPlatform] = React.useState<Platform>("qq");
@@ -89,6 +99,7 @@ export function AdminApp() {
 
   // Worker modal
   const [workerModalOpen, setWorkerModalOpen] = React.useState(false);
+  const [workerFormSession, setWorkerFormSession] = React.useState(0);
   const [editingWorker, setEditingWorker] = React.useState<WorkerItem | null>(null);
   const [workerId, setWorkerId] = React.useState("");
   const [workerName, setWorkerName] = React.useState("");
@@ -99,6 +110,9 @@ export function AdminApp() {
   const [workerSaving, setWorkerSaving] = React.useState(false);
   const [workerModalError, setWorkerModalError] = React.useState("");
   const [revealedSecret, setRevealedSecret] = React.useState<RevealedSecretPayload | null>(null);
+  const [secretRevealSession, setSecretRevealSession] = React.useState(0);
+  const [apiSecretRevealed, setApiSecretRevealed] = React.useState(true);
+  const [signSecretRevealed, setSignSecretRevealed] = React.useState(true);
 
   // Grant modal
   const [grantModalOpen, setGrantModalOpen] = React.useState(false);
@@ -112,7 +126,7 @@ export function AdminApp() {
   const [grantProactive, setGrantProactive] = React.useState(false);
   const [grantProactiveC2C, setGrantProactiveC2C] = React.useState(true);
   const [grantProactiveGroup, setGrantProactiveGroup] = React.useState(false);
-  const [grantPriority, setGrantPriority] = React.useState<number>(100);
+  const [grantPriority, setGrantPriority] = React.useState<number | null>(100);
   const [grantEnabled, setGrantEnabled] = React.useState(true);
   const [grantSaving, setGrantSaving] = React.useState(false);
   const [grantModalError, setGrantModalError] = React.useState("");
@@ -219,6 +233,7 @@ export function AdminApp() {
   // --- Bot handlers ---
 
   function openNewBotModal() {
+    setBotFormSession((n) => n + 1);
     setEditingBot(null);
     setBotId("");
     setBotPlatform("qq");
@@ -234,6 +249,7 @@ export function AdminApp() {
   }
 
   function openEditBotModal(bot: BotItem) {
+    setBotFormSession((n) => n + 1);
     setEditingBot(bot);
     setBotId(bot.id);
     setBotPlatform(bot.platform);
@@ -349,7 +365,15 @@ export function AdminApp() {
 
   // --- Worker handlers ---
 
+  function showRevealedSecret(payload: RevealedSecretPayload) {
+    setSecretRevealSession((n) => n + 1);
+    setApiSecretRevealed(true);
+    setSignSecretRevealed(true);
+    setRevealedSecret(payload);
+  }
+
   function openNewWorkerModal() {
+    setWorkerFormSession((n) => n + 1);
     setEditingWorker(null);
     setWorkerId("");
     setWorkerName("");
@@ -362,6 +386,7 @@ export function AdminApp() {
   }
 
   function openEditWorkerModal(worker: WorkerItem) {
+    setWorkerFormSession((n) => n + 1);
     setEditingWorker(worker);
     setWorkerId(worker.id);
     setWorkerName(worker.name);
@@ -405,7 +430,7 @@ export function AdminApp() {
             ...(workerSignSecret.trim() ? { signingSecret: workerSignSecret.trim() } : {}),
           }),
         });
-        setRevealedSecret({
+        showRevealedSecret({
           title: `Worker「${res.worker.id}」凭据`,
           workerId: res.worker.id,
           apiToken: res.credentials.apiToken,
@@ -468,7 +493,7 @@ export function AdminApp() {
         `/admin/workers/${encodeURIComponent(worker.id)}/rotate-token`,
         { method: "POST" },
       );
-      setRevealedSecret({
+      showRevealedSecret({
         title: `Worker「${worker.id}」新 API Token`,
         workerId: worker.id,
         apiToken: res.apiToken,
@@ -483,14 +508,13 @@ export function AdminApp() {
 
   // --- Grant handlers ---
 
-  function openGrantModal(existing?: GrantItem, presetPair?: { botId?: string; workerId?: string }) {
-    const resolvedBot = existing?.botId ?? presetPair?.botId ?? bots[0]?.id ?? "";
-    const resolvedWorker = existing?.workerId ?? presetPair?.workerId ?? workers[0]?.id ?? "";
+  function applyGrantDraft(targetBotId: string, targetWorkerId: string, explicitExisting?: GrantItem) {
     const matched =
-      existing ?? grants.find((g) => g.botId === resolvedBot && g.workerId === resolvedWorker);
+      explicitExisting ??
+      grants.find((g) => g.botId === targetBotId && g.workerId === targetWorkerId);
 
-    setGrantBotId(resolvedBot);
-    setGrantWorkerId(resolvedWorker);
+    setGrantBotId(targetBotId);
+    setGrantWorkerId(targetWorkerId);
     setGrantMode(matched?.inboundMode ?? "commands");
     setGrantPrefix(matched?.commandPrefix ?? "");
     setGrantExposeAliases(matched?.exposeAliases ?? true);
@@ -502,6 +526,12 @@ export function AdminApp() {
     setGrantPriority(matched?.priority ?? 100);
     setGrantEnabled(matched?.enabled ?? true);
     setGrantModalError("");
+  }
+
+  function openGrantModal(existing?: GrantItem, presetPair?: { botId?: string; workerId?: string }) {
+    const resolvedBot = existing?.botId ?? presetPair?.botId ?? bots[0]?.id ?? "";
+    const resolvedWorker = existing?.workerId ?? presetPair?.workerId ?? workers[0]?.id ?? "";
+    applyGrantDraft(resolvedBot, resolvedWorker, existing);
     setGrantModalOpen(true);
   }
 
@@ -526,7 +556,8 @@ export function AdminApp() {
       setGrantModalError("启用主动推送时，至少选择私聊或群聊场景之一");
       return;
     }
-    if (!Number.isSafeInteger(grantPriority) || grantPriority < 0 || grantPriority > 10000) {
+    const resolvedPriority = grantPriority === null ? 100 : grantPriority;
+    if (!Number.isSafeInteger(resolvedPriority) || resolvedPriority < 0 || resolvedPriority > 10000) {
       setGrantModalError("优先级必须是 0 到 10000 之间的整数");
       return;
     }
@@ -545,7 +576,7 @@ export function AdminApp() {
             allowedScenes,
             allowProactive: grantProactive,
             proactiveScenes: grantProactive ? proactiveScenes : ["c2c"],
-            priority: grantPriority,
+            priority: resolvedPriority,
           }),
         },
       );
@@ -591,6 +622,30 @@ export function AdminApp() {
     }
   }
 
+  const envSnippetReal = React.useMemo(() => {
+    if (!revealedSecret) return "";
+    const lines = [`BOT_GATEWAY_API_TOKEN=${revealedSecret.apiToken}`];
+    if (revealedSecret.signingSecret) {
+      lines.push(`BOT_GATEWAY_SIGNING_SECRET=${revealedSecret.signingSecret}`);
+    }
+    return lines.join("\n");
+  }, [revealedSecret]);
+
+  const envSnippetDisplay = React.useMemo(() => {
+    if (!revealedSecret) return "";
+    const maskedApi = "gw_wrk_••••••••••••••••••••••••••••••••";
+    const maskedSign = "gw_sec_••••••••••••••••••••••••••••••••";
+    const lines = [
+      `BOT_GATEWAY_API_TOKEN=${apiSecretRevealed ? revealedSecret.apiToken : maskedApi}`,
+    ];
+    if (revealedSecret.signingSecret) {
+      lines.push(
+        `BOT_GATEWAY_SIGNING_SECRET=${signSecretRevealed ? revealedSecret.signingSecret : maskedSign}`,
+      );
+    }
+    return lines.join("\n");
+  }, [revealedSecret, apiSecretRevealed, signSecretRevealed]);
+
   if (checkingSession || redirectingToLogin) {
     return <SessionLoadingView redirecting={redirectingToLogin} />;
   }
@@ -602,7 +657,10 @@ export function AdminApp() {
         error={loginError}
         pending={loginPending}
         theme={theme}
-        onSecretChange={setLoginSecret}
+        onSecretChange={(val) => {
+          setLoginSecret(val);
+          if (loginError) setLoginError("");
+        }}
         onSubmit={handleLogin}
         onChangeTheme={setTheme}
       />
@@ -645,6 +703,7 @@ export function AdminApp() {
         {activeTab === "bots" ? (
           <BotsView
             bots={bots}
+            workers={workers}
             grants={grants}
             publicBaseUrl={session.publicBaseUrl}
             busyKey={busyKey}
@@ -695,8 +754,6 @@ export function AdminApp() {
                 },
               })
             }
-            revealedSecret={revealedSecret}
-            onCloseSecret={() => setRevealedSecret(null)}
           />
         ) : null}
 
@@ -740,7 +797,8 @@ export function AdminApp() {
         onClosed={() => setBotModalOpen(false)}
       >
         <span slot="header">{editingBot ? `编辑 Bot「${editingBot.id}」` : "新增 Bot"}</span>
-        <form ref={botFormRef} id="gw-bot-form" className="gw-dialog-body" onSubmit={handleSaveBot}>
+        <form key={botFormSession} ref={botFormRef} id="gw-bot-form" className="gw-dialog-body" onSubmit={handleSaveBot}>
+          <button type="submit" className="gw-sr-only" tabIndex={-1} disabled={botSaving} aria-hidden="true" />
           <p className="gw-dialog-desc">
             平台凭据将使用 <code className="gw-mono">MASTER_KEY</code> 以 AES-256-GCM 加密存库；编辑时留空密钥字段代表保持原值不变。
           </p>
@@ -791,6 +849,7 @@ export function AdminApp() {
                   onInput={(e) => setQqAppId((e.currentTarget as unknown as { value: string }).value)}
                 />
                 <M3eTextField
+                  key={`qq-sec-${botFormSession}`}
                   type="password"
                   passwordToggle
                   label="QQ ClientSecret"
@@ -803,6 +862,7 @@ export function AdminApp() {
             ) : (
               <>
                 <M3eTextField
+                  key={`tg-tok-${botFormSession}`}
                   type="password"
                   passwordToggle
                   label="Telegram Bot Token"
@@ -812,6 +872,7 @@ export function AdminApp() {
                   onInput={(e) => setTgToken((e.currentTarget as unknown as { value: string }).value)}
                 />
                 <M3eTextField
+                  key={`tg-sec-${botFormSession}`}
                   type="password"
                   passwordToggle
                   label="Webhook Secret Token"
@@ -875,7 +936,8 @@ export function AdminApp() {
         onClosed={() => setWorkerModalOpen(false)}
       >
         <span slot="header">{editingWorker ? `编辑 Worker「${editingWorker.id}」` : "新增 Worker"}</span>
-        <form ref={workerFormRef} id="gw-worker-form" className="gw-dialog-body" onSubmit={handleSaveWorker}>
+        <form key={workerFormSession} ref={workerFormRef} id="gw-worker-form" className="gw-dialog-body" onSubmit={handleSaveWorker}>
+          <button type="submit" className="gw-sr-only" tabIndex={-1} disabled={workerSaving} aria-hidden="true" />
           <p className="gw-dialog-desc">
             创建后将自动生成独立的 API Token（出站鉴权）与 HMAC Signing Secret（入站验签）。纯主动推送服务可将 Endpoint 留空。
           </p>
@@ -968,6 +1030,7 @@ export function AdminApp() {
       >
         <span slot="header">配置 Bot ↔ Worker 可见性策略</span>
         <form ref={grantFormRef} id="gw-grant-form" className="gw-dialog-body" onSubmit={handleSaveGrant}>
+          <button type="submit" className="gw-sr-only" tabIndex={-1} disabled={grantSaving} aria-hidden="true" />
           <p className="gw-dialog-desc">
             控制 Bot 如何将用户消息路由到该 Worker，以及 Worker 是否有权通过该 Bot 主动推送消息。
           </p>
@@ -977,7 +1040,12 @@ export function AdminApp() {
               <M3eDropdown
                 label="Bot 入口"
                 value={grantBotId}
-                onChange={(e) => setGrantBotId((e.currentTarget as unknown as { value: string }).value)}
+                onChange={(e) => {
+                  const nextBot = (e.currentTarget as unknown as { value: string }).value;
+                  if (nextBot && nextBot !== grantBotId) {
+                    applyGrantDraft(nextBot, grantWorkerId);
+                  }
+                }}
               >
                 {bots.map((b) => (
                   <M3eOption key={b.id} value={b.id}>
@@ -989,7 +1057,12 @@ export function AdminApp() {
               <M3eDropdown
                 label="Worker 提供方"
                 value={grantWorkerId}
-                onChange={(e) => setGrantWorkerId((e.currentTarget as unknown as { value: string }).value)}
+                onChange={(e) => {
+                  const nextWorker = (e.currentTarget as unknown as { value: string }).value;
+                  if (nextWorker && nextWorker !== grantWorkerId) {
+                    applyGrantDraft(grantBotId, nextWorker);
+                  }
+                }}
               >
                 {workers.map((w) => (
                   <M3eOption key={w.id} value={w.id}>
@@ -1035,13 +1108,26 @@ export function AdminApp() {
 
               <M3eNumberField
                 label="优先级（0–10000，越小越优先）"
+                hintText="任意整数，留空默认 100"
                 min={0}
                 max={10000}
-                step={10}
+                step={1}
                 value={grantPriority}
                 onInput={(e) => {
                   const val = (e.currentTarget as unknown as { value: number | null }).value;
-                  if (typeof val === "number" && !Number.isNaN(val)) setGrantPriority(val);
+                  if (val === null) {
+                    setGrantPriority(null);
+                  } else if (typeof val === "number" && !Number.isNaN(val)) {
+                    setGrantPriority(val);
+                  }
+                }}
+                onChange={(e) => {
+                  const val = (e.currentTarget as unknown as { value: number | null }).value;
+                  if (val === null) {
+                    setGrantPriority(null);
+                  } else if (typeof val === "number" && !Number.isNaN(val)) {
+                    setGrantPriority(val);
+                  }
                 }}
               />
             </div>
@@ -1156,6 +1242,112 @@ export function AdminApp() {
             onClick={() => grantFormRef.current?.requestSubmit()}
           >
             {grantSaving ? "保存中…" : "保存规则"}
+          </M3eButton>
+        </div>
+      </M3eDialog>
+
+      {/* Global One-time Worker Secret Reveal Dialog (always available from any tab/FAB) */}
+      <M3eDialog
+        className="gw-dialog-wide"
+        open={Boolean(revealedSecret)}
+        disableClose
+        onClosed={() => setRevealedSecret(null)}
+      >
+        <span slot="header">{revealedSecret?.title}</span>
+        {revealedSecret ? (
+          <div key={secretRevealSession} className="gw-dialog-body">
+            <M3eCallout variant="tertiary">
+              <M3eIcon slot="icon" variant="rounded" name="security" />
+              <span slot="label">凭据仅展示一次</span>
+              关闭此弹窗后网关不会再返回明文 API Token，请立即写入目标 Worker 的环境变量中。
+            </M3eCallout>
+
+            <div className="gw-secret-card">
+              <div className="gw-secret-header">
+                <span>BOT_GATEWAY_API_TOKEN（Worker → Gateway Bearer）</span>
+                <div className="gw-action-row">
+                  <M3eButton variant="text" size="extra-small" toggle selected={apiSecretRevealed}>
+                    显示明文
+                    <span slot="selected">隐藏明文</span>
+                    <M3eSecretToggle htmlFor="gw-reveal-api-token" />
+                  </M3eButton>
+                  <M3eButton
+                    variant="tonal"
+                    size="extra-small"
+                    onClick={() => void copyToClipboard(revealedSecret.apiToken, "已复制 API Token")}
+                  >
+                    <M3eIcon slot="icon" variant="rounded" name="content_copy" />
+                    复制
+                  </M3eButton>
+                </div>
+              </div>
+              <M3eSecret
+                id="gw-reveal-api-token"
+                className="gw-secret-value"
+                revealed={apiSecretRevealed}
+                onRevealed={() => setApiSecretRevealed(true)}
+                onConcealed={() => setApiSecretRevealed(false)}
+              >
+                <span slot="placeholder">gw_wrk_••••••••••••••••••••••••••••••••</span>
+                <span>{revealedSecret.apiToken}</span>
+              </M3eSecret>
+            </div>
+
+            {revealedSecret.signingSecret ? (
+              <div className="gw-secret-card">
+                <div className="gw-secret-header">
+                  <span>BOT_GATEWAY_SIGNING_SECRET（Gateway → Worker HMAC）</span>
+                  <div className="gw-action-row">
+                    <M3eButton variant="text" size="extra-small" toggle selected={signSecretRevealed}>
+                      显示明文
+                      <span slot="selected">隐藏明文</span>
+                      <M3eSecretToggle htmlFor="gw-reveal-sign-secret" />
+                    </M3eButton>
+                    <M3eButton
+                      variant="tonal"
+                      size="extra-small"
+                      onClick={() =>
+                        void copyToClipboard(revealedSecret.signingSecret!, "已复制 Signing Secret")
+                      }
+                    >
+                      <M3eIcon slot="icon" variant="rounded" name="content_copy" />
+                      复制
+                    </M3eButton>
+                  </div>
+                </div>
+                <M3eSecret
+                  id="gw-reveal-sign-secret"
+                  className="gw-secret-value"
+                  revealed={signSecretRevealed}
+                  onRevealed={() => setSignSecretRevealed(true)}
+                  onConcealed={() => setSignSecretRevealed(false)}
+                >
+                  <span slot="placeholder">gw_sec_••••••••••••••••••••••••••••••••</span>
+                  <span>{revealedSecret.signingSecret}</span>
+                </M3eSecret>
+              </div>
+            ) : null}
+
+            <div className="gw-field-group">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <span className="gw-field-label">.env 快捷片段</span>
+                <M3eButton
+                  variant="outlined"
+                  size="extra-small"
+                  onClick={() => void copyToClipboard(envSnippetReal, "已复制 .env 配置片段")}
+                >
+                  <M3eIcon slot="icon" variant="rounded" name="content_copy" />
+                  一键复制 .env
+                </M3eButton>
+              </div>
+              <pre className="gw-env-pre">{envSnippetDisplay}</pre>
+            </div>
+          </div>
+        ) : null}
+        <div slot="actions" style={{ display: "flex", justifyContent: "flex-end", width: "100%" }}>
+          <M3eButton variant="filled" onClick={() => setRevealedSecret(null)}>
+            <M3eIcon slot="icon" variant="rounded" name="done_all" />
+            我已妥善保存
           </M3eButton>
         </div>
       </M3eDialog>

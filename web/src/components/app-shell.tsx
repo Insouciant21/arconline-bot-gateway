@@ -103,9 +103,12 @@ export function AppShell({
   });
   const [themeOpen, setThemeOpen] = React.useState(false);
   const [hexDraft, setHexDraft] = React.useState(theme.color);
+  const hexFocusedRef = React.useRef(false);
 
   React.useEffect(() => {
-    setHexDraft(theme.color);
+    if (!hexFocusedRef.current) {
+      setHexDraft(theme.color);
+    }
   }, [theme.color]);
 
   const currentMeta = TAB_META[activeTab];
@@ -130,13 +133,31 @@ export function AppShell({
 
   const handleHexInput = (raw: string) => {
     setHexDraft(raw);
-    const parsed = normalizeHex(raw);
-    if (parsed) {
-      onChangeTheme({ ...theme, color: parsed });
+    const trimmed = raw.trim();
+    const withHash = trimmed.startsWith("#") ? trimmed : `#${trimmed}`;
+    // Only apply live preview on full 6-digit hex so typing #123456 doesn't expand #123 prematurely.
+    if (/^#[0-9a-fA-F]{6}$/.test(withHash)) {
+      onChangeTheme({ ...theme, color: withHash.toUpperCase() });
     }
   };
 
-  const hexInvalid = Boolean(hexDraft.trim()) && !normalizeHex(hexDraft);
+  const handleHexBlur = () => {
+    hexFocusedRef.current = false;
+    const parsed = normalizeHex(hexDraft);
+    if (parsed) {
+      setHexDraft(parsed);
+      if (parsed !== theme.color) {
+        onChangeTheme({ ...theme, color: parsed });
+      }
+    } else {
+      setHexDraft(theme.color);
+    }
+  };
+
+  const hexInvalid =
+    Boolean(hexDraft.trim()) &&
+    !normalizeHex(hexDraft) &&
+    !/^#?[0-9a-fA-F]{0,6}$/.test(hexDraft.trim());
 
   return (
     <div className="gw-shell">
@@ -426,6 +447,8 @@ export function AppShell({
                 error={hexInvalid}
                 errorText="请输入 6 位十六进制颜色，如 #5B52D6"
                 hintText="输入合法 Hex 或点击左侧色块实时生成动态色板"
+                onFocus={() => { hexFocusedRef.current = true; }}
+                onBlur={handleHexBlur}
                 onInput={(e) => handleHexInput((e.currentTarget as unknown as { value: string }).value)}
               />
             </div>

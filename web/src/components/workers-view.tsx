@@ -1,17 +1,14 @@
 import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
 import { M3eButtonGroup } from "@m3e/react/button-group";
-import { M3eCallout } from "@m3e/react/callout";
 import { M3eCard } from "@m3e/react/card";
 import { M3eChip, M3eChipSet, M3eFilterChip, M3eFilterChipSet } from "@m3e/react/chips";
-import { M3eDialog } from "@m3e/react/dialog";
 import { M3eExpansionPanel } from "@m3e/react/expansion-panel";
 import { M3eHeading } from "@m3e/react/heading";
 import { M3eIcon } from "@m3e/react/icon";
 import { M3eIconButton } from "@m3e/react/icon-button";
 import { M3eLinearProgressIndicator } from "@m3e/react/progress-indicator";
 import { M3eSearchBar } from "@m3e/react/search";
-import { M3eSecret, M3eSecretToggle } from "@m3e/react/secret";
 import { M3eShape } from "@m3e/react/shape";
 import { M3eSwitch } from "@m3e/react/switch";
 import { M3eTooltip } from "@m3e/react/tooltip";
@@ -22,13 +19,6 @@ import {
   type PingResult,
   type WorkerItem,
 } from "@/lib/api";
-
-export interface RevealedSecretPayload {
-  title: string;
-  workerId: string;
-  apiToken: string;
-  signingSecret?: string;
-}
 
 interface WorkersViewProps {
   workers: WorkerItem[];
@@ -41,8 +31,6 @@ interface WorkersViewProps {
   onPingWorker: (worker: WorkerItem) => void;
   onRotateToken: (worker: WorkerItem) => void;
   onDeleteWorker: (worker: WorkerItem) => void;
-  revealedSecret: RevealedSecretPayload | null;
-  onCloseSecret: () => void;
 }
 
 export function WorkersView({
@@ -56,8 +44,6 @@ export function WorkersView({
   onPingWorker,
   onRotateToken,
   onDeleteWorker,
-  revealedSecret,
-  onCloseSecret,
 }: WorkersViewProps) {
   const [kindFilter, setKindFilter] = React.useState<"all" | "interactive" | "push">("all");
   const [query, setQuery] = React.useState("");
@@ -76,15 +62,6 @@ export function WorkersView({
       );
     });
   }, [workers, kindFilter, query]);
-
-  const envSnippet = React.useMemo(() => {
-    if (!revealedSecret) return "";
-    const lines = [`BOT_GATEWAY_API_TOKEN=${revealedSecret.apiToken}`];
-    if (revealedSecret.signingSecret) {
-      lines.push(`BOT_GATEWAY_SIGNING_SECRET=${revealedSecret.signingSecret}`);
-    }
-    return lines.join("\n");
-  }, [revealedSecret]);
 
   return (
     <>
@@ -356,100 +333,6 @@ export function WorkersView({
           })}
         </div>
       )}
-
-      {/* One-time Secret Reveal Dialog using M3eSecret + .env Snippet */}
-      <M3eDialog
-        className="gw-dialog-wide"
-        open={Boolean(revealedSecret)}
-        disableClose
-        onClosed={onCloseSecret}
-      >
-        <span slot="header">{revealedSecret?.title}</span>
-        {revealedSecret ? (
-          <div className="gw-dialog-body">
-            <M3eCallout variant="tertiary">
-              <M3eIcon slot="icon" variant="rounded" name="security" />
-              <span slot="label">凭据仅展示一次</span>
-              关闭此弹窗后网关不会再返回明文 API Token，请立即写入目标 Worker 的环境变量中。
-            </M3eCallout>
-
-            <div className="gw-secret-card">
-              <div className="gw-secret-header">
-                <span>BOT_GATEWAY_API_TOKEN（Worker → Gateway Bearer）</span>
-                <div className="gw-action-row">
-                  <M3eButton variant="text" size="extra-small" toggle selected>
-                    显示明文
-                    <span slot="selected">隐藏明文</span>
-                    <M3eSecretToggle htmlFor="gw-reveal-api-token" />
-                  </M3eButton>
-                  <M3eButton
-                    variant="tonal"
-                    size="extra-small"
-                    onClick={() => void copyToClipboard(revealedSecret.apiToken, "已复制 API Token")}
-                  >
-                    <M3eIcon slot="icon" variant="rounded" name="content_copy" />
-                    复制
-                  </M3eButton>
-                </div>
-              </div>
-              <M3eSecret id="gw-reveal-api-token" className="gw-secret-value" revealed>
-                <span slot="placeholder">gw_wrk_••••••••••••••••••••••••••••••••</span>
-                <span>{revealedSecret.apiToken}</span>
-              </M3eSecret>
-            </div>
-
-            {revealedSecret.signingSecret ? (
-              <div className="gw-secret-card">
-                <div className="gw-secret-header">
-                  <span>BOT_GATEWAY_SIGNING_SECRET（Gateway → Worker HMAC）</span>
-                  <div className="gw-action-row">
-                    <M3eButton variant="text" size="extra-small" toggle selected>
-                      显示明文
-                      <span slot="selected">隐藏明文</span>
-                      <M3eSecretToggle htmlFor="gw-reveal-sign-secret" />
-                    </M3eButton>
-                    <M3eButton
-                      variant="tonal"
-                      size="extra-small"
-                      onClick={() =>
-                        void copyToClipboard(revealedSecret.signingSecret!, "已复制 Signing Secret")
-                      }
-                    >
-                      <M3eIcon slot="icon" variant="rounded" name="content_copy" />
-                      复制
-                    </M3eButton>
-                  </div>
-                </div>
-                <M3eSecret id="gw-reveal-sign-secret" className="gw-secret-value" revealed>
-                  <span slot="placeholder">gw_sec_••••••••••••••••••••••••••••••••</span>
-                  <span>{revealedSecret.signingSecret}</span>
-                </M3eSecret>
-              </div>
-            ) : null}
-
-            <div className="gw-field-group">
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <span className="gw-field-label">.env 快捷片段</span>
-                <M3eButton
-                  variant="outlined"
-                  size="extra-small"
-                  onClick={() => void copyToClipboard(envSnippet, "已复制 .env 配置片段")}
-                >
-                  <M3eIcon slot="icon" variant="rounded" name="content_copy" />
-                  一键复制 .env
-                </M3eButton>
-              </div>
-              <pre className="gw-env-pre">{envSnippet}</pre>
-            </div>
-          </div>
-        ) : null}
-        <div slot="actions" style={{ display: "flex", justifyContent: "flex-end", width: "100%" }}>
-          <M3eButton variant="filled" onClick={onCloseSecret}>
-            <M3eIcon slot="icon" variant="rounded" name="done_all" />
-            我已妥善保存
-          </M3eButton>
-        </div>
-      </M3eDialog>
     </>
   );
 }

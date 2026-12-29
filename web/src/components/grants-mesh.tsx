@@ -31,7 +31,7 @@ interface Point {
 
 interface DragNodeState {
   key: string;
-  startClient: Point;
+  startWorld: Point;
   originPos: Point;
   moved: boolean;
 }
@@ -40,7 +40,9 @@ interface ConnectDragState {
   fromKind: "bot" | "worker";
   fromId: string;
   fromPort: Point;
+  startClient: Point;
   cursor: Point;
+  moved: boolean;
 }
 
 const NODE_W = 212;
@@ -108,50 +110,80 @@ export function GrantsMesh({
   onDeleteGrant,
 }: GrantsMeshProps) {
   const svgRef = React.useRef<SVGSVGElement | null>(null);
+  const worldGroupRef = React.useRef<SVGGElement | null>(null);
+  const userMovedRef = React.useRef<Set<string>>(new Set());
+
   const [positions, setPositions] = React.useState<Record<string, Point>>(() =>
     buildAutoLayout(bots, workers),
   );
   const [zoom, setZoom] = React.useState(1);
   const [pan, setPan] = React.useState<Point>({ x: 0, y: 0 });
-  const [panning, setPanning] = React.useState<{ start: Point; origin: Point } | null>(null);
+  const [panning, setPanning] = React.useState<{ startSvg: Point; origin: Point } | null>(null);
   const [dragNode, setDragNode] = React.useState<DragNodeState | null>(null);
   const [connectDrag, setConnectDrag] = React.useState<ConnectDragState | null>(null);
   const [armedSource, setArmedSource] = React.useState<{ kind: "bot" | "worker"; id: string } | null>(null);
   const [hoverNodeKey, setHoverNodeKey] = React.useState<string | null>(null);
   const [selectedEdgeKey, setSelectedEdgeKey] = React.useState<string | null>(null);
 
-  // Sync new/removed nodes without blowing away user-dragged coordinates
+  // Keep user-dragged nodes where placed; place all other/new nodes in collision-free auto slots.
   React.useEffect(() => {
     setPositions((prev) => {
       const fresh = buildAutoLayout(bots, workers);
+      const validKeys = new Set(Object.keys(fresh));
+      for (const movedKey of [...userMovedRef.current]) {
+        if (!validKeys.has(movedKey)) userMovedRef.current.delete(movedKey);
+      }
+
       const next: Record<string, Point> = {};
+      const occupied: Point[] = [];
+      for (const k of Object.keys(fresh)) {
+        if (userMovedRef.current.has(k) && prev[k]) {
+          next[k] = prev[k];
+          occupied.push(prev[k]);
+        }
+      }
+
+      const collides = (candidate: Point) =>
+        occupied.some(
+          (o) => Math.abs(o.x - candidate.x) < NODE_W - 16 && Math.abs(o.y - candidate.y) < NODE_H + 12,
+        );
+
       for (const [k, pt] of Object.entries(fresh)) {
-        next[k] = prev[k] ?? pt;
+        if (next[k]) continue;
+        const placed = { ...pt };
+        while (collides(placed)) {
+          placed.y += ROW_GAP;
+        }
+        next[k] = placed;
+        occupied.push(placed);
       }
       return next;
     });
   }, [bots, workers]);
 
-  const toWorldPoint = React.useCallback(
-    (clientX: number, clientY: number): Point => {
-      const svg = svgRef.current;
-      if (!svg) return { x: 0, y: 0 };
-      const rect = svg.getBoundingClientRect();
-      const vbWidth = 920;
-      const vbHeight = compact ? 370 : 540;
-      const scaleX = vbWidth / Math.max(rect.width, 1);
-      const scaleY = vbHeight / Math.max(rect.height, 1);
-      const sx = (clientX - rect.left) * scaleX;
-      const sy = (clientY - rect.top) * scaleY;
-      return {
-        x: (sx - pan.x) / zoom,
-        y: (sy - pan.y) / zoom,
-      };
-    },
-    [compact, pan.x, pan.y, zoom],
-  );
+  const toSvgPoint = React.useCallback((clientX: number, clientY: number): Point => {
+    const svg = svgRef.current;
+    const ctm = svg?.getScreenCTM();
+    if (ctm) {
+      const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
+      return { x: pt.x, y: pt.y };
+    }
+    return { x: 0, y: 0 };
+  }, []);
+
+  const toWorldPoint = React.useCallback((clientX: number, clientY: number): Point => {
+    const g = worldGroupRef.current;
+    const ctm = g?.getScreenCTM();
+    if (ctm) {
+      const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
+      return { x: pt.x, y: pt.y };
+    }
+    const svgPt = toSvgPoint(clientX, clientY);
+    return { x: (svgPt.x - pan.x) / zoom, y: (svgPt.y - pan.y) / zoom };
+  }, [pan.x, pan.y, toSvgPoint, zoom]);
 
   const resetView = () => {
+    userMovedRef.current.clear();
     setPositions(buildAutoLayout(bots, workers));
     setZoom(1);
     setPan({ x: 0, y: 0 });
@@ -174,26 +206,28 @@ export function GrantsMesh({
     setSelectedEdgeKey(null);
     setArmedSource(null);
     e.currentTarget.setPointerCapture(e.pointerId);
-    setPanning({ start: { x: e.clientX, y: e.clientY }, origin: { ...pan } });
+    setPanning({ startSvg: toSvgPoint(e.clientX, e.clientY), origin: { ...pan } });
   };
 
   const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (connectDrag) {
       const world = toWorldPoint(e.clientX, e.clientY);
-      setConnectDrag((curr) => (curr ? { ...curr, cursor: world } : null));
+      const moved =
+        connectDrag.moved ||
+        Math.hypot(e.clientX - connectDrag.startClient.x, e.clientY - connectDrag.startClient.y) > 5;
+      setConnectDrag((curr) => (curr ? { ...curr, cursor: world, moved } : null));
       return;
     }
     if (dragNode) {
-      const svg = svgRef.current;
-      if (!svg) return;
-      const rect = svg.getBoundingClientRect();
-      const vbWidth = 920;
-      const vbHeight = compact ? 370 : 540;
-      const dx = ((e.clientX - dragNode.startClient.x) * (vbWidth / Math.max(rect.width, 1))) / zoom;
-      const dy = ((e.clientY - dragNode.startClient.y) * (vbHeight / Math.max(rect.height, 1))) / zoom;
+      const worldNow = toWorldPoint(e.clientX, e.clientY);
+      const dx = worldNow.x - dragNode.startWorld.x;
+      const dy = worldNow.y - dragNode.startWorld.y;
       const moved = dragNode.moved || Math.hypot(dx, dy) > 4;
-      if (moved !== dragNode.moved) {
-        setDragNode((curr) => (curr ? { ...curr, moved: true } : null));
+      if (moved) {
+        userMovedRef.current.add(dragNode.key);
+        if (!dragNode.moved) {
+          setDragNode((curr) => (curr ? { ...curr, moved: true } : null));
+        }
       }
       setPositions((prev) => ({
         ...prev,
@@ -205,52 +239,15 @@ export function GrantsMesh({
       return;
     }
     if (panning) {
-      const svg = svgRef.current;
-      if (!svg) return;
-      const rect = svg.getBoundingClientRect();
-      const vbWidth = 920;
-      const vbHeight = compact ? 370 : 540;
-      const dx = (e.clientX - panning.start.x) * (vbWidth / Math.max(rect.width, 1));
-      const dy = (e.clientY - panning.start.y) * (vbHeight / Math.max(rect.height, 1));
-      setPan({ x: panning.origin.x + dx, y: panning.origin.y + dy });
+      const svgNow = toSvgPoint(e.clientX, e.clientY);
+      setPan({
+        x: panning.origin.x + (svgNow.x - panning.startSvg.x),
+        y: panning.origin.y + (svgNow.y - panning.startSvg.y),
+      });
     }
   };
 
-  const handlePointerUp = () => {
-    if (connectDrag) {
-      // Hit-test drop against opposite-side nodes
-      const pt = connectDrag.cursor;
-      if (connectDrag.fromKind === "bot") {
-        const hitWorker = workers.find((w) => {
-          const p = positions[`worker:${w.id}`];
-          return p && pt.x >= p.x - 18 && pt.x <= p.x + NODE_W + 12 && pt.y >= p.y - 12 && pt.y <= p.y + NODE_H + 12;
-        });
-        if (hitWorker) {
-          onConnectPair(connectDrag.fromId, hitWorker.id);
-        }
-      } else {
-        const hitBot = bots.find((b) => {
-          const p = positions[`bot:${b.id}`];
-          return p && pt.x >= p.x - 12 && pt.x <= p.x + NODE_W + 18 && pt.y >= p.y - 12 && pt.y <= p.y + NODE_H + 12;
-        });
-        if (hitBot) {
-          onConnectPair(hitBot.id, connectDrag.fromId);
-        }
-      }
-      setConnectDrag(null);
-    }
-    setDragNode(null);
-    setPanning(null);
-  };
-
-  const startPortConnect = (kind: "bot" | "worker", id: string, e: React.PointerEvent) => {
-    e.stopPropagation();
-    const port = kind === "bot" ? botPort(id) : workerPort(id);
-    setConnectDrag({ fromKind: kind, fromId: id, fromPort: port, cursor: port });
-  };
-
-  const handlePortClick = (kind: "bot" | "worker", id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handlePortTap = (kind: "bot" | "worker", id: string) => {
     if (!armedSource) {
       setArmedSource({ kind, id });
       return;
@@ -267,6 +264,70 @@ export function GrantsMesh({
     } else {
       setArmedSource({ kind, id });
     }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (connectDrag) {
+      if (!connectDrag.moved) {
+        handlePortTap(connectDrag.fromKind, connectDrag.fromId);
+      } else {
+        const pt = toWorldPoint(e.clientX, e.clientY);
+        if (connectDrag.fromKind === "bot") {
+          const hitWorker = workers.find((w) => {
+            const p = positions[`worker:${w.id}`];
+            return (
+              p &&
+              pt.x >= p.x - 18 &&
+              pt.x <= p.x + NODE_W + 12 &&
+              pt.y >= p.y - 12 &&
+              pt.y <= p.y + NODE_H + 12
+            );
+          });
+          if (hitWorker) {
+            setArmedSource(null);
+            onConnectPair(connectDrag.fromId, hitWorker.id);
+          }
+        } else {
+          const hitBot = bots.find((b) => {
+            const p = positions[`bot:${b.id}`];
+            return (
+              p &&
+              pt.x >= p.x - 12 &&
+              pt.x <= p.x + NODE_W + 18 &&
+              pt.y >= p.y - 12 &&
+              pt.y <= p.y + NODE_H + 12
+            );
+          });
+          if (hitBot) {
+            setArmedSource(null);
+            onConnectPair(hitBot.id, connectDrag.fromId);
+          }
+        }
+      }
+      setConnectDrag(null);
+    }
+    setDragNode(null);
+    setPanning(null);
+  };
+
+  const cancelPointerInteractions = () => {
+    setConnectDrag(null);
+    setDragNode(null);
+    setPanning(null);
+  };
+
+  const startPortConnect = (kind: "bot" | "worker", id: string, e: React.PointerEvent) => {
+    e.stopPropagation();
+    svgRef.current?.setPointerCapture(e.pointerId);
+    const port = kind === "bot" ? botPort(id) : workerPort(id);
+    setConnectDrag({
+      fromKind: kind,
+      fromId: id,
+      fromPort: port,
+      startClient: { x: e.clientX, y: e.clientY },
+      cursor: port,
+      moved: false,
+    });
   };
 
   const selectedGrant = React.useMemo(
@@ -367,9 +428,10 @@ export function GrantsMesh({
         onPointerDown={handleBackgroundPointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerCancel={cancelPointerInteractions}
+        onLostPointerCapture={cancelPointerInteractions}
       >
-        <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
+        <g ref={worldGroupRef} transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
           {/* Column headers */}
           <text
             x={BOT_COL_X + 6}
@@ -513,7 +575,7 @@ export function GrantsMesh({
           })}
 
           {/* Live Drag-to-Connect Ghost Wire */}
-          {connectDrag ? (
+          {connectDrag && connectDrag.moved ? (
             <path
               d={
                 connectDrag.fromKind === "bot"
@@ -550,7 +612,7 @@ export function GrantsMesh({
                   svgRef.current?.setPointerCapture(e.pointerId);
                   setDragNode({
                     key,
-                    startClient: { x: e.clientX, y: e.clientY },
+                    startWorld: toWorldPoint(e.clientX, e.clientY),
                     originPos: { ...pos },
                     moved: false,
                   });
@@ -636,7 +698,6 @@ export function GrantsMesh({
                   stroke="var(--md-sys-color-primary)"
                   strokeWidth={2.4}
                   onPointerDown={(e) => startPortConnect("bot", bot.id, e)}
-                  onClick={(e) => handlePortClick("bot", bot.id, e)}
                 />
               </g>
             );
@@ -663,7 +724,7 @@ export function GrantsMesh({
                   svgRef.current?.setPointerCapture(e.pointerId);
                   setDragNode({
                     key,
-                    startClient: { x: e.clientX, y: e.clientY },
+                    startWorld: toWorldPoint(e.clientX, e.clientY),
                     originPos: { ...pos },
                     moved: false,
                   });
@@ -737,7 +798,6 @@ export function GrantsMesh({
                   stroke="var(--md-sys-color-tertiary)"
                   strokeWidth={2.4}
                   onPointerDown={(e) => startPortConnect("worker", worker.id, e)}
-                  onClick={(e) => handlePortClick("worker", worker.id, e)}
                 />
               </g>
             );

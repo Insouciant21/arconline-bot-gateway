@@ -24,10 +24,12 @@ import {
   type Platform,
   type RoutingPreview,
   type Scene,
+  type WorkerItem,
 } from "@/lib/api";
 
 interface BotsViewProps {
   bots: BotItem[];
+  workers: WorkerItem[];
   grants: GrantItem[];
   publicBaseUrl: string | null;
   busyKey: string | null;
@@ -45,6 +47,7 @@ interface BotsViewProps {
 
 export function BotsView({
   bots,
+  workers,
   grants,
   publicBaseUrl,
   busyKey,
@@ -97,6 +100,27 @@ export function BotsView({
     if (routeScene === "all") return routePreview.conflicts;
     return routePreview.conflicts.filter((c) => !c.scene || c.scene === routeScene);
   }, [routePreview, routeScene]);
+
+  const fallbackByScene = React.useMemo(() => {
+    const empty: Record<Scene, string | null> = { c2c: null, group: null };
+    if (!routePreviewBot) return empty;
+    const activeWorkerIds = new Set(
+      workers.filter((w) => w.enabled && Boolean(w.endpointUrl)).map((w) => w.id),
+    );
+    const botGrants = grants.filter(
+      (g) => g.botId === routePreviewBot.id && g.enabled && g.inboundMode !== "disabled" && activeWorkerIds.has(g.workerId),
+    );
+    const resolveScene = (scene: Scene): string | null => {
+      const candidates = botGrants
+        .filter((g) => g.allowedScenes.includes(scene))
+        .sort((a, b) => a.priority - b.priority || a.workerId.localeCompare(b.workerId));
+      const exclusive = candidates.find((g) => g.inboundMode === "exclusive");
+      if (exclusive) return exclusive.workerId;
+      const fallback = candidates.find((g) => g.inboundMode === "default");
+      return fallback?.workerId ?? null;
+    };
+    return { c2c: resolveScene("c2c"), group: resolveScene("group") };
+  }, [grants, routePreviewBot, workers]);
 
   return (
     <>
@@ -384,12 +408,36 @@ export function BotsView({
                   </M3eButtonSegment>
                 </M3eSegmentedButton>
 
-                {routePreview.defaultWorkerId ? (
-                  <span className="gw-status-pill tertiary">
-                    <M3eIcon variant="rounded" name="alt_route" />
-                    默认兜底：{routePreview.defaultWorkerId}
-                  </span>
-                ) : null}
+                <div className="gw-meta-chips">
+                  {routeScene === "all" ? (
+                    fallbackByScene.c2c && fallbackByScene.c2c === fallbackByScene.group ? (
+                      <span className="gw-status-pill tertiary">
+                        <M3eIcon variant="rounded" name="alt_route" />
+                        全场景兜底：{fallbackByScene.c2c}
+                      </span>
+                    ) : (
+                      <>
+                        {fallbackByScene.c2c ? (
+                          <span className="gw-status-pill tertiary">
+                            <M3eIcon variant="rounded" name="alt_route" />
+                            私聊兜底：{fallbackByScene.c2c}
+                          </span>
+                        ) : null}
+                        {fallbackByScene.group ? (
+                          <span className="gw-status-pill tertiary">
+                            <M3eIcon variant="rounded" name="alt_route" />
+                            群聊兜底：{fallbackByScene.group}
+                          </span>
+                        ) : null}
+                      </>
+                    )
+                  ) : fallbackByScene[routeScene] ? (
+                    <span className="gw-status-pill tertiary">
+                      <M3eIcon variant="rounded" name="alt_route" />
+                      {SCENE_LABELS[routeScene]}兜底：{fallbackByScene[routeScene]}
+                    </span>
+                  ) : null}
+                </div>
               </div>
 
               {filteredConflicts.length > 0 ? (

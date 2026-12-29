@@ -120,10 +120,10 @@ export function LoginView({
               autocomplete="current-password"
               value={secret}
               required
-              error={Boolean(error)}
               showPasswordLabel="显示密钥"
               hidePasswordLabel="隐藏密钥"
               onInput={(e) => onSecretChange((e.currentTarget as unknown as { value: string }).value)}
+              onClear={() => onSecretChange("")}
             />
 
             {error ? (
