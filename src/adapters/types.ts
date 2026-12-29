@@ -35,6 +35,12 @@ export interface NormalizedInboundMessage {
     refMsgIdx?: string;
     msgIdx?: string;
   };
+  /** Verbatim platform message object (`payload.d` for QQ, `update.message` for Telegram) passed through
+   *  for Workers that need fields not modelled by the canonical envelope (e.g. `msg_elements` quoted
+   *  content, `entities` text_link URLs, `reply_to_message`, native attachment file_ids).
+   *  For QQ, `message_scene.ext` entries carrying `auth_token` are stripped to avoid leaking platform
+   *  context credentials; all other fields are unmodified. */
+  raw?: Record<string, unknown>;
   maxReplyMessages: number;
 }
 

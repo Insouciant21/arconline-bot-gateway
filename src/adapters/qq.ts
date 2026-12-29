@@ -97,6 +97,19 @@ function stripLeadingGroupMention(raw: string | undefined, mentions?: QqMessageD
   return text.trim();
 }
 
+function buildRawMessagePayload(data: QqMessageData): Record<string, unknown> {
+  // Shallow-clone top-level object and filter `auth_token=` out of message_scene.ext so no platform
+  // context credential leaks to Workers, while preserving msg_elements, ark_data, nudge, etc. verbatim.
+  const cloned: Record<string, unknown> = { ...(data as unknown as Record<string, unknown>) };
+  if (data.message_scene && Array.isArray(data.message_scene.ext)) {
+    cloned.message_scene = {
+      ...data.message_scene,
+      ext: data.message_scene.ext.filter((item) => typeof item === "string" && !item.startsWith("auth_token=")),
+    };
+  }
+  return cloned;
+}
+
 function parseSceneExt(raw: unknown): Record<string, string> {
   if (!Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
@@ -241,6 +254,7 @@ export class QqAdapter implements ChannelAdapter {
           attachments,
           ...(mentions.length > 0 ? { mentions } : {}),
           ...(replyTo ? { replyTo } : {}),
+          raw: buildRawMessagePayload(data),
           maxReplyMessages: QqAdapter.c2cMaxReplyMessages,
         },
       };
@@ -261,6 +275,7 @@ export class QqAdapter implements ChannelAdapter {
           attachments,
           ...(mentions.length > 0 ? { mentions } : {}),
           ...(replyTo ? { replyTo } : {}),
+          raw: buildRawMessagePayload(data),
           maxReplyMessages: this.maxReplyMessages,
         },
       };

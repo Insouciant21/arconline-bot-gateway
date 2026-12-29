@@ -110,7 +110,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - 匹配成功时投递给该 Worker：`command = { "name": "start", "args": [...], "rawArgs": "<payload>", "matchedRoute": "/start" }`。
   - **场景与命令约束**：若 Worker Manifest 显式声明了 `name: "start"` 且其 `scenes` 不包含当前场景（例如 `start.scenes = ["c2c"]` 仅限私聊绑定），则群聊深链同样不会触发该 Worker，而是回退为本地帮助菜单（帮助回复也会携带原消息的 `threadId` 留在原话题内）。
   - **寻址格式严格校验**：仅对 `/start` 或格式合法的 `/start@<username>`（`@` 后 3–32 位字母/数字/下划线）匹配深链；畸形地址（如 `/start@`）只回本地帮助。
-  - **安全隔离**：如果没有匹配的 `startPrefixes`（或全部候选均被场景限制排除），网关**不会**把深链参数交给 `default`/`exclusive` 兜底 Worker（避免绑定 token 泄漏给无关服务），而是回复普通帮助菜单。仅配置 `startPrefixes` 且深链在当前场景可用的 Worker 在路由诊断中视为有可用入口，不会误报 `NO_EFFECTIVE_ROUTES`。
+  - **安全隔离**：如果没有匹配的 `startPrefixes`（或全部候选均被场景限制排除），网关**不会**把深链参数交给 `default`/`exclusive` 兜底 Worker（避免绑定 token 泄漏给无关服务），而是回复普通帮助菜单。同样地，当用户「引用/回复」一条 `/start <payload>` 消息时，`event.raw.reply_to_message`（含嵌套引用链）里的深链参数文本与实体也只会对拥有该前缀授权的接收 Worker 透传，对其他 Worker 会被剥除。仅配置 `startPrefixes` 且深链在当前场景可用的 Worker 在路由诊断中视为有可用入口，不会误报 `NO_EFFECTIVE_ROUTES`。
   - `startPrefixes` 元素须匹配 `/^[A-Za-z0-9][A-Za-z0-9_-]{0,29}$/`（大小写敏感匹配；符合 Telegram 深链参数字符集 `[A-Za-z0-9_-]`）。
 
 **`manifest` 字段约束**：
@@ -178,7 +178,11 @@ Worker 返回 `HTTP 200` 合法 JSON：
 - `reply.maxMessages`：当前平台与场景单条消息允许的被动回复条数上限（QQ 单聊为 `4`、QQ 群聊默认 `5`、Telegram 网关额度为 `20`）。注意 `pendingNotice` 若实际发出也会占用其中一个名额（例如 QQ 单聊先发了「正在处理」，后续正式回复最多还能发 3 条）。
 - `event.text`：QQ 单聊取平台正文；QQ 群聊仅在平台 `mentions` 标记 `is_you: true` 确认是机器人自身时剥离开头的 `@机器人` 前缀，**正文中或开头用户 `@` 的其他成员（如 `<@member_openid>`）都会保留**（群场景 `mentions` 非空时其结构见 `event.mentions`）。
 - `mentions`（可选）：消息中明确 `@` 的其他用户列表（QQ 群聊场景由平台 `mentions` 提供，已排除机器人自身）。
-- `replyTo`（可选）：QQ 消息上下文索引（`refMsgIdx` 为被引用消息索引，`msgIdx` 为当前消息索引；网关只透传这两个索引字段，绝不透传 `message_scene.ext` 中的 `auth_token`）。
+- `replyTo`（可选）：QQ 消息上下文索引（`refMsgIdx` 为被引用消息索引，`msgIdx` 为当前消息索引；注意非引用消息也可能带有 `msgIdx`，判断是否引用回复请看 `refMsgIdx` 或 `raw.message_type === 103`）。
+- `raw`（可选但默认提供）：**平台原始消息对象透传**，供需要完整平台字段的 Worker 直接使用，无需网关逐个包装字段：
+  - **QQ**：原始 `payload.d`（含 `msg_elements` 引用/嵌套消息原文、`ark_data`、`nudge`、`message_type`、`mentions`、完整 `attachments` 等）。唯一处理：`message_scene.ext` 中形如 `auth_token=...` 的平台鉴权令牌项会被剥除（防止泄露平台上下文令牌），`msg_idx`/`ref_msg_idx` 等其他项原样保留。
+  - **Telegram**：原始 `update.message`（含 `entities`/`caption_entities`——超链接 `text_link` 的真实 URL 在 `entities[].url` 中，无需在文本里正则猜；含 `reply_to_message` 被回复对象、媒体 `file_id`、视频/语音/贴纸等所有原生字段）。**唯一例外**：为防止深链绑定 token 旁路泄露，若 `reply_to_message`（含多层嵌套引用）中的 `text` 是带参数的 `/start <payload>`，仅当接收 Worker 本身就是该 payload 的 `startPrefixes` 授权归属者时才原样保留，否则会从该引用对象中剥除 `text`/`entities`（普通引用不受影响，原样透传）。
+- **非文本内容路由**：当消息只有视频/语音/贴纸/文件/纯引用（`text` 为空）时，无法匹配命令路由，会直接投递给当前场景 `default`/`exclusive` Worker（`command: null`）；若当前场景只有 `commands` 授权则安静忽略（不向群里发「未识别指令」提示）。TG 的入群/退群/改群名/置顶等纯管理服务事件仍然忽略。
 
 ### 3.3 Worker 的三种合法响应
 

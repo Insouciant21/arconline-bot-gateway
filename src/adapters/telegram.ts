@@ -60,11 +60,19 @@ interface TelegramMessage {
   chat: TelegramChat;
   text?: string;
   caption?: string;
-  photo?: Array<{ file_id: string; width: number; height: number }>;
-  document?: { file_id: string; file_name?: string; mime_type?: string };
+  photo?: Array<{ file_id: string; width: number; height: number; file_size?: number }>;
+  document?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
+  video?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number; width?: number; height?: number };
+  animation?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number; width?: number; height?: number };
+  voice?: { file_id: string; mime_type?: string; file_size?: number };
+  audio?: { file_id: string; file_name?: string; mime_type?: string; file_size?: number };
+  sticker?: { file_id: string; emoji?: string; file_size?: number };
+  video_note?: { file_id: string; length?: number; duration?: number; file_size?: number };
+  reply_to_message?: TelegramMessage;
   new_chat_members?: unknown[];
   left_chat_member?: unknown;
   new_chat_title?: string;
+  [key: string]: unknown;
 }
 
 interface TelegramUpdate {
@@ -140,12 +148,57 @@ function normalizeTelegramText(
   return { ignore: false, text: `${match[1]}${match[3] ?? ""}`.trim() };
 }
 
-function hasServicePayload(msg: TelegramMessage): boolean {
-  return Boolean(
-    (typeof msg.text === "string" && msg.text.trim()) ||
-    (typeof msg.caption === "string" && msg.caption.trim()) ||
+const TG_SERVICE_EVENT_FIELDS = [
+  "new_chat_members",
+  "left_chat_member",
+  "new_chat_title",
+  "new_chat_photo",
+  "delete_chat_photo",
+  "group_chat_created",
+  "supergroup_chat_created",
+  "channel_chat_created",
+  "message_auto_delete_timer_changed",
+  "migrate_to_chat_id",
+  "migrate_from_chat_id",
+  "pinned_message",
+  "proximity_alert_triggered",
+  "forum_topic_created",
+  "forum_topic_edited",
+  "forum_topic_closed",
+  "forum_topic_reopened",
+  "general_forum_topic_hidden",
+  "general_forum_topic_unhidden",
+];
+
+/**
+ * True only for messages that carry no user-authored content (admin/service events with no text/caption
+ * and no media/sticker). Pure content messages (video, voice, animation, sticker, audio, file, photo...)
+ * return false and are passed through to Workers with full `raw` payload.
+ */
+function isServiceOnlyMessage(msg: TelegramMessage): boolean {
+  if (typeof msg.text === "string" || typeof msg.caption === "string") return false;
+  if (TG_SERVICE_EVENT_FIELDS.some((key) => msg[key] !== undefined)) return true;
+  return !(
     msg.document ||
-    (msg.photo && msg.photo.length > 0),
+    (msg.photo && msg.photo.length > 0) ||
+    msg.video ||
+    msg.animation ||
+    msg.voice ||
+    msg.audio ||
+    msg.sticker ||
+    msg.video_note ||
+    msg.contact ||
+    msg.location ||
+    msg.poll ||
+    msg.venue ||
+    msg.dice ||
+    msg.game ||
+    msg.invoice ||
+    msg.paid_media ||
+    msg.giveaway ||
+    msg.story ||
+    msg.checklist ||
+    msg.suggested_post
   );
 }
 
@@ -239,9 +292,9 @@ export class TelegramAdapter implements ChannelAdapter {
       return { response: ack };
     }
 
-    // Ignore non-content service messages (member joins/leaves, title changes, pinned messages without text, etc.)
-    // unless they also carry user text/caption or supported media.
-    if (!hasServicePayload(msg)) {
+    // Ignore group admin service events without user text/caption (join/leave/title/pin etc.),
+    // while allowing pure content messages (video, voice, sticker, animation, etc.) through to Workers.
+    if (isServiceOnlyMessage(msg)) {
       return { response: ack };
     }
 
@@ -259,19 +312,66 @@ export class TelegramAdapter implements ChannelAdapter {
     }
 
     const attachments: NonNullable<AdapterWebhookResult["inbound"]>["attachments"] = [];
-    if (msg.document) {
+    // Telegram sends animations with BOTH `animation` and a compatibility `document`:
+    // prefer `animation` so Workers can tell it apart from a regular file.
+    if (msg.animation) {
+      attachments.push({
+        type: "animation",
+        ...(msg.animation.mime_type ? { mimeType: msg.animation.mime_type } : {}),
+        ...(msg.animation.file_name ? { fileName: msg.animation.file_name } : {}),
+        ...(typeof msg.animation.file_size === "number" ? { size: msg.animation.file_size } : {}),
+      });
+    } else if (msg.document) {
       attachments.push({
         type: "file",
         ...(msg.document.mime_type ? { mimeType: msg.document.mime_type } : {}),
         ...(msg.document.file_name ? { fileName: msg.document.file_name } : {}),
+        ...(typeof msg.document.file_size === "number" ? { size: msg.document.file_size } : {}),
+      });
+    } else if (msg.video) {
+      attachments.push({
+        type: "video",
+        ...(msg.video.mime_type ? { mimeType: msg.video.mime_type } : {}),
+        ...(msg.video.file_name ? { fileName: msg.video.file_name } : {}),
+        ...(typeof msg.video.file_size === "number" ? { size: msg.video.file_size } : {}),
+      });
+    } else if (msg.voice) {
+      attachments.push({
+        type: "voice",
+        ...(msg.voice.mime_type ? { mimeType: msg.voice.mime_type } : {}),
+        ...(typeof msg.voice.file_size === "number" ? { size: msg.voice.file_size } : {}),
+      });
+    } else if (msg.audio) {
+      attachments.push({
+        type: "audio",
+        ...(msg.audio.mime_type ? { mimeType: msg.audio.mime_type } : {}),
+        ...(msg.audio.file_name ? { fileName: msg.audio.file_name } : {}),
+        ...(typeof msg.audio.file_size === "number" ? { size: msg.audio.file_size } : {}),
+      });
+    } else if (msg.video_note) {
+      attachments.push({
+        type: "video_note",
+        ...(typeof msg.video_note.file_size === "number" ? { size: msg.video_note.file_size } : {}),
+      });
+    } else if (msg.sticker) {
+      attachments.push({
+        type: "sticker",
+        ...(typeof msg.sticker.file_size === "number" ? { size: msg.sticker.file_size } : {}),
       });
     } else if (msg.photo?.length) {
       attachments.push({ type: "image" });
     }
 
     const text = normalized.text;
-    // Only ignore a post-mention-stripped empty text when it also carries no supported attachments.
-    if (!text && attachments.length === 0) {
+    // Drop empty-text results that have no attachments and no raw user-content payload
+    // (e.g. user sent ONLY "@Bot" in a group which got stripped to empty text).
+    const rawHasRichContent = Boolean(
+      msg.video || msg.voice || msg.animation || msg.audio || msg.sticker || msg.video_note ||
+      msg.document || (msg.photo && msg.photo.length > 0) || msg.contact || msg.location ||
+      msg.poll || msg.venue || msg.dice || msg.game || msg.invoice || msg.paid_media ||
+      msg.giveaway || msg.story || msg.checklist || msg.suggested_post || msg.reply_to_message,
+    );
+    if (!text && attachments.length === 0 && !rawHasRichContent) {
       return { response: ack };
     }
 
@@ -313,6 +413,7 @@ export class TelegramAdapter implements ChannelAdapter {
           : {}),
         text,
         attachments,
+        raw: msg as unknown as Record<string, unknown>,
         maxReplyMessages: this.maxReplyMessages,
       },
     };

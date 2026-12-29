@@ -144,6 +144,9 @@ export interface CanonicalEventEnvelope {
       refMsgIdx?: string;
       msgIdx?: string;
     };
+    /** Verbatim platform message payload (`d` for QQ, `message` for Telegram) for lossless pass-through.
+     *  QQ `message_scene.ext` is filtered to remove `auth_token=...` entries. */
+    raw?: Record<string, unknown>;
   };
   reply: {
     endpoint: string;
