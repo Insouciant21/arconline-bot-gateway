@@ -184,6 +184,7 @@ export function AdminApp() {
   const [botId, setBotId] = React.useState("");
   const [botPlatform, setBotPlatform] = React.useState<Platform>("qq");
   const [botLabel, setBotLabel] = React.useState("");
+  const [botEnabled, setBotEnabled] = React.useState(true);
   const [qqAppId, setQqAppId] = React.useState("");
   const [qqSecret, setQqSecret] = React.useState("");
   const [tgToken, setTgToken] = React.useState("");
@@ -204,6 +205,7 @@ export function AdminApp() {
   const [workerDesc, setWorkerDesc] = React.useState("");
   const [workerUrl, setWorkerUrl] = React.useState("");
   const [workerSignSecret, setWorkerSignSecret] = React.useState("");
+  const [workerEnabled, setWorkerEnabled] = React.useState(true);
   const [workerSaving, setWorkerSaving] = React.useState(false);
   const [workerModalError, setWorkerModalError] = React.useState("");
 
@@ -325,6 +327,7 @@ export function AdminApp() {
     setBotId("");
     setBotPlatform("qq");
     setBotLabel("");
+    setBotEnabled(true);
     setQqAppId("");
     setQqSecret("");
     setTgToken("");
@@ -339,6 +342,7 @@ export function AdminApp() {
     setBotId(bot.id);
     setBotPlatform(bot.platform);
     setBotLabel(bot.label ?? "");
+    setBotEnabled(bot.enabled);
     setQqAppId(bot.meta.appId ?? "");
     setQqSecret("");
     setTgToken("");
@@ -369,6 +373,7 @@ export function AdminApp() {
           method: "PATCH",
           body: JSON.stringify({
             label: botLabel.trim() || null,
+            enabled: botEnabled,
             ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
           }),
         });
@@ -380,6 +385,7 @@ export function AdminApp() {
             id: botId.trim(),
             platform: botPlatform,
             label: botLabel.trim() || null,
+            enabled: botEnabled,
             credentials,
           }),
         });
@@ -432,6 +438,7 @@ export function AdminApp() {
     setWorkerDesc("");
     setWorkerUrl("");
     setWorkerSignSecret("");
+    setWorkerEnabled(true);
     setWorkerModalError("");
     setWorkerModalOpen(true);
   }
@@ -443,6 +450,7 @@ export function AdminApp() {
     setWorkerDesc(worker.description ?? "");
     setWorkerUrl(worker.endpointUrl ?? "");
     setWorkerSignSecret("");
+    setWorkerEnabled(worker.enabled);
     setWorkerModalError("");
     setWorkerModalOpen(true);
   }
@@ -459,6 +467,7 @@ export function AdminApp() {
             name: workerName.trim(),
             description: workerDesc.trim() || null,
             endpointUrl: workerUrl.trim() || null,
+            enabled: workerEnabled,
             ...(workerSignSecret.trim() ? { signingSecret: workerSignSecret.trim() } : {}),
           }),
         });
@@ -474,6 +483,7 @@ export function AdminApp() {
             name: workerName.trim(),
             description: workerDesc.trim() || null,
             endpointUrl: workerUrl.trim() || null,
+            enabled: workerEnabled,
             ...(workerSignSecret.trim() ? { signingSecret: workerSignSecret.trim() } : {}),
           }),
         });
@@ -565,6 +575,15 @@ export function AdminApp() {
     const proactiveScenes: Scene[] = [];
     if (grantProactiveC2C) proactiveScenes.push("c2c");
     if (grantProactiveGroup) proactiveScenes.push("group");
+    if (grantProactive && proactiveScenes.length === 0) {
+      setGrantModalError("启用主动推送时，至少选择私聊或群聊场景之一");
+      return;
+    }
+    const parsedPriority = grantPriority.trim() === "" ? 100 : Number(grantPriority.trim());
+    if (!Number.isSafeInteger(parsedPriority) || parsedPriority < 0 || parsedPriority > 10000) {
+      setGrantModalError("优先级必须是 0 到 10000 之间的整数");
+      return;
+    }
 
     setGrantSaving(true);
     try {
@@ -577,8 +596,8 @@ export function AdminApp() {
           exposeAliases: grantExposeAliases,
           allowedScenes,
           allowProactive: grantProactive,
-          proactiveScenes: proactiveScenes.length > 0 ? proactiveScenes : ["c2c"],
-          priority: Number(grantPriority) || 100,
+          proactiveScenes: grantProactive ? proactiveScenes : ["c2c"],
+          priority: parsedPriority,
         }),
       });
       setGrantModalOpen(false);
@@ -1096,6 +1115,9 @@ export function AdminApp() {
                 </label>
               </>
             )}
+            <div className="check-row">
+              <label><input type="checkbox" checked={botEnabled} onChange={(e) => setBotEnabled(e.target.checked)} /> 启用该 Bot</label>
+            </div>
             {botModalError ? <p className="login-error">{botModalError}</p> : null}
             <div className="dialog-actions">
               <Button type="button" variant="secondary" onClick={() => setBotModalOpen(false)}>取消</Button>
@@ -1133,6 +1155,9 @@ export function AdminApp() {
               <span>SIGNING SECRET（新增留空自动生成，编辑留空保持不变）</span>
               <input type="password" value={workerSignSecret} onChange={(e) => setWorkerSignSecret(e.target.value)} />
             </label>
+            <div className="check-row">
+              <label><input type="checkbox" checked={workerEnabled} onChange={(e) => setWorkerEnabled(e.target.checked)} /> 启用该 Worker</label>
+            </div>
             {workerModalError ? <p className="login-error">{workerModalError}</p> : null}
             <div className="dialog-actions">
               <Button type="button" variant="secondary" onClick={() => setWorkerModalOpen(false)}>取消</Button>

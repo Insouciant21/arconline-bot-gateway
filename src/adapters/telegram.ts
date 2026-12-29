@@ -49,18 +49,29 @@ interface TelegramApiResponse<T> {
   error_code?: number;
 }
 
-function normalizeTelegramText(raw: string, botUsername?: string): string {
+function normalizeTelegramText(
+  raw: string,
+  scene: "c2c" | "group",
+  botUsername?: string,
+): { ignore: boolean; text: string } {
   const trimmed = raw.trim();
-  if (!trimmed.startsWith("/")) return trimmed;
-  // Strip Telegram's `/cmd@BotUsername` suffix on the leading command token.
+  if (!trimmed.startsWith("/")) return { ignore: false, text: trimmed };
+  // Handle Telegram's `/cmd@BotUsername` syntax on the leading command token.
   const match = trimmed.match(/^(\/[a-zA-Z0-9_]+)@([a-zA-Z0-9_]+)(\s[\s\S]*)?$/);
-  if (!match) return trimmed;
+  if (!match) return { ignore: false, text: trimmed };
   const targetUser = match[2].toLowerCase();
-  if (botUsername && targetUser !== botUsername.toLowerCase().replace(/^@/, "")) {
-    // Explicitly addressed to a different bot in a group chat; leave unchanged so routing ignores it.
-    return trimmed;
+  const ownUsername = botUsername?.toLowerCase().replace(/^@/, "");
+  if (ownUsername) {
+    if (targetUser !== ownUsername) {
+      return { ignore: true, text: "" };
+    }
+    return { ignore: false, text: `${match[1]}${match[3] ?? ""}`.trim() };
   }
-  return `${match[1]}${match[3] ?? ""}`.trim();
+  // When botUsername is omitted in a group chat, do not guess ownership of an explicit @mention.
+  if (scene === "group") {
+    return { ignore: true, text: "" };
+  }
+  return { ignore: false, text: `${match[1]}${match[3] ?? ""}`.trim() };
 }
 
 function formatSenderName(user?: TelegramUser): string | undefined {
@@ -136,9 +147,13 @@ export class TelegramAdapter implements ChannelAdapter {
       return { response: ack };
     }
 
-    const rawText = msg.text ?? msg.caption ?? "";
-    const text = normalizeTelegramText(rawText, creds.botUsername);
     const scene = msg.chat.type === "private" ? "c2c" : "group";
+    const rawText = msg.text ?? msg.caption ?? "";
+    const normalized = normalizeTelegramText(rawText, scene, creds.botUsername);
+    if (normalized.ignore) {
+      return { response: ack };
+    }
+    const text = normalized.text;
 
     const attachments: NonNullable<AdapterWebhookResult["inbound"]>["attachments"] = [];
     if (msg.document) {
@@ -182,16 +197,20 @@ export class TelegramAdapter implements ChannelAdapter {
       return { messageId: sent };
     }
 
+    let sent: { messageId?: string; partial?: boolean };
     try {
-      const sent = await this.sendMedia(creds, target, message, ctx);
-      return { messageId: sent };
+      sent = await this.sendMedia(creds, target, message, ctx);
     } catch (error) {
       if (message.fallbackText) {
-        const sent = await this.sendText(creds, target, message.fallbackText);
-        return { messageId: sent, fallbackUsed: true };
+        const fb = await this.sendText(creds, target, message.fallbackText);
+        return { messageId: fb, fallbackUsed: true };
       }
       throw error;
     }
+    return {
+      messageId: sent.messageId,
+      ...(sent.partial ? { partial: true } : {}),
+    };
   }
 
   async syncPlatformConfig(
@@ -209,10 +228,11 @@ export class TelegramAdapter implements ChannelAdapter {
       webhookSynced = true;
     }
 
-    // Telegram commands must be 1-32 lowercase [a-z0-9_] characters with 1-256 char description.
+    // Telegram menu commands only support 1-32 lowercase [a-z0-9_] characters.
+    // Omit unsupported names (e.g. hyphenated commands) rather than rewriting them to unroutable aliases.
     const tgCommands = options.commands
       .map((item) => ({
-        command: item.command.replace(/^\/+/, "").replace(/-/g, "_").toLowerCase(),
+        command: item.command.replace(/^\/+/, "").toLowerCase(),
         description: (item.description || item.command).slice(0, 256),
       }))
       .filter((item) => /^[a-z0-9_]{1,32}$/.test(item.command))
@@ -248,7 +268,7 @@ export class TelegramAdapter implements ChannelAdapter {
     target: DeliveryTarget,
     message: OutboundMediaMessage,
     ctx: AdapterSendContext,
-  ): Promise<string | undefined> {
+  ): Promise<{ messageId?: string; partial?: boolean }> {
     const method = message.mediaType === "file" ? "sendDocument" : "sendPhoto";
     const field = message.mediaType === "file" ? "document" : "photo";
     const caption = message.text && message.text.length <= TELEGRAM_CAPTION_LIMIT ? message.text : undefined;
@@ -290,9 +310,16 @@ export class TelegramAdapter implements ChannelAdapter {
     }
 
     if (overflowText) {
-      await this.sendText(creds, target, overflowText);
+      // Media was already delivered to Telegram; never bubble an overflow-text failure into
+      // media fallback or a 502 retry that would send a duplicate photo.
+      try {
+        await this.sendText(creds, target, overflowText);
+      } catch (error) {
+        console.warn("[gateway] Telegram media delivered but overflow text send failed:", error);
+        return { messageId: sentId, partial: true };
+      }
     }
-    return sentId;
+    return { messageId: sentId };
   }
 
   private async callJson<T>(botToken: string, method: string, body: unknown): Promise<T> {

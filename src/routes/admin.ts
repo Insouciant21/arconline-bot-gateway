@@ -373,6 +373,9 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     if (!VALID_ID.test(id) || !VALID_PLATFORMS.has(platform as Platform)) {
       return c.json({ error: "Invalid bot id or unsupported platform" }, 400);
     }
+    if (deps.repo.getBot(id)) {
+      return c.json({ error: `Bot "${id}" already exists` }, 409);
+    }
 
     const adapter = deps.adapters.get(platform as Platform);
     let credentials;
@@ -576,17 +579,21 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     }
     try {
       const result = await deps.workerClient.ping(worker);
-      const updated = result.manifest
+      const updated = result.manifest !== undefined
         ? deps.repo.updateWorker(worker.id, {
             manifest: result.manifest,
             ...(result.description && !worker.description ? { description: result.description } : {}),
           })
         : worker;
-      const cmdCount = result.manifest?.commands.length ?? 0;
+      const effectiveManifest = updated?.manifest ?? worker.manifest;
+      const cmdCount = effectiveManifest?.commands.length ?? 0;
+      const syncNote = result.manifest !== undefined
+        ? `同步到 ${cmdCount} 条指令`
+        : `保留已有 ${cmdCount} 条指令`;
       return c.json({
         ok: true,
         latencyMs: result.latencyMs,
-        message: `连接成功（${result.latencyMs}ms，同步到 ${cmdCount} 条指令）`,
+        message: `连接成功（${result.latencyMs}ms，${syncNote}）`,
         worker: toWorkerPublicView(updated ?? worker),
       });
     } catch (error) {
@@ -643,7 +650,16 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     if (allowedScenes.length === 0) {
       return c.json({ error: "allowedScenes must include at least one of c2c, group" }, 400);
     }
-    const proactiveScenes = parseScenes(body.proactiveScenes, ["c2c"]);
+    const allowProactive = typeof body.allowProactive === "boolean" ? body.allowProactive : false;
+    let proactiveScenes = body.proactiveScenes === undefined
+      ? (["c2c"] as Array<"c2c" | "group">)
+      : parseScenes(body.proactiveScenes, []);
+    if (allowProactive && proactiveScenes.length === 0) {
+      return c.json({ error: "proactiveScenes must include at least one of c2c, group when allowProactive is enabled" }, 400);
+    }
+    if (!allowProactive && proactiveScenes.length === 0) {
+      proactiveScenes = ["c2c"];
+    }
     const priorityRaw = body.priority === undefined ? 100 : Number(body.priority);
     if (!Number.isSafeInteger(priorityRaw) || priorityRaw < 0 || priorityRaw > 10000) {
       return c.json({ error: "priority must be an integer between 0 and 10000" }, 400);
@@ -657,8 +673,8 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       commandPrefix,
       exposeAliases: typeof body.exposeAliases === "boolean" ? body.exposeAliases : true,
       allowedScenes,
-      allowProactive: typeof body.allowProactive === "boolean" ? body.allowProactive : false,
-      proactiveScenes: proactiveScenes.length > 0 ? proactiveScenes : ["c2c"],
+      allowProactive,
+      proactiveScenes,
       priority: priorityRaw,
     });
     return c.json({ grant });

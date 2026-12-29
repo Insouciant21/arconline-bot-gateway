@@ -43,6 +43,7 @@ export interface AdapterSendContext {
 export interface AdapterSendResult {
   messageId?: string;
   fallbackUsed?: boolean;
+  partial?: boolean;
 }
 
 export interface PlatformCommandEntry {

@@ -12,7 +12,7 @@ It decouples **chat platform bots** (QQ Official Bot, Telegram Bot, and future p
 - **Workers (Providers)**: Independent HTTP services with zero platform-specific code.
   - Expose a single inbound endpoint verified by `X-Gateway-Signature` (`v1=HMAC-SHA256(secret, "${timestamp}.${rawBody}")`) supporting `X-Gateway-Action: ping` (health + command manifest discovery) and `X-Gateway-Action: event`.
   - Reply synchronously (`200 { action: "reply" }`), defer long jobs (`202 { action: "defer", pendingNotice }`), or ignore (`204`).
-  - Push async replies (`POST /v1/replies`), ephemeral media streams (`POST /v1/media`), or proactive notifications (`POST /v1/bots/:botId/messages`) authenticated by per-worker Bearer tokens with `Idempotency-Key` deduplication.
+  - Push async replies (`POST /v1/replies`) or proactive notifications (`POST /v1/bots/:botId/messages`) authenticated by per-worker Bearer tokens with `Idempotency-Key` deduplication (plus ephemeral media uploads via `POST /v1/media`).
 - **Grants (N:M Visibility & Routing Matrix)**: Control which Bots can invoke which Workers (command prefixes, top-level aliases, `default`/`exclusive` fallback, allowed scenes, priority arbitration) and which Workers may proactively push messages via which Bots.
 
 ## Admin Console Auth

@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { constantTimeEqual } from "../crypto/aes.js";
 
@@ -73,6 +73,12 @@ export class MediaStore {
     this.maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
     if (options.mediaDir) {
       mkdirSync(options.mediaDir, { recursive: true });
+      // Reclaim orphaned ephemeral cache files left behind by an abrupt previous shutdown.
+      for (const name of readdirSync(options.mediaDir)) {
+        if (/^med_[a-f0-9]{32}$/.test(name)) {
+          rmSync(join(options.mediaDir, name), { force: true });
+        }
+      }
     }
     this.pruneTimer = setInterval(() => this.pruneExpired(), 60_000);
     this.pruneTimer.unref();

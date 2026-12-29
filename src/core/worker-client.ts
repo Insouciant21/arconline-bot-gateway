@@ -60,7 +60,7 @@ export class WorkerClient {
   async ping(worker: WorkerRecord): Promise<{
     ok: boolean;
     latencyMs: number;
-    manifest: WorkerManifest | null;
+    manifest?: WorkerManifest;
     name?: string;
     description?: string;
   }> {
@@ -94,7 +94,10 @@ export class WorkerClient {
     const text = await response.text().catch(() => "");
     let payload: Record<string, unknown> | undefined;
     try {
-      payload = text ? JSON.parse(text) as Record<string, unknown> : undefined;
+      const parsed: unknown = text ? JSON.parse(text) : undefined;
+      payload = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : undefined;
     } catch {
       payload = undefined;
     }
@@ -103,15 +106,25 @@ export class WorkerClient {
       const msg = typeof payload?.error === "string" ? payload.error : `Worker ping failed (HTTP ${response.status})`;
       throw new WorkerClientError(msg, response.status);
     }
+    if (!payload || payload.ok === false) {
+      throw new WorkerClientError("Worker ping returned an invalid JSON response", response.status);
+    }
 
-    const rawManifest = payload?.manifest ?? payload;
-    const manifest = validateManifest(rawManifest);
+    // Preserve any existing manifest on health-only pings (e.g. `{"ok":true}`) unless the
+    // worker explicitly supplies a manifest object or top-level commands array.
+    let manifest: WorkerManifest | undefined;
+    if (payload.manifest !== undefined && payload.manifest !== null) {
+      manifest = validateManifest(payload.manifest) ?? undefined;
+    } else if (Array.isArray(payload.commands)) {
+      manifest = validateManifest(payload) ?? undefined;
+    }
+
     return {
       ok: true,
       latencyMs,
-      manifest,
-      ...(typeof payload?.name === "string" && payload.name.trim() ? { name: payload.name.trim() } : {}),
-      ...(typeof payload?.description === "string" && payload.description.trim()
+      ...(manifest ? { manifest } : {}),
+      ...(typeof payload.name === "string" && payload.name.trim() ? { name: payload.name.trim() } : {}),
+      ...(typeof payload.description === "string" && payload.description.trim()
         ? { description: payload.description.trim() }
         : {}),
     };
@@ -157,7 +170,7 @@ export class WorkerClient {
       throw new WorkerClientError(errMsg, response.status);
     }
 
-    const parsed = validateWorkerEventResponse(response.status, payload);
+    const parsed = validateWorkerEventResponse(response.status, payload, envelope.reply.maxMessages);
     if (!parsed) {
       throw new WorkerClientError(`Worker "${worker.id}" returned an invalid protocol response`, response.status);
     }

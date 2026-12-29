@@ -15,6 +15,7 @@ import type { ReplyCoordinator } from "./reply-coordinator.js";
 import type { WorkerClient } from "./worker-client.js";
 
 const REPLY_TOKEN_TTL_MS = 5 * 60 * 1000;
+const ALL_SCENES: Scene[] = ["c2c", "group"];
 
 export interface ResolvedCommandRoute {
   trigger: string;
@@ -31,13 +32,8 @@ export interface ResolvedCommandRoute {
 export interface BotRoutingPreview {
   routes: ResolvedCommandRoute[];
   defaultWorkerId: string | null;
-  conflicts: Array<{ trigger: string; winnerWorkerId: string; shadowedWorkerId: string }>;
+  conflicts: Array<{ trigger: string; scene: Scene; winnerWorkerId: string; shadowedWorkerId: string }>;
   platformCommands: PlatformCommandEntry[];
-}
-
-function intersectScenes(grantScenes: Scene[], cmdScenes?: Scene[]): Scene[] {
-  if (!cmdScenes || cmdScenes.length === 0) return [...grantScenes];
-  return grantScenes.filter((scene) => cmdScenes.includes(scene));
 }
 
 function commandAliasesFor(spec: WorkerCommandSpec): string[] {
@@ -48,33 +44,41 @@ function commandAliasesFor(spec: WorkerCommandSpec): string[] {
   return [...aliases];
 }
 
-/**
- * Compute deterministic visible command table for a bot given its grants and workers.
- * Shared across runtime routing, /help menu generation, Telegram setMyCommands, and Admin UI.
- */
-export function resolveBotRouting(
+function isCommandAllowedInScene(spec: WorkerCommandSpec | undefined, scene: Scene): boolean {
+  if (!spec || !spec.scenes || spec.scenes.length === 0) return true;
+  return spec.scenes.includes(scene);
+}
+
+function resolveSceneRouting(
   grants: GrantRecord[],
   workersById: Map<string, WorkerRecord>,
-  sceneFilter?: Scene,
-): BotRoutingPreview {
-  const orderedGrants = [...grants]
-    .filter((grant) => grant.enabled && grant.inboundMode !== "disabled")
+  scene: Scene,
+): {
+  routes: ResolvedCommandRoute[];
+  defaultWorkerId: string | null;
+  exclusiveWorkerId: string | null;
+  conflicts: BotRoutingPreview["conflicts"];
+} {
+  const candidates = [...grants]
+    .filter((grant) => {
+      if (!grant.enabled || grant.inboundMode === "disabled" || !grant.allowedScenes.includes(scene)) return false;
+      const worker = workersById.get(grant.workerId);
+      return Boolean(worker && worker.enabled && worker.endpointUrl);
+    })
     .sort((a, b) => a.priority - b.priority || a.workerId.localeCompare(b.workerId));
+
+  // Exclusive mode wins the entire scene: competing grants are shadowed in this scene.
+  const exclusiveGrant = candidates.find((grant) => grant.inboundMode === "exclusive");
+  const activeGrants = exclusiveGrant ? [exclusiveGrant] : candidates;
 
   const routes: ResolvedCommandRoute[] = [];
   const claimed = new Map<string, string>();
   const conflicts: BotRoutingPreview["conflicts"] = [];
-  let defaultWorkerId: string | null = null;
+  let defaultWorkerId: string | null = exclusiveGrant ? exclusiveGrant.workerId : null;
 
-  for (const grant of orderedGrants) {
-    const worker = workersById.get(grant.workerId);
-    if (!worker || !worker.enabled || !worker.endpointUrl) continue;
-    const grantScenes = sceneFilter
-      ? grant.allowedScenes.filter((s) => s === sceneFilter)
-      : grant.allowedScenes;
-    if (grantScenes.length === 0) continue;
-
-    if ((grant.inboundMode === "exclusive" || grant.inboundMode === "default") && !defaultWorkerId) {
+  for (const grant of activeGrants) {
+    const worker = workersById.get(grant.workerId)!;
+    if (grant.inboundMode === "default" && !defaultWorkerId) {
       defaultWorkerId = worker.id;
     }
 
@@ -82,7 +86,7 @@ export function resolveBotRouting(
     if (prefix) {
       const winner = claimed.get(prefix);
       if (winner && winner !== worker.id) {
-        conflicts.push({ trigger: prefix, winnerWorkerId: winner, shadowedWorkerId: worker.id });
+        conflicts.push({ trigger: prefix, scene, winnerWorkerId: winner, shadowedWorkerId: worker.id });
       } else if (!winner) {
         claimed.set(prefix, worker.id);
         routes.push({
@@ -93,7 +97,7 @@ export function resolveBotRouting(
           commandName: null,
           description: worker.description || worker.manifest?.description || `${worker.name} 指令组`,
           usage: `${prefix} <子命令>`,
-          scenes: grantScenes,
+          scenes: [scene],
           priority: grant.priority,
         });
       }
@@ -101,13 +105,12 @@ export function resolveBotRouting(
 
     if (grant.exposeAliases && worker.manifest?.commands?.length) {
       for (const spec of worker.manifest.commands) {
-        const scenes = intersectScenes(grantScenes, spec.scenes);
-        if (scenes.length === 0) continue;
+        if (!isCommandAllowedInScene(spec, scene)) continue;
         for (const alias of commandAliasesFor(spec)) {
           if (alias === "/help" || alias === "/start") continue;
           const winner = claimed.get(alias);
           if (winner && winner !== worker.id) {
-            conflicts.push({ trigger: alias, winnerWorkerId: winner, shadowedWorkerId: worker.id });
+            conflicts.push({ trigger: alias, scene, winnerWorkerId: winner, shadowedWorkerId: worker.id });
             continue;
           }
           if (winner === worker.id) continue;
@@ -120,7 +123,7 @@ export function resolveBotRouting(
             commandName: spec.name,
             description: spec.description || `${worker.name}: ${spec.name}`,
             usage: spec.usage || alias,
-            scenes,
+            scenes: [scene],
             priority: grant.priority,
           });
         }
@@ -128,6 +131,48 @@ export function resolveBotRouting(
     }
   }
 
+  return {
+    routes,
+    defaultWorkerId,
+    exclusiveWorkerId: exclusiveGrant?.workerId ?? null,
+    conflicts,
+  };
+}
+
+/**
+ * Compute deterministic visible command table for a bot given its grants and workers.
+ * Resolves each scene independently so disjoint c2c/group routes never report false conflicts.
+ */
+export function resolveBotRouting(
+  grants: GrantRecord[],
+  workersById: Map<string, WorkerRecord>,
+  sceneFilter?: Scene,
+): BotRoutingPreview {
+  const scenesToResolve = sceneFilter ? [sceneFilter] : ALL_SCENES;
+  const mergedRoutes = new Map<string, ResolvedCommandRoute>();
+  const conflicts: BotRoutingPreview["conflicts"] = [];
+  let defaultWorkerId: string | null = null;
+
+  for (const scene of scenesToResolve) {
+    const resolved = resolveSceneRouting(grants, workersById, scene);
+    if (!defaultWorkerId && resolved.defaultWorkerId) {
+      defaultWorkerId = resolved.defaultWorkerId;
+    }
+    conflicts.push(...resolved.conflicts);
+    for (const route of resolved.routes) {
+      const key = `${route.trigger}:${route.workerId}:${route.kind}`;
+      const existing = mergedRoutes.get(key);
+      if (existing) {
+        for (const s of route.scenes) {
+          if (!existing.scenes.includes(s)) existing.scenes.push(s);
+        }
+      } else {
+        mergedRoutes.set(key, { ...route, scenes: [...route.scenes] });
+      }
+    }
+  }
+
+  const routes = [...mergedRoutes.values()];
   const platformCommands: PlatformCommandEntry[] = [
     { command: "help", description: "查看当前机器人可用指令" },
   ];
@@ -152,24 +197,26 @@ function splitFirstToken(text: string): { head: string; rest: string } {
   return { head: match?.[1] ?? "", rest: (match?.[2] ?? "").trim() };
 }
 
-function buildWorkerHelpText(worker: WorkerRecord, prefix: string | null, grant: GrantRecord, scene: Scene): string {
+function buildWorkerHelpText(
+  worker: WorkerRecord,
+  winningPrefix: string | null,
+  winningAliasesForCommand: Map<string, string[]>,
+  scene: Scene,
+): string {
   const lines: string[] = [`${worker.name}${worker.description ? ` — ${worker.description}` : ""}`];
-  const cmds = worker.manifest?.commands ?? [];
-  const visible = cmds.filter((c) => !c.scenes?.length || c.scenes.includes(scene));
+  const visible = (worker.manifest?.commands ?? []).filter((c) => isCommandAllowedInScene(c, scene));
   if (visible.length === 0) {
-    lines.push("（该服务未声明子命令）");
+    lines.push("（该服务未声明当前场景子命令）");
     return lines.join("\n");
   }
   for (const cmd of visible) {
     const forms: string[] = [];
-    if (prefix) forms.push(`${prefix} ${cmd.name}`);
-    if (grant.exposeAliases) {
-      for (const alias of commandAliasesFor(cmd)) {
-        if (!forms.includes(alias)) forms.push(alias);
-      }
+    if (winningPrefix) forms.push(`${winningPrefix} ${cmd.name}`);
+    for (const alias of winningAliasesForCommand.get(cmd.name) ?? []) {
+      if (!forms.includes(alias)) forms.push(alias);
     }
-    const label = cmd.usage || forms.join(" / ");
-    lines.push(`${label}${cmd.description ? `  ${cmd.description}` : ""}`);
+    if (forms.length === 0) continue;
+    lines.push(`${forms.join(" / ")}${cmd.description ? `  ${cmd.description}` : ""}`);
   }
   return lines.join("\n");
 }
@@ -180,30 +227,62 @@ function buildBotHelpText(
   workersById: Map<string, WorkerRecord>,
   scene: Scene,
 ): string {
-  const visibleGrants = [...grants]
-    .filter((grant) => grant.enabled && grant.inboundMode !== "disabled" && grant.allowedScenes.includes(scene))
+  const resolved = resolveSceneRouting(grants, workersById, scene);
+  const winningPrefixByWorker = new Map<string, string>();
+  const winningAliasesByWorkerCmd = new Map<string, string[]>();
+
+  for (const route of resolved.routes) {
+    if (route.kind === "prefix") {
+      winningPrefixByWorker.set(route.workerId, route.trigger);
+    } else if (route.commandName) {
+      const k = `${route.workerId}:${route.commandName}`;
+      const list = winningAliasesByWorkerCmd.get(k) ?? [];
+      list.push(route.trigger);
+      winningAliasesByWorkerCmd.set(k, list);
+    }
+  }
+
+  const orderedGrants = [...grants]
+    .filter((grant) => {
+      if (!grant.enabled || grant.inboundMode === "disabled" || !grant.allowedScenes.includes(scene)) return false;
+      if (resolved.exclusiveWorkerId && grant.workerId !== resolved.exclusiveWorkerId) return false;
+      const worker = workersById.get(grant.workerId);
+      return Boolean(worker && worker.enabled && worker.endpointUrl);
+    })
     .sort((a, b) => a.priority - b.priority || a.workerId.localeCompare(b.workerId));
 
   const sections: string[] = [];
-  for (const grant of visibleGrants) {
-    const worker = workersById.get(grant.workerId);
-    if (!worker || !worker.enabled || !worker.endpointUrl) continue;
-    const prefix = grant.commandPrefix || (worker.manifest?.namespace ? `/${worker.manifest.namespace}` : null);
-    const cmds = (worker.manifest?.commands ?? []).filter(
-      (cmd) => !cmd.scenes?.length || cmd.scenes.includes(scene),
-    );
-    const lines: string[] = [`【${worker.name}】${worker.description ? ` ${worker.description}` : ""}`];
+  for (const grant of orderedGrants) {
+    const worker = workersById.get(grant.workerId)!;
+    const prefix = winningPrefixByWorker.get(worker.id) ?? null;
+    const cmds = (worker.manifest?.commands ?? []).filter((cmd) => isCommandAllowedInScene(cmd, scene));
+    const lines: string[] = [];
+
     if (cmds.length > 0) {
       for (const cmd of cmds) {
-        const display = cmd.usage || (grant.exposeAliases ? `/${cmd.name}` : prefix ? `${prefix} ${cmd.name}` : `/${cmd.name}`);
-        lines.push(`  ${display}${cmd.description ? ` — ${cmd.description}` : ""}`);
+        const aliases = winningAliasesByWorkerCmd.get(`${worker.id}:${cmd.name}`) ?? [];
+        let display = "";
+        if (aliases.length > 0) {
+          display = cmd.usage && aliases.some((a) => cmd.usage!.toLowerCase().startsWith(a))
+            ? cmd.usage
+            : aliases[0];
+        } else if (prefix) {
+          display = `${prefix} ${cmd.name}`;
+        }
+        if (display) {
+          lines.push(`  ${display}${cmd.description ? ` — ${cmd.description}` : ""}`);
+        }
       }
     } else if (prefix) {
       lines.push(`  ${prefix} <参数>`);
-    } else if (grant.inboundMode === "exclusive" || grant.inboundMode === "default") {
+    }
+
+    if (lines.length === 0 && resolved.defaultWorkerId === worker.id) {
       lines.push("  （直接发送消息即可交互）");
     }
-    sections.push(lines.join("\n"));
+    if (lines.length > 0) {
+      sections.push([`【${worker.name}】${worker.description ? ` ${worker.description}` : ""}`, ...lines].join("\n"));
+    }
   }
 
   if (sections.length === 0) {
@@ -269,21 +348,36 @@ export class GatewayRouter {
       return;
     }
 
-    const preview = resolveBotRouting(grants, workersById, inbound.scene);
-    const matched = preview.routes.find((route) => route.trigger === lowerHead);
+    const resolved = resolveSceneRouting(grants, workersById, inbound.scene);
+    const matched = resolved.routes.find((route) => route.trigger === lowerHead);
 
     let targetWorker: WorkerRecord | null = null;
     let command: CanonicalEventEnvelope["event"]["command"] = null;
 
     if (matched) {
       targetWorker = workersById.get(matched.workerId) ?? null;
-      const grant = grants.find((g) => g.workerId === matched.workerId);
       if (matched.kind === "prefix") {
         const sub = splitFirstToken(rest);
         const subName = normalizeCommandToken(sub.head);
         if (!subName || subName === "help") {
-          if (targetWorker && grant) {
-            await sendDirectText(buildWorkerHelpText(targetWorker, matched.trigger, grant, inbound.scene));
+          if (targetWorker) {
+            const winningAliases = new Map<string, string[]>();
+            for (const r of resolved.routes) {
+              if (r.workerId === targetWorker.id && r.kind === "alias" && r.commandName) {
+                const list = winningAliases.get(r.commandName) ?? [];
+                list.push(r.trigger);
+                winningAliases.set(r.commandName, list);
+              }
+            }
+            await sendDirectText(buildWorkerHelpText(targetWorker, matched.trigger, winningAliases, inbound.scene));
+          }
+          return;
+        }
+        // Enforce declared command scene constraints on prefixed commands too.
+        const declared = targetWorker?.manifest?.commands.find((c) => c.name === subName);
+        if (declared && !isCommandAllowedInScene(declared, inbound.scene)) {
+          if (inbound.scene === "c2c") {
+            await sendDirectText(`指令 ${matched.trigger} ${subName} 不支持在当前场景使用。`);
           }
           return;
         }
@@ -302,13 +396,23 @@ export class GatewayRouter {
           matchedRoute: matched.trigger,
         };
       }
-    } else if (preview.defaultWorkerId) {
-      targetWorker = workersById.get(preview.defaultWorkerId) ?? null;
+    } else if (resolved.defaultWorkerId) {
+      targetWorker = workersById.get(resolved.defaultWorkerId) ?? null;
       if (lowerHead.startsWith("/")) {
         const parsedName = normalizeCommandToken(lowerHead);
         if (parsedName) {
+          // Enforce declared command scene constraints when falling back to a default/exclusive worker.
+          const declared = targetWorker?.manifest?.commands.find(
+            (c) => c.name === parsedName || commandAliasesFor(c).includes(`/${parsedName}`),
+          );
+          if (declared && !isCommandAllowedInScene(declared, inbound.scene)) {
+            if (inbound.scene === "c2c") {
+              await sendDirectText(`指令 /${parsedName} 不支持在当前场景使用。`);
+            }
+            return;
+          }
           command = {
-            name: parsedName,
+            name: declared ? declared.name : parsedName,
             args: rest ? rest.split(/\s+/) : [],
             rawArgs: rest,
             matchedRoute: "*",
@@ -392,7 +496,8 @@ export class GatewayRouter {
       }
     } catch (error) {
       console.error(`[gateway] dispatch to worker "${targetWorker.id}" failed:`, error);
-      if (inbound.scene === "c2c") {
+      // Do not send a failure notice if the worker already delivered a real reply via /v1/replies.
+      if (inbound.scene === "c2c" && !this.deps.replyCoordinator.hasReplied(sessionId)) {
         await this.deps.replyCoordinator.sendReply(bot, replyPayload, {
           type: "text",
           text: `服务「${targetWorker.name}」暂时不可用，请稍后重试。`,

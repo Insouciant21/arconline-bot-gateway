@@ -1,7 +1,7 @@
 import { Hono, type Context } from "hono";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { ReplyCoordinator, ReplyLimitExceededError } from "../core/reply-coordinator.js";
-import type { GatewayRepository, WorkerRecord } from "../db/repositories.js";
+import { sha256Hex, type GatewayRepository, type WorkerRecord } from "../db/repositories.js";
 import { MediaStore, MediaTooLargeError, UnsupportedMediaTypeError } from "../media/store.js";
 import type { ReplyTokenSigner } from "../protocol/signing.js";
 import { VALID_SCENES, validateOutboundMessage, type Scene } from "../protocol/types.js";
@@ -21,9 +21,14 @@ type V1Variables = {
   worker: WorkerRecord;
 };
 
+interface StoredIdempotencyRecord<T> {
+  requestHash: string;
+  response: T;
+}
+
 export function createV1Routes(deps: V1RoutesDeps) {
   const router = new Hono<{ Variables: V1Variables }>();
-  const inFlight = new Map<string, Promise<unknown>>();
+  const inFlight = new Map<string, { requestHash: string; promise: Promise<unknown> }>();
 
   router.use("/v1/*", async (c, next) => {
     const auth = c.req.header("authorization") ?? "";
@@ -43,6 +48,7 @@ export function createV1Routes(deps: V1RoutesDeps) {
   async function withIdempotency<T>(
     c: Context<{ Variables: V1Variables }>,
     worker: WorkerRecord,
+    fingerprint: unknown,
     fn: () => Promise<T>,
   ): Promise<{ cached: boolean; value: T } | Response> {
     const rawKey = c.req.header("idempotency-key")?.trim();
@@ -52,23 +58,40 @@ export function createV1Routes(deps: V1RoutesDeps) {
     if (!VALID_IDEMPOTENCY_KEY.test(rawKey)) {
       return c.json({ error: "Invalid Idempotency-Key header", code: "INVALID_IDEMPOTENCY_KEY" }, 400);
     }
-    const saved = deps.repo.getOutboundIdempotency<T>(worker.id, rawKey);
+    const requestHash = sha256Hex(JSON.stringify(fingerprint));
+    const saved = deps.repo.getOutboundIdempotency<StoredIdempotencyRecord<T> | T>(worker.id, rawKey);
     if (saved) {
-      return { cached: true, value: saved };
+      if (typeof saved === "object" && saved !== null && "requestHash" in saved && "response" in saved) {
+        const rec = saved as StoredIdempotencyRecord<T>;
+        if (rec.requestHash !== requestHash) {
+          return c.json(
+            { error: "Idempotency-Key was already used with a different operation or payload", code: "IDEMPOTENCY_CONFLICT" },
+            409,
+          );
+        }
+        return { cached: true, value: rec.response };
+      }
+      return { cached: true, value: saved as T };
     }
     const inflightKey = `${worker.id}:${rawKey}`;
     const existing = inFlight.get(inflightKey);
     if (existing) {
-      const value = await existing as T;
+      if (existing.requestHash !== requestHash) {
+        return c.json(
+          { error: "Idempotency-Key is currently in flight with a different operation or payload", code: "IDEMPOTENCY_CONFLICT" },
+          409,
+        );
+      }
+      const value = await existing.promise as T;
       return { cached: true, value };
     }
     const pending = fn().then((value) => {
-      deps.repo.saveOutboundIdempotency(worker.id, rawKey, value);
+      deps.repo.saveOutboundIdempotency(worker.id, rawKey, { requestHash, response: value } satisfies StoredIdempotencyRecord<T>);
       return value;
     }).finally(() => {
       inFlight.delete(inflightKey);
     });
-    inFlight.set(inflightKey, pending);
+    inFlight.set(inflightKey, { requestHash, promise: pending });
     return { cached: false, value: await pending };
   }
 
@@ -162,15 +185,21 @@ export function createV1Routes(deps: V1RoutesDeps) {
     }
 
     try {
-      const outcome = await withIdempotency(c, worker, async () => {
-        const sent = await deps.replyCoordinator.sendReply(bot, payload, message);
-        return {
-          ok: true,
-          seq: sent.seq,
-          ...(sent.result.messageId ? { messageId: sent.result.messageId } : {}),
-          ...(sent.result.fallbackUsed ? { fallbackUsed: true } : {}),
-        };
-      });
+      const outcome = await withIdempotency(
+        c,
+        worker,
+        { op: "reply", sessionId: payload.sessionId, message },
+        async () => {
+          const sent = await deps.replyCoordinator.sendReply(bot, payload, message);
+          return {
+            ok: true,
+            seq: sent.seq,
+            ...(sent.result.messageId ? { messageId: sent.result.messageId } : {}),
+            ...(sent.result.fallbackUsed ? { fallbackUsed: true } : {}),
+            ...(sent.result.partial ? { partial: true } : {}),
+          };
+        },
+      );
       if (outcome instanceof Response) return outcome;
       return c.json(outcome.value, 200);
     } catch (error) {
@@ -214,24 +243,30 @@ export function createV1Routes(deps: V1RoutesDeps) {
     }
 
     try {
-      const outcome = await withIdempotency(c, worker, async () => {
-        const adapter = deps.adapters.get(bot.platform);
-        const sent = await adapter.sendMessage(
-          bot,
-          { scene, conversationId: targetId },
-          message,
-          {
-            workerId: worker.id,
-            publicBaseUrl: deps.publicBaseUrl,
-            mediaStore: deps.mediaStore,
-          },
-        );
-        return {
-          ok: true,
-          ...(sent.messageId ? { messageId: sent.messageId } : {}),
-          ...(sent.fallbackUsed ? { fallbackUsed: true } : {}),
-        };
-      });
+      const outcome = await withIdempotency(
+        c,
+        worker,
+        { op: "proactive", botId: bot.id, scene, targetId, message },
+        async () => {
+          const adapter = deps.adapters.get(bot.platform);
+          const sent = await adapter.sendMessage(
+            bot,
+            { scene, conversationId: targetId },
+            message,
+            {
+              workerId: worker.id,
+              publicBaseUrl: deps.publicBaseUrl,
+              mediaStore: deps.mediaStore,
+            },
+          );
+          return {
+            ok: true,
+            ...(sent.messageId ? { messageId: sent.messageId } : {}),
+            ...(sent.fallbackUsed ? { fallbackUsed: true } : {}),
+            ...(sent.partial ? { partial: true } : {}),
+          };
+        },
+      );
       if (outcome instanceof Response) return outcome;
       return c.json(outcome.value, 200);
     } catch (error) {

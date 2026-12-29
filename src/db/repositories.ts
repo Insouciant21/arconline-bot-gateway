@@ -308,7 +308,7 @@ export class GatewayRepository {
     const apiToken = input.apiToken?.trim() || generateWorkerApiToken();
     const encryptedSecret = encryptSecret(signingSecret, this.masterKey);
     const tokenHash = sha256Hex(apiToken);
-    const normalizedEndpoint = input.endpointUrl ? input.endpointUrl.trim().replace(/\/+$/, "") : null;
+    const normalizedEndpoint = input.endpointUrl ? input.endpointUrl.trim() : null;
 
     this.db.prepare(`
       INSERT INTO workers(id, name, description, endpoint_url, signing_secret_enc, api_token_hash, manifest_json, enabled, created_at, updated_at)
@@ -366,7 +366,7 @@ export class GatewayRepository {
     const now = new Date().toISOString();
     const nextSecret = patch.signingSecret?.trim() || existing.signingSecret;
     const nextEndpoint = patch.endpointUrl !== undefined
-      ? (patch.endpointUrl ? patch.endpointUrl.trim().replace(/\/+$/, "") : null)
+      ? (patch.endpointUrl ? patch.endpointUrl.trim() : null)
       : existing.endpointUrl;
     const nextManifest = patch.manifest !== undefined ? patch.manifest : existing.manifest;
 

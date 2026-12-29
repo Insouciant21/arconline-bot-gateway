@@ -235,13 +235,18 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
   return null;
 }
 
-export function validateWorkerEventResponse(status: number, raw: unknown): WorkerEventResponse | null {
+export function validateWorkerEventResponse(
+  status: number,
+  raw: unknown,
+  maxMessages = 5,
+): WorkerEventResponse | null {
   if (status === 204) return { action: "ignore" };
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (obj.action === "ignore") return { action: "ignore" };
   if (obj.action === "reply") {
-    if (!Array.isArray(obj.messages) || obj.messages.length === 0 || obj.messages.length > 5) return null;
+    const cap = Math.max(1, maxMessages);
+    if (!Array.isArray(obj.messages) || obj.messages.length === 0 || obj.messages.length > cap) return null;
     const messages: OutboundMessage[] = [];
     for (const item of obj.messages) {
       const msg = validateOutboundMessage(item);

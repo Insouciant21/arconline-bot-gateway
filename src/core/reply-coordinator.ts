@@ -87,6 +87,10 @@ export class ReplyCoordinator {
     return this.enqueueSend(session, bot, payload, message, false);
   }
 
+  hasReplied(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.hasRealReply === true;
+  }
+
   dispose(): void {
     for (const session of this.sessions.values()) {
       if (session.pendingTimer) clearTimeout(session.pendingTimer);

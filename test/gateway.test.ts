@@ -743,4 +743,251 @@ describe("Bot Gateway Protocol v1 & Multi-Platform Routing", () => {
       harness.db.close();
     }
   });
+
+  it("covers R1 regressions: duplicate bot 409, exclusive isolation, prefixed scene checks, partial Telegram media, health-only ping, idempotency conflict, and per-scene routing", async () => {
+    const dispatched: string[] = [];
+    let tgPhotoCalls = 0;
+    let tgTextCalls = 0;
+    let failOverflowText = false;
+    let syncedTgCommands: Array<{ command: string }> = [];
+
+    const harness = makeHarness(async (url, init) => {
+      if (url.startsWith("https://api.telegram.org/")) {
+        const method = url.split("/").pop()!;
+        if (method === "sendPhoto") {
+          tgPhotoCalls++;
+          return Response.json({ ok: true, result: { message_id: 500 + tgPhotoCalls } });
+        }
+        if (method === "sendMessage") {
+          tgTextCalls++;
+          if (failOverflowText) return new Response("rate limited", { status: 429 });
+          return Response.json({ ok: true, result: { message_id: 600 + tgTextCalls } });
+        }
+        if (method === "setMyCommands") {
+          const body = JSON.parse(String(init?.body || "{}")) as { commands: Array<{ command: string }> };
+          syncedTgCommands = body.commands;
+        }
+        return Response.json({ ok: true, result: true });
+      }
+      if (url === "https://excl.example.com/hook/") {
+        const headers = new Headers(init?.headers);
+        if (headers.get("x-gateway-action") === "ping") {
+          return Response.json({ ok: true }); // health-only ping must preserve existing manifest
+        }
+        const env = JSON.parse(String(init?.body || "{}")) as CanonicalEventEnvelope;
+        dispatched.push(`excl:${env.event.scene}:${env.event.command?.name ?? "raw"}`);
+        if (env.event.text === "/six") {
+          return Response.json({
+            action: "reply",
+            messages: Array.from({ length: 6 }, (_, i) => ({ type: "text", text: `line-${i}` })),
+          });
+        }
+        return Response.json({ action: "ignore" });
+      }
+      if (url === "https://other.example.com/hook") {
+        const env = JSON.parse(String(init?.body || "{}")) as CanonicalEventEnvelope;
+        dispatched.push(`other:${env.event.scene}:${env.event.command?.name ?? "raw"}`);
+        return Response.json({ action: "ignore" });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+
+    try {
+      // 1. Duplicate Bot ID creation returns 409 instead of overwriting platform/credentials
+      const firstBot = await harness.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          id: "shared-bot",
+          platform: "telegram",
+          credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWX", webhookSecret: "secret-12345678", botUsername: "my_bot" },
+        }),
+      });
+      expect(firstBot.status).toBe(201);
+      const dupBot = await harness.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          id: "shared-bot",
+          platform: "qq",
+          credentials: { appId: "999", clientSecret: "qq-secret" },
+        }),
+      });
+      expect(dupBot.status).toBe(409);
+      expect(harness.repo.getBot("shared-bot")?.platform).toBe("telegram");
+
+      // 2. Trailing slash in worker endpointUrl is preserved & health-only ping preserves manifest
+      const wRes = await harness.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          id: "excl",
+          name: "Exclusive Worker",
+          endpointUrl: "https://excl.example.com/hook/",
+          manifest: {
+            namespace: "daily",
+            commands: [
+              { name: "status", aliases: ["/status"], scenes: ["group"] },
+              { name: "check-in", aliases: ["/check-in"], scenes: ["c2c"] },
+            ],
+          },
+        }),
+      });
+      expect(wRes.status).toBe(201);
+      const { credentials: { apiToken } } = await wRes.json() as { credentials: { apiToken: string } };
+      expect(harness.repo.getWorker("excl")?.endpointUrl).toBe("https://excl.example.com/hook/");
+
+      const pingRes = await harness.app.request("http://localhost/admin/workers/excl/ping", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+      });
+      expect(pingRes.status).toBe(200);
+      expect(harness.repo.getWorker("excl")?.manifest?.commands).toHaveLength(2);
+
+      // 3. Explicit empty proactiveScenes when allowProactive=true is rejected
+      const badGrant = await harness.app.request("http://localhost/admin/grants/shared-bot/excl", {
+        method: "PUT",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          inboundMode: "exclusive",
+          allowedScenes: ["c2c", "group"],
+          allowProactive: true,
+          proactiveScenes: [],
+        }),
+      });
+      expect(badGrant.status).toBe(400);
+
+      // Grant excl as exclusive in c2c + group (priority 1), and other as commands (priority 100)
+      harness.repo.upsertGrant({
+        botId: "shared-bot",
+        workerId: "excl",
+        inboundMode: "exclusive",
+        allowedScenes: ["c2c", "group"],
+        allowProactive: true,
+        proactiveScenes: ["c2c"],
+        priority: 1,
+      });
+      harness.repo.createWorker({
+        id: "other",
+        name: "Other",
+        endpointUrl: "https://other.example.com/hook",
+        manifest: { namespace: "oth", commands: [{ name: "weather", aliases: ["/weather"] }] },
+      });
+      harness.repo.upsertGrant({
+        botId: "shared-bot",
+        workerId: "other",
+        inboundMode: "commands",
+        allowedScenes: ["c2c"],
+        priority: 100,
+      });
+
+      const sendTg = async (updateId: number, chatType: "private" | "supergroup", text: string) => {
+        await harness.app.request("http://localhost/webhooks/telegram/shared-bot", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": "secret-12345678" },
+          body: JSON.stringify({
+            update_id: updateId,
+            message: { message_id: updateId, from: { id: 1 }, chat: { id: chatType === "private" ? 1 : -100, type: chatType }, text },
+          }),
+        });
+        await harness.flush();
+      };
+
+      // Exclusive winner receives /weather instead of `other`
+      await sendTg(10, "private", "/weather");
+      expect(dispatched).toEqual(["excl:c2c:weather"]);
+
+      // Group-only command `status` is blocked via `/daily status` AND `/status` in c2c, allowed in group
+      await sendTg(11, "private", "/daily status");
+      await sendTg(12, "private", "/status");
+      expect(dispatched).toEqual(["excl:c2c:weather"]);
+      await sendTg(13, "supergroup", "/daily status");
+      expect(dispatched).toEqual(["excl:c2c:weather", "excl:group:status"]);
+
+      // Command addressed to another bot `@another_bot` is ignored cleanly (not sent to exclusive worker)
+      await sendTg(14, "supergroup", "/weather@another_bot");
+      expect(dispatched).toEqual(["excl:c2c:weather", "excl:group:status"]);
+
+      // Telegram sync omits unroutable hyphenated commands (`check-in`) instead of rewriting to `check_in`
+      const syncRes = await harness.app.request("http://localhost/admin/bots/shared-bot/sync", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+      });
+      expect(syncRes.status).toBe(200);
+      expect(syncedTgCommands.map((c) => c.command)).not.toContain("check_in");
+      expect(syncedTgCommands.map((c) => c.command)).toContain("daily");
+
+      // Sync reply allows 6 messages on Telegram (honoring advertised maxMessages=20)
+      const prevTextCalls = tgTextCalls;
+      await sendTg(15, "private", "/six");
+      expect(tgTextCalls - prevTextCalls).toBe(6);
+
+      // Telegram partial failure (sendPhoto succeeds, >1024-char overflow sendMessage fails) returns terminal 200
+      // with partial=true and does NOT replay sendPhoto on same Idempotency-Key retry or send fallbackText.
+      const mediaRes = await harness.app.request("http://localhost/v1/media", {
+        method: "POST",
+        headers: { authorization: `Bearer ${apiToken}`, "content-type": "image/png" },
+        body: Buffer.from([1, 2, 3, 4]),
+      });
+      const { mediaId } = await mediaRes.json() as { mediaId: string };
+      failOverflowText = true;
+      const longText = "x".repeat(1100);
+      const pushLong = () => harness.app.request("http://localhost/v1/bots/shared-bot/messages", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiToken}`,
+          "content-type": "application/json",
+          "idempotency-key": "tg-partial-1",
+        },
+        body: JSON.stringify({
+          scene: "c2c",
+          targetId: "1",
+          message: { type: "media", mediaType: "image", media: { mediaId }, text: longText, fallbackText: "should-not-send" },
+        }),
+      });
+      const p1 = await pushLong();
+      expect(p1.status).toBe(200);
+      expect(await p1.json()).toMatchObject({ ok: true, partial: true });
+      expect(tgPhotoCalls).toBe(1);
+
+      // Replaying same Idempotency-Key returns cached partial result without sending photo again
+      const p2 = await pushLong();
+      expect(p2.status).toBe(200);
+      expect(tgPhotoCalls).toBe(1);
+
+      // Reusing same Idempotency-Key with a DIFFERENT targetId returns 409 Conflict
+      const conflict = await harness.app.request("http://localhost/v1/bots/shared-bot/messages", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiToken}`,
+          "content-type": "application/json",
+          "idempotency-key": "tg-partial-1",
+        },
+        body: JSON.stringify({
+          scene: "c2c",
+          targetId: "999",
+          message: { type: "text", text: "different target" },
+        }),
+      });
+      expect(conflict.status).toBe(409);
+
+      // Per-scene routing preview: disjoint scenes (c2c vs group) report zero conflicts
+      harness.repo.upsertGrant({ botId: "shared-bot", workerId: "excl", inboundMode: "commands", allowedScenes: ["group"] });
+      harness.repo.upsertGrant({
+        botId: "shared-bot",
+        workerId: "other",
+        inboundMode: "commands",
+        allowedScenes: ["c2c"],
+      });
+      harness.repo.updateWorker("other", {
+        manifest: { namespace: "oth", commands: [{ name: "status", aliases: ["/status"] }] },
+      });
+      const previewRes = await harness.app.request("http://localhost/admin/bots/shared-bot/routes", { headers: ADMIN_AUTH });
+      const preview = await previewRes.json() as { conflicts: unknown[] };
+      expect(preview.conflicts).toEqual([]);
+    } finally {
+      harness.dispose();
+      harness.db.close();
+    }
+  });
 });
