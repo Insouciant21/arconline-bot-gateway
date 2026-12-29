@@ -1,4 +1,5 @@
 import { sign } from "node:crypto";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { createGatewayApp } from "../src/app.js";
 import type { GatewayConfig } from "../src/config.js";
@@ -1157,6 +1158,50 @@ describe("Bot Gateway Protocol v1 & Multi-Platform Routing", () => {
         }
       }
       expect(bearerEnded).toBe(true);
+    } finally {
+      gateway.dispose();
+      gateway.db.close();
+    }
+  });
+
+  it("compresses static Admin UI assets with brotli/gzip and respects q=0 negotiation", async () => {
+    const gateway = createGatewayApp({ config: testConfig() });
+    try {
+      const plain = await gateway.app.request("http://localhost/admin");
+      expect(plain.status).toBe(200);
+      expect(plain.headers.get("content-encoding")).toBeNull();
+      expect(plain.headers.get("vary")).toBe("Accept-Encoding");
+      const plainHtml = await plain.text();
+      expect(plainHtml).toContain("<!DOCTYPE html>");
+
+      const br = await gateway.app.request("http://localhost/admin", {
+        headers: { "accept-encoding": "gzip, deflate, br" },
+      });
+      expect(br.status).toBe(200);
+      expect(br.headers.get("content-encoding")).toBe("br");
+      expect(br.headers.get("vary")).toBe("Accept-Encoding");
+      const brDecoded = brotliDecompressSync(Buffer.from(await br.arrayBuffer())).toString("utf8");
+      expect(brDecoded).toBe(plainHtml);
+
+      const gz = await gateway.app.request("http://localhost/admin", {
+        headers: { "accept-encoding": "br;q=0, gzip" },
+      });
+      expect(gz.status).toBe(200);
+      expect(gz.headers.get("content-encoding")).toBe("gzip");
+      expect(gz.headers.get("vary")).toBe("Accept-Encoding");
+      const gzDecoded = gunzipSync(Buffer.from(await gz.arrayBuffer())).toString("utf8");
+      expect(gzDecoded).toBe(plainHtml);
+
+      const preferred = await gateway.app.request("http://localhost/admin", {
+        headers: { "accept-encoding": "br;q=0.2, gzip;q=0.8" },
+      });
+      expect(preferred.headers.get("content-encoding")).toBe("gzip");
+
+      const identity = await gateway.app.request("http://localhost/admin", {
+        headers: { "accept-encoding": "br;q=0, gzip;q=0" },
+      });
+      expect(identity.headers.get("content-encoding")).toBeNull();
+      expect(await identity.text()).toBe(plainHtml);
     } finally {
       gateway.dispose();
       gateway.db.close();

@@ -20,9 +20,11 @@ import {
   type WorkerItem,
 } from "@/lib/api";
 
-type GrantsDisplayMode = "mesh" | "matrix" | "list";
+export type GrantsDisplayMode = "mesh" | "matrix" | "list";
 
 interface GrantsViewProps {
+  displayMode: GrantsDisplayMode;
+  onDisplayModeChange: (mode: GrantsDisplayMode) => void;
   bots: BotItem[];
   workers: WorkerItem[];
   grants: GrantItem[];
@@ -36,7 +38,9 @@ interface GrantsViewProps {
   onGoToWorkers: () => void;
 }
 
-export function GrantsView({
+export const GrantsView = React.memo(function GrantsView({
+  displayMode,
+  onDisplayModeChange: setDisplayMode,
   bots,
   workers,
   grants,
@@ -49,7 +53,6 @@ export function GrantsView({
   onGoToBots,
   onGoToWorkers,
 }: GrantsViewProps) {
-  const [displayMode, setDisplayMode] = React.useState<GrantsDisplayMode>("mesh");
   const [query, setQuery] = React.useState("");
 
   const grantMap = React.useMemo(() => {
@@ -337,4 +340,4 @@ export function GrantsView({
       )}
     </>
   );
-}
+});

@@ -19,6 +19,7 @@ interface OverviewViewProps {
   workers: WorkerItem[];
   grants: GrantItem[];
   publicBaseUrl: string | null;
+  onOpenMesh: () => void;
   onSelectTab: (tab: NavTab) => void;
   onAddBot: () => void;
   onAddWorker: () => void;
@@ -26,11 +27,12 @@ interface OverviewViewProps {
   onConnectPair: (botId: string, workerId: string) => void;
 }
 
-export function OverviewView({
+export const OverviewView = React.memo(function OverviewView({
   bots,
   workers,
   grants,
   publicBaseUrl,
+  onOpenMesh,
   onSelectTab,
   onAddBot,
   onAddWorker,
@@ -178,7 +180,7 @@ export function OverviewView({
             <M3eHeading variant="title" size="large" emphasized>
               路由拓扑
             </M3eHeading>
-            <M3eButton variant="tonal" size="small" onClick={() => onSelectTab("grants")}>
+            <M3eButton variant="tonal" size="small" onClick={onOpenMesh}>
               完整画布
               <M3eIcon slot="trailing-icon" variant="rounded" name="arrow_forward" />
             </M3eButton>
@@ -272,4 +274,4 @@ export function OverviewView({
       </section>
     </>
   );
-}
+});

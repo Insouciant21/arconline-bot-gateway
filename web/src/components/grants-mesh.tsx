@@ -29,7 +29,14 @@ interface Point {
   y: number;
 }
 
+function pointerPoint(inverse: DOMMatrix, clientX: number, clientY: number): Point {
+  const { x, y } = new DOMPoint(clientX, clientY).matrixTransform(inverse);
+  return { x, y };
+}
+
 interface DragNodeState {
+  inverse: DOMMatrix;
+  viewHeight: number;
   key: string;
   startWorld: Point;
   originPos: Point;
@@ -129,7 +136,7 @@ function truncateMiddle(value: string, maxChars: number): string {
   return `${value.slice(0, keepHead)}…${value.slice(-keepTail)}`;
 }
 
-export function GrantsMesh({
+export const GrantsMesh = React.memo(function GrantsMesh({
   bots,
   workers,
   grants,
@@ -142,13 +149,15 @@ export function GrantsMesh({
   const svgRef = React.useRef<SVGSVGElement | null>(null);
   const worldGroupRef = React.useRef<SVGGElement | null>(null);
   const userMovedRef = React.useRef<Set<string>>(new Set());
+  const moveRafRef = React.useRef<number | null>(null);
+  const pendingMoveRef = React.useRef<{ clientX: number; clientY: number } | null>(null);
 
   const [positions, setPositions] = React.useState<Record<string, Point>>(() =>
     buildAutoLayout(bots, workers),
   );
   const [zoom, setZoom] = React.useState(1);
   const [pan, setPan] = React.useState<Point>({ x: 0, y: 0 });
-  const [panning, setPanning] = React.useState<{ startSvg: Point; origin: Point } | null>(null);
+  const [panning, setPanning] = React.useState<{ inverse: DOMMatrix; startSvg: Point; origin: Point } | null>(null);
   const [dragNode, setDragNode] = React.useState<DragNodeState | null>(null);
   const [connectDrag, setConnectDrag] = React.useState<ConnectDragState | null>(null);
   const [armedSource, setArmedSource] = React.useState<{ kind: "bot" | "worker"; id: string } | null>(null);
@@ -191,28 +200,18 @@ export function GrantsMesh({
     });
   }, [bots, workers]);
 
-  const toSvgPoint = React.useCallback((clientX: number, clientY: number): Point => {
-    const svg = svgRef.current;
-    const ctm = svg?.getScreenCTM();
-    if (ctm) {
-      const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
-      return { x: pt.x, y: pt.y };
+  const cancelPendingMove = React.useCallback(() => {
+    if (moveRafRef.current !== null) {
+      window.cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
     }
-    return { x: 0, y: 0 };
+    pendingMoveRef.current = null;
   }, []);
 
-  const toWorldPoint = React.useCallback((clientX: number, clientY: number): Point => {
-    const g = worldGroupRef.current;
-    const ctm = g?.getScreenCTM();
-    if (ctm) {
-      const pt = new DOMPoint(clientX, clientY).matrixTransform(ctm.inverse());
-      return { x: pt.x, y: pt.y };
-    }
-    const svgPt = toSvgPoint(clientX, clientY);
-    return { x: (svgPt.x - pan.x) / zoom, y: (svgPt.y - pan.y) / zoom };
-  }, [pan.x, pan.y, toSvgPoint, zoom]);
+  React.useEffect(() => cancelPendingMove, [cancelPendingMove]);
 
   const resetView = () => {
+    cancelPendingMove();
     userMovedRef.current.clear();
     setPositions(buildAutoLayout(bots, workers));
     setZoom(1);
@@ -235,21 +234,46 @@ export function GrantsMesh({
     if (e.target !== svgRef.current) return;
     setSelectedEdgeKey(null);
     setArmedSource(null);
+    const inverse = e.currentTarget.getScreenCTM()?.inverse();
+    if (!inverse) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    setPanning({ startSvg: toSvgPoint(e.clientX, e.clientY), origin: { ...pan } });
+    setPanning({ inverse, startSvg: pointerPoint(inverse, e.clientX, e.clientY), origin: pan });
   };
 
-  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+  const startNodeDrag = (e: React.PointerEvent, key: string, pos: Point) => {
+    e.stopPropagation();
+    // Freeze the coordinate system during a gesture, even if a label moves below the viewBox.
+    const inverse = worldGroupRef.current?.getScreenCTM()?.inverse();
+    if (!inverse) return;
+    svgRef.current?.setPointerCapture(e.pointerId);
+    setDragNode({
+      key,
+      inverse,
+      viewHeight: vbHeight,
+      startWorld: pointerPoint(inverse, e.clientX, e.clientY),
+      originPos: pos,
+      moved: false,
+    });
+  };
+
+  // Scrolling while dragging a connection changes the screen position of every port.
+  const connectionPoint = (clientX: number, clientY: number) => {
+    const inverse = worldGroupRef.current?.getScreenCTM()?.inverse();
+    return inverse ? pointerPoint(inverse, clientX, clientY) : null;
+  };
+
+  const applyPointerCoords = (clientX: number, clientY: number) => {
     if (connectDrag) {
-      const world = toWorldPoint(e.clientX, e.clientY);
+      const world = connectionPoint(clientX, clientY);
+      if (!world) return cancelPointerInteractions();
       const moved =
         connectDrag.moved ||
-        Math.hypot(e.clientX - connectDrag.startClient.x, e.clientY - connectDrag.startClient.y) > 5;
+        Math.hypot(clientX - connectDrag.startClient.x, clientY - connectDrag.startClient.y) > 5;
       setConnectDrag((curr) => (curr ? { ...curr, cursor: world, moved } : null));
       return;
     }
     if (dragNode) {
-      const worldNow = toWorldPoint(e.clientX, e.clientY);
+      const worldNow = pointerPoint(dragNode.inverse, clientX, clientY);
       const dx = worldNow.x - dragNode.startWorld.x;
       const dy = worldNow.y - dragNode.startWorld.y;
       const moved = dragNode.moved || Math.hypot(dx, dy) > 4;
@@ -269,12 +293,24 @@ export function GrantsMesh({
       return;
     }
     if (panning) {
-      const svgNow = toSvgPoint(e.clientX, e.clientY);
+      const svgNow = pointerPoint(panning.inverse, clientX, clientY);
       setPan({
         x: panning.origin.x + (svgNow.x - panning.startSvg.x),
         y: panning.origin.y + (svgNow.y - panning.startSvg.y),
       });
     }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!connectDrag && !dragNode && !panning) return;
+    pendingMoveRef.current = { clientX: e.clientX, clientY: e.clientY };
+    if (moveRafRef.current !== null) return;
+    moveRafRef.current = window.requestAnimationFrame(() => {
+      moveRafRef.current = null;
+      const pt = pendingMoveRef.current;
+      pendingMoveRef.current = null;
+      if (pt) applyPointerCoords(pt.clientX, pt.clientY);
+    });
   };
 
   const handlePortTap = (kind: "bot" | "worker", id: string) => {
@@ -297,11 +333,18 @@ export function GrantsMesh({
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (pendingMoveRef.current && (dragNode || panning)) {
+      applyPointerCoords(e.clientX, e.clientY);
+    }
     if (connectDrag) {
-      if (!connectDrag.moved) {
+      const didMove =
+        connectDrag.moved ||
+        Math.hypot(e.clientX - connectDrag.startClient.x, e.clientY - connectDrag.startClient.y) > 5;
+      if (!didMove) {
         handlePortTap(connectDrag.fromKind, connectDrag.fromId);
       } else {
-        const pt = toWorldPoint(e.clientX, e.clientY);
+        const pt = connectionPoint(e.clientX, e.clientY);
+        if (!pt) return cancelPointerInteractions();
         if (connectDrag.fromKind === "bot") {
           const hitWorker = workers.find((w) => {
             const p = positions[`worker:${w.id}`];
@@ -336,11 +379,13 @@ export function GrantsMesh({
       }
       setConnectDrag(null);
     }
+    cancelPendingMove();
     setDragNode(null);
     setPanning(null);
   };
 
   const cancelPointerInteractions = () => {
+    cancelPendingMove();
     setConnectDrag(null);
     setDragNode(null);
     setPanning(null);
@@ -522,7 +567,8 @@ export function GrantsMesh({
 
   const rowsCount = Math.max(bots.length, workers.length, 1);
   const maxPillY = edgeLayouts.reduce((max, e) => Math.max(max, e.mid.y + PILL_H), 0);
-  const vbHeight = Math.max(compact ? 310 : 400, TOP_PAD + rowsCount * ROW_GAP + 18, maxPillY + 14);
+  const computedVbHeight = Math.max(compact ? 310 : 400, TOP_PAD + rowsCount * ROW_GAP + 18, maxPillY + 14);
+  const vbHeight = dragNode?.viewHeight ?? computedVbHeight;
 
   return (
     <div className={`gw-mesh-stage${compact ? " compact" : ""}`}>
@@ -623,6 +669,7 @@ export function GrantsMesh({
               const stroke = modeColor(grant.inboundMode, grant.enabled);
               const dimmed = Boolean(connectedEdgeSet && !connectedEdgeSet.has(edgeKey));
               const isSelected = selectedEdgeKey === edgeKey;
+              const isHighlighted = isSelected || Boolean(connectedEdgeSet?.has(edgeKey));
               const hasInbound = grant.enabled && grant.inboundMode !== "disabled";
               const hasProactive = grant.enabled && grant.allowProactive;
 
@@ -661,29 +708,29 @@ export function GrantsMesh({
                     d={d}
                     stroke={stroke}
                     strokeWidth={isSelected ? 3.5 : grant.enabled ? 2.5 : 1.75}
-                    strokeOpacity={grant.enabled ? 0.45 : 0.6}
+                    strokeOpacity={grant.enabled ? (isHighlighted ? 0.55 : 0.72) : 0.55}
                     strokeDasharray={grant.enabled ? undefined : "5 6"}
                     pointerEvents="none"
                   />
 
-                  {/* Animated Inbound Flow (Bot -> Worker) */}
-                  {hasInbound ? (
+                  {/* Animated Inbound Flow (only animated when hovered or selected to avoid idle 60fps SVG repaints) */}
+                  {hasInbound && isHighlighted ? (
                     <path
-                      className="gw-mesh-edge-flow"
+                      className="gw-mesh-edge-flow animated"
                       d={d}
                       stroke={stroke}
                       strokeWidth={isSelected ? 3.4 : 2.6}
                     />
                   ) : null}
 
-                  {/* Secondary Animated Outbound Proactive Push Flow (Worker -> Bot) */}
+                  {/* Secondary Outbound Proactive Push Flow (static dashed when idle, animated when hovered/selected) */}
                   {hasProactive ? (
                     <path
-                      className="gw-mesh-edge-flow reverse"
+                      className={`gw-mesh-edge-flow reverse${isHighlighted ? " animated" : ""}`}
                       d={cubicPath({ x: start.x, y: start.y + 6 }, { x: end.x, y: end.y + 6 }, 10).d}
                       stroke="var(--md-sys-color-tertiary)"
                       strokeWidth={2}
-                      strokeOpacity={0.85}
+                      strokeOpacity={isHighlighted ? 0.9 : 0.65}
                     />
                   ) : null}
 
@@ -791,16 +838,7 @@ export function GrantsMesh({
                 style={{ opacity: dimmed ? 0.24 : 1 }}
                 onPointerEnter={() => setHoverNodeKey(key)}
                 onPointerLeave={() => setHoverNodeKey((curr) => (curr === key ? null : curr))}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  svgRef.current?.setPointerCapture(e.pointerId);
-                  setDragNode({
-                    key,
-                    startWorld: toWorldPoint(e.clientX, e.clientY),
-                    originPos: { ...pos },
-                    moved: false,
-                  });
-                }}
+                onPointerDown={(e) => startNodeDrag(e, key, pos)}
               >
                 <title>
                   {`${bot.label ? `${bot.label} (${bot.id})` : bot.id} · ${PLATFORM_LABELS[bot.platform]} · ${linkCount} 路`}
@@ -906,16 +944,7 @@ export function GrantsMesh({
                 style={{ opacity: dimmed ? 0.24 : 1 }}
                 onPointerEnter={() => setHoverNodeKey(key)}
                 onPointerLeave={() => setHoverNodeKey((curr) => (curr === key ? null : curr))}
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  svgRef.current?.setPointerCapture(e.pointerId);
-                  setDragNode({
-                    key,
-                    startWorld: toWorldPoint(e.clientX, e.clientY),
-                    originPos: { ...pos },
-                    moved: false,
-                  });
-                }}
+                onPointerDown={(e) => startNodeDrag(e, key, pos)}
               >
                 <rect
                   className="gw-mesh-node-card"
@@ -1075,4 +1104,4 @@ export function GrantsMesh({
       </div>
     </div>
   );
-}
+});

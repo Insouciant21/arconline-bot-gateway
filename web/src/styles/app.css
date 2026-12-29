@@ -5,7 +5,7 @@
 
 :root {
   color-scheme: light dark;
-  --gw-font-sans: "Google Sans Flex", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+  --gw-font-sans: "Google Sans Flex", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", system-ui, -apple-system, sans-serif;
   --gw-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Harmonized semantic tones for status pills (adapt to light/dark automatically) */
@@ -472,6 +472,17 @@ samp,
   min-width: 0;
 }
 
+.gw-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+
+.gw-tab-panel[hidden] {
+  display: none;
+}
+
 .gw-footer-bar {
   margin-top: auto;
   padding: 16px 24px;
@@ -555,6 +566,7 @@ samp,
   background: var(--md-sys-color-surface-container);
   border: 0;
   cursor: pointer;
+  contain: layout style;
   transition:
     transform var(--gw-spring-fast),
     border-radius var(--gw-spring-fast),
@@ -806,6 +818,7 @@ samp,
 
 .gw-entity-card {
   width: 100%;
+  contain: layout style;
   --m3e-card-container-shape: 24px;
 }
 
@@ -970,6 +983,7 @@ samp,
   border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 60%, transparent);
   overflow: hidden;
   user-select: none;
+  contain: layout style;
 }
 
 .gw-mesh-header {
@@ -1020,6 +1034,7 @@ samp,
   );
   background-size: 24px 24px;
   touch-action: none;
+  contain: layout paint style;
 }
 
 .gw-mesh-svg {
@@ -1047,11 +1062,14 @@ samp,
   fill: none;
   stroke-linecap: round;
   stroke-dasharray: 6 12;
-  animation: gw-flow-forward 1.6s linear infinite;
   pointer-events: none;
 }
 
-.gw-mesh-edge-flow.reverse {
+.gw-mesh-edge-flow.animated {
+  animation: gw-flow-forward 1.6s linear infinite;
+}
+
+.gw-mesh-edge-flow.reverse.animated {
   animation: gw-flow-reverse 1.9s linear infinite;
 }
 
@@ -1082,11 +1100,12 @@ samp,
 }
 
 .gw-mesh-node-card {
-  transition: filter var(--gw-effects-fast), stroke var(--gw-effects-fast);
+  transition: stroke var(--gw-effects-fast), stroke-width var(--gw-effects-fast);
 }
 
 .gw-mesh-node:hover .gw-mesh-node-card {
-  filter: drop-shadow(0 6px 16px color-mix(in srgb, var(--md-sys-color-primary) 24%, transparent));
+  stroke: var(--md-sys-color-primary);
+  stroke-width: 2px;
 }
 
 .gw-mesh-port {
@@ -1095,7 +1114,7 @@ samp,
 }
 
 .gw-mesh-port:hover {
-  filter: drop-shadow(0 0 6px var(--md-sys-color-primary));
+  fill: var(--md-sys-color-primary-container);
 }
 
 .gw-mesh-inspector {

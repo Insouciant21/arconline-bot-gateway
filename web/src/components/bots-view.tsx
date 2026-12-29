@@ -1,16 +1,12 @@
 import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
-import { M3eCallout } from "@m3e/react/callout";
 import { M3eCard } from "@m3e/react/card";
 import { M3eChip, M3eChipSet, M3eFilterChip, M3eFilterChipSet } from "@m3e/react/chips";
-import { M3eDialog } from "@m3e/react/dialog";
 import { M3eHeading } from "@m3e/react/heading";
 import { M3eIcon } from "@m3e/react/icon";
 import { M3eIconButton } from "@m3e/react/icon-button";
-import { M3eLoadingIndicator } from "@m3e/react/loading-indicator";
 import { M3eMenu, M3eMenuItem, M3eMenuTrigger } from "@m3e/react/menu";
 import { M3eSearchBar } from "@m3e/react/search";
-import { M3eButtonSegment, M3eSegmentedButton } from "@m3e/react/segmented-button";
 import { M3eShape } from "@m3e/react/shape";
 import { M3eSplitButton } from "@m3e/react/split-button";
 import { M3eSwitch } from "@m3e/react/switch";
@@ -18,18 +14,13 @@ import { M3eTooltip } from "@m3e/react/tooltip";
 import {
   copyToClipboard,
   PLATFORM_LABELS,
-  SCENE_LABELS,
   type BotItem,
   type GrantItem,
   type Platform,
-  type RoutingPreview,
-  type Scene,
-  type WorkerItem,
 } from "@/lib/api";
 
 interface BotsViewProps {
   bots: BotItem[];
-  workers: WorkerItem[];
   grants: GrantItem[];
   publicBaseUrl: string | null;
   busyKey: string | null;
@@ -40,14 +31,10 @@ interface BotsViewProps {
   onDeleteBot: (bot: BotItem) => void;
   onOpenRoutePreview: (bot: BotItem) => void;
   onOpenGrantFor: (botId: string, workerId?: string) => void;
-  routePreviewBot: BotItem | null;
-  routePreview: RoutingPreview | null;
-  onCloseRoutePreview: () => void;
 }
 
-export function BotsView({
+export const BotsView = React.memo(function BotsView({
   bots,
-  workers,
   grants,
   publicBaseUrl,
   busyKey,
@@ -58,17 +45,9 @@ export function BotsView({
   onDeleteBot,
   onOpenRoutePreview,
   onOpenGrantFor,
-  routePreviewBot,
-  routePreview,
-  onCloseRoutePreview,
 }: BotsViewProps) {
   const [platformFilter, setPlatformFilter] = React.useState<"all" | Platform>("all");
   const [query, setQuery] = React.useState("");
-  const [routeScene, setRouteScene] = React.useState<"all" | Scene>("all");
-
-  React.useEffect(() => {
-    setRouteScene("all");
-  }, [routePreviewBot?.id]);
 
   const webhookUrlFor = (bot: BotItem) => {
     const base = publicBaseUrl || window.location.origin;
@@ -88,39 +67,6 @@ export function BotsView({
       );
     });
   }, [bots, platformFilter, query]);
-
-  const filteredRoutes = React.useMemo(() => {
-    if (!routePreview) return [];
-    if (routeScene === "all") return routePreview.routes;
-    return routePreview.routes.filter((r) => r.scenes.includes(routeScene));
-  }, [routePreview, routeScene]);
-
-  const filteredConflicts = React.useMemo(() => {
-    if (!routePreview) return [];
-    if (routeScene === "all") return routePreview.conflicts;
-    return routePreview.conflicts.filter((c) => !c.scene || c.scene === routeScene);
-  }, [routePreview, routeScene]);
-
-  const fallbackByScene = React.useMemo(() => {
-    const empty: Record<Scene, string | null> = { c2c: null, group: null };
-    if (!routePreviewBot) return empty;
-    const activeWorkerIds = new Set(
-      workers.filter((w) => w.enabled && Boolean(w.endpointUrl)).map((w) => w.id),
-    );
-    const botGrants = grants.filter(
-      (g) => g.botId === routePreviewBot.id && g.enabled && g.inboundMode !== "disabled" && activeWorkerIds.has(g.workerId),
-    );
-    const resolveScene = (scene: Scene): string | null => {
-      const candidates = botGrants
-        .filter((g) => g.allowedScenes.includes(scene))
-        .sort((a, b) => a.priority - b.priority || a.workerId.localeCompare(b.workerId));
-      const exclusive = candidates.find((g) => g.inboundMode === "exclusive");
-      if (exclusive) return exclusive.workerId;
-      const fallback = candidates.find((g) => g.inboundMode === "default");
-      return fallback?.workerId ?? null;
-    };
-    return { c2c: resolveScene("c2c"), group: resolveScene("group") };
-  }, [grants, routePreviewBot, workers]);
 
   return (
     <>
@@ -360,184 +306,6 @@ export function BotsView({
           })}
         </div>
       )}
-
-      {/* Enhanced Route Preview Dialog */}
-      <M3eDialog
-        className="gw-dialog-wide"
-        open={Boolean(routePreviewBot)}
-        dismissible
-        closeLabel="关闭指令表"
-        onClosed={onCloseRoutePreview}
-      >
-        <span slot="header">
-          Bot「{routePreviewBot?.label || routePreviewBot?.id}」生效指令表
-        </span>
-        <div className="gw-dialog-body">
-          {!routePreview ? (
-            <div style={{ display: "grid", placeItems: "center", padding: "32px 0", gap: 12 }}>
-              <M3eLoadingIndicator variant="contained" />
-              <span style={{ fontSize: 13, color: "var(--md-sys-color-on-surface-variant)" }}>
-                正在计算路由表…
-              </span>
-            </div>
-          ) : (
-            <>
-              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                <M3eSegmentedButton>
-                  <M3eButtonSegment
-                    checked={routeScene === "all"}
-                    onClick={() => setRouteScene("all")}
-                  >
-                    全部场景 ({routePreview.routes.length})
-                  </M3eButtonSegment>
-                  <M3eButtonSegment
-                    checked={routeScene === "c2c"}
-                    onClick={() => setRouteScene("c2c")}
-                  >
-                    <M3eIcon slot="icon" variant="rounded" name="person" />
-                    私聊 (c2c)
-                  </M3eButtonSegment>
-                  <M3eButtonSegment
-                    checked={routeScene === "group"}
-                    onClick={() => setRouteScene("group")}
-                  >
-                    <M3eIcon slot="icon" variant="rounded" name="group" />
-                    群聊 (group)
-                  </M3eButtonSegment>
-                </M3eSegmentedButton>
-
-                <div className="gw-meta-chips">
-                  {routeScene === "all" ? (
-                    fallbackByScene.c2c && fallbackByScene.c2c === fallbackByScene.group ? (
-                      <span className="gw-status-pill tertiary">
-                        <M3eIcon variant="rounded" name="alt_route" />
-                        全场景兜底：{fallbackByScene.c2c}
-                      </span>
-                    ) : (
-                      <>
-                        {fallbackByScene.c2c ? (
-                          <span className="gw-status-pill tertiary">
-                            <M3eIcon variant="rounded" name="alt_route" />
-                            私聊兜底：{fallbackByScene.c2c}
-                          </span>
-                        ) : null}
-                        {fallbackByScene.group ? (
-                          <span className="gw-status-pill tertiary">
-                            <M3eIcon variant="rounded" name="alt_route" />
-                            群聊兜底：{fallbackByScene.group}
-                          </span>
-                        ) : null}
-                      </>
-                    )
-                  ) : fallbackByScene[routeScene] ? (
-                    <span className="gw-status-pill tertiary">
-                      <M3eIcon variant="rounded" name="alt_route" />
-                      {SCENE_LABELS[routeScene]}兜底：{fallbackByScene[routeScene]}
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-
-              {filteredConflicts.length > 0 ? (
-                <M3eCallout variant="error">
-                  <M3eIcon slot="icon" variant="rounded" name="warning" />
-                  <span slot="label">检测到 {filteredConflicts.length} 处指令冲突（已按优先级仲裁）</span>
-                  <div style={{ display: "grid", gap: 8, marginTop: 6 }}>
-                    {filteredConflicts.map((c, idx) => (
-                      <div
-                        key={`${c.trigger}-${c.scene ?? "all"}-${idx}`}
-                        style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                      >
-                        <span>
-                          <code className="gw-mono">{c.trigger}</code>
-                          {c.scene ? ` (${SCENE_LABELS[c.scene]})` : ""} → 胜出：<strong>{c.winnerWorkerId}</strong>，已遮蔽：<strong>{c.shadowedWorkerId}</strong>
-                        </span>
-                        {routePreviewBot ? (
-                          <M3eButton
-                            variant="filled"
-                            size="extra-small"
-                            className="gw-callout-error-btn"
-                            onClick={() => {
-                              const bid = routePreviewBot.id;
-                              onCloseRoutePreview();
-                              onOpenGrantFor(bid, c.shadowedWorkerId);
-                            }}
-                          >
-                            调整授权
-                          </M3eButton>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                </M3eCallout>
-              ) : null}
-
-              {filteredRoutes.length === 0 ? (
-                <M3eCallout variant="surface">
-                  <M3eIcon slot="icon" variant="rounded" name="info" />
-                  <span slot="label">当前场景无生效指令</span>
-                  请检查授权配置及 Worker Manifest。
-                </M3eCallout>
-              ) : (
-                <div className="gw-route-list">
-                  {filteredRoutes.map((r) => (
-                    <div key={`${r.trigger}:${r.workerId}:${r.kind}`} className="gw-route-item">
-                      <div className="gw-route-top">
-                        <div className="gw-meta-chips">
-                          <span className={`gw-status-pill ${r.kind === "prefix" ? "primary" : "secondary"}`}>
-                            <span className="gw-mono">{r.trigger}</span>
-                          </span>
-                          <span className="gw-status-pill off">
-                            {r.kind === "prefix" ? "前缀路由" : "顶层别名"}
-                          </span>
-                          <span className="gw-status-pill tertiary">{r.workerName}</span>
-                          {r.priority !== undefined ? (
-                            <span className="gw-status-pill off gw-mono">P{r.priority}</span>
-                          ) : null}
-                        </div>
-                        <div className="gw-meta-chips">
-                          {r.scenes.map((s) => (
-                            <span key={s} className="gw-status-pill on">
-                              {SCENE_LABELS[s]}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                      <div style={{ fontSize: 13, color: "var(--md-sys-color-on-surface)" }}>
-                        {r.description}
-                      </div>
-                      {r.usage && r.usage !== r.trigger ? (
-                        <div style={{ fontSize: 12, color: "var(--md-sys-color-on-surface-variant)" }}>
-                          用法：<code className="gw-mono">{r.usage}</code>
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-
-        <div slot="actions" style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: 8 }}>
-          <div>
-            {routePreviewBot?.platform === "telegram" ? (
-              <M3eButton
-                variant="tonal"
-                loading={busyKey === `sync:${routePreviewBot.id}`}
-                disabled={busyKey === `sync:${routePreviewBot.id}`}
-                onClick={() => onSyncBot(routePreviewBot)}
-              >
-                <M3eIcon slot="icon" variant="rounded" name="sync" />
-                同步到 Telegram
-              </M3eButton>
-            ) : null}
-          </div>
-          <M3eButton variant="filled" onClick={onCloseRoutePreview}>
-            关闭
-          </M3eButton>
-        </div>
-      </M3eDialog>
     </>
   );
-}
+});
