@@ -277,6 +277,12 @@ export function createV1Routes(deps: V1RoutesDeps) {
       }
       threadId = body.threadId;
     }
+    if (message.type === "text" && message.isWakeup && (bot.platform !== "qq" || scene !== "c2c")) {
+      return c.json(
+        { error: "`isWakeup` recall is only supported for QQ C2C proactive messages", code: "INVALID_PAYLOAD" },
+        400,
+      );
+    }
 
     try {
       const outcome = await withIdempotency(

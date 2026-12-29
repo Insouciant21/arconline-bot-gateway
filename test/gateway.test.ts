@@ -230,6 +230,7 @@ describe("Bot Gateway Protocol v1 & Multi-Platform Routing", () => {
           content: "<@!999> /arc b50 custom",
           group_openid: "grp-88",
           author: { member_openid: "mem-7" },
+          mentions: [{ id: "999", is_you: true, bot: true }],
         },
       });
       await harness.app.request("http://localhost/webhooks/qq/qq-main", {

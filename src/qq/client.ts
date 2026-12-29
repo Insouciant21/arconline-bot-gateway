@@ -17,8 +17,11 @@ export interface QqUploadFileOptions {
 }
 
 export interface QqSendMessageOptions {
-  msgType: 0 | 7;
+  msgType: 0 | 2 | 7;
   content?: string;
+  markdown?: { content: string };
+  suggestPrompt?: Array<{ text: string }>;
+  isWakeup?: boolean;
   media?: { file_info: string };
   msgId?: string;
   msgSeq?: number;
@@ -93,12 +96,20 @@ export class QqApiClient {
     const path = scene === "group"
       ? `/v2/groups/${encodeURIComponent(targetId)}/messages`
       : `/v2/users/${encodeURIComponent(targetId)}/messages`;
+    // Official contract: when `markdown` is provided, `content` must be omitted (never send both).
+    // `is_wakeup` (interaction recall) is an active message mutually exclusive with `msg_id` / `event_id` / `msg_seq`.
     const payload = await this.request<QqErrorBody>(creds, path, {
       msg_type: options.msgType,
-      ...(options.content !== undefined ? { content: options.content } : {}),
+      ...(options.msgType === 2 && options.markdown
+        ? { markdown: options.markdown }
+        : options.content !== undefined
+          ? { content: options.content }
+          : {}),
       ...(options.media ? { media: options.media } : {}),
-      ...(options.msgId ? { msg_id: options.msgId } : {}),
-      ...(options.msgSeq !== undefined ? { msg_seq: options.msgSeq } : {}),
+      ...(options.suggestPrompt && options.suggestPrompt.length > 0 ? { suggest_prompt: options.suggestPrompt } : {}),
+      ...(options.isWakeup ? { is_wakeup: true } : {}),
+      ...(!options.isWakeup && options.msgId ? { msg_id: options.msgId } : {}),
+      ...(!options.isWakeup && options.msgSeq !== undefined ? { msg_seq: options.msgSeq } : {}),
     });
     if (!payload.id) {
       // Never report `{ ok: true }` for a message that has no platform message ID.

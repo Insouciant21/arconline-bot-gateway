@@ -45,6 +45,15 @@ export interface WorkerManifest {
 export interface OutboundTextMessage {
   type: "text";
   text: string;
+  /** `"markdown"` requests native Markdown rendering where supported (QQ `msg_type=2`).
+   *  Adapters on platforms without compatible native Markdown send `text` as plain text. */
+  format?: "plain" | "markdown";
+  /** QQ C2C native quick-reply suggestions (`suggest_prompt`): 1-3 non-empty items, <=20 code points each.
+   *  Ignored by adapters/scenes that do not support suggestions. */
+  suggestPrompts?: string[];
+  /** QQ C2C interaction recall (`is_wakeup: true`) for proactive messages only. Mutually exclusive with
+   *  `msg_id` on QQ, so passive replies never forward it and media fallback text never consumes recall quota. */
+  isWakeup?: boolean;
 }
 
 export interface OutboundMediaMessage {
@@ -250,7 +259,27 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
   const obj = raw as Record<string, unknown>;
   if (obj.type === "text") {
     if (typeof obj.text !== "string" || !obj.text.trim()) return null;
-    return { type: "text", text: obj.text };
+    if (obj.format !== undefined && obj.format !== "plain" && obj.format !== "markdown") return null;
+    if (obj.isWakeup !== undefined && typeof obj.isWakeup !== "boolean") return null;
+    let suggestPrompts: string[] | undefined;
+    if (obj.suggestPrompts !== undefined) {
+      if (!Array.isArray(obj.suggestPrompts) || obj.suggestPrompts.length === 0 || obj.suggestPrompts.length > 3) return null;
+      suggestPrompts = [];
+      for (const item of obj.suggestPrompts) {
+        if (typeof item !== "string") return null;
+        const trimmed = item.trim();
+        const len = Array.from(trimmed).length;
+        if (len === 0 || len > 20) return null;
+        suggestPrompts.push(trimmed);
+      }
+    }
+    return {
+      type: "text",
+      text: obj.text,
+      ...(obj.format === "markdown" ? { format: "markdown" as const } : {}),
+      ...(obj.isWakeup === true ? { isWakeup: true } : {}),
+      ...(suggestPrompts ? { suggestPrompts } : {}),
+    };
   }
   if (obj.type === "media") {
     const mediaType = obj.mediaType === "file" ? "file" : obj.mediaType === "image" ? "image" : null;
