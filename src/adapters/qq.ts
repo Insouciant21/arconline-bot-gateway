@@ -397,7 +397,16 @@ export class QqAdapter implements ChannelAdapter {
             ...(message.fileName ? { fileName: message.fileName } : {}),
           });
         } catch (error) {
-          console.warn("[gateway] QQ URL media upload failed, downloading and falling back to chunked upload:", error instanceof Error ? error.message : error);
+          // Preserve the contract from #21: transient /files failures (timeout, 5xx, 429, 850012/850027/40093001)
+          // on a Worker-supplied media.url surface 503 DELIVERY_RETRYABLE so the Worker can retry with the SAME
+          // Idempotency-Key via the same transport (and never get masked by a gateway download failure).
+          // Only explicit non-quota 4xx refusals of the URL itself (e.g. QQ cannot reach the URL / domain rejected)
+          // fall back to gateway-download + chunked upload.
+          if (error instanceof PlatformApiError) {
+            const isNonQuotaClientRefusal = !error.retryable && error.status !== undefined && error.status >= 400 && error.status < 500 && error.platformCode !== 40093002;
+            if (!isNonQuotaClientRefusal) throw error;
+          }
+          console.warn("[gateway] QQ URL media upload rejected for external URL, downloading and uploading via chunked flow:", error instanceof Error ? error.message : error);
         }
       }
       const { buffer, contentType, fileNameFromUrl } = await this.downloadRemoteMedia(message.media.url);
@@ -439,7 +448,9 @@ export class QqAdapter implements ChannelAdapter {
           ...(resolvedName ? { fileName: resolvedName } : {}),
         });
       } catch (error) {
-        // Upload stage (srv_send_msg=false) never delivered a message to the user; safe to fall back.
+        // Upload stage (srv_send_msg=false) never delivered a message to the user; safe to fall back
+        // on transient errors — never mask terminal business rejections (e.g. 40093002 daily quota).
+        if (error instanceof PlatformApiError && !error.retryable && error.platformCode !== 850012) throw error;
         if (size > MAX_QQ_DIRECT_UPLOAD_BYTES) {
           console.warn("[gateway] QQ URL media upload failed for small file, retrying via chunked upload:", error instanceof Error ? error.message : error);
           return this.uploadBufferChunked(
@@ -463,8 +474,8 @@ export class QqAdapter implements ChannelAdapter {
           fileName: finalName,
         });
       } catch (error) {
-        // Only base64-specific proxy failures (850012) benefit from switching transport to chunked upload;
-        // generic /files outages (500/timeout) will fail on chunked endpoints too -> surface for fallbackText.
+        // Only transport/proxy errors on file_data benefit from switching to chunked upload;
+        // generic /files 5xx outages and terminal 4xx rejections must not be retried blindly.
         if (error instanceof PlatformApiError && error.platformCode === 850012) {
           return this.uploadBufferChunked(
             creds,

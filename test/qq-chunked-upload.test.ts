@@ -96,10 +96,16 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
       h.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["group"] });
 
-      // Build 13 MiB deterministic binary data
+      // Build 13 MiB deterministic non-periodic PRNG data so distinct 5MiB slices can never be swapped without failing assertions
       const total = 13 * 1024 * 1024;
       const data = new Uint8Array(total);
-      for (let i = 0; i < total; i += 4096) data[i] = (i / 4096) % 256;
+      let seed = 0x12345678;
+      for (let i = 0; i < total; i++) {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        data[i] = (t ^ (t >>> 14)) & 0xff;
+      }
       const upRes = await h.app.request("http://localhost/v1/media", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/zip", "x-file-name": "part1.zip" },
@@ -141,7 +147,9 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       const puts2 = putCalls.filter((c) => c.url.includes("partNumber=2"));
       const put3 = putCalls.find((c) => c.url.includes("partNumber=3"))!;
       expect(Buffer.from(firstPut1.body).equals(Buffer.from(data.subarray(0, 5 * 1024 * 1024)))).toBe(true);
-      expect(Buffer.from(puts2[0]!.body).equals(Buffer.from(data.subarray(5 * 1024 * 1024, 10 * 1024 * 1024)))).toBe(true);
+      for (const p2 of puts2) {
+        expect(Buffer.from(p2.body).equals(Buffer.from(data.subarray(5 * 1024 * 1024, 10 * 1024 * 1024)))).toBe(true);
+      }
       expect(Buffer.from(put3.body).equals(Buffer.from(data.subarray(10 * 1024 * 1024)))).toBe(true);
 
       // 3. upload_part_finish called once per part with exact slice md5
@@ -155,6 +163,10 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       expect(byIndex.get(0)).toMatchObject({
         upload_id: "UPLOAD_ZIP_1", part_index: 0, block_size: String(5 * 1024 * 1024),
         md5: createHash("md5").update(data.subarray(0, 5 * 1024 * 1024)).digest("hex"),
+      });
+      expect(byIndex.get(1)).toMatchObject({
+        upload_id: "UPLOAD_ZIP_1", part_index: 1, block_size: String(5 * 1024 * 1024),
+        md5: createHash("md5").update(data.subarray(5 * 1024 * 1024, 10 * 1024 * 1024)).digest("hex"),
       });
       expect(byIndex.get(2)).toMatchObject({
         upload_id: "UPLOAD_ZIP_1", part_index: 2, block_size: String(3 * 1024 * 1024),
@@ -264,10 +276,9 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
     }
   });
 
-  it("upload-stage chunked failure never consumes msg_seq nor caches under Idempotency-Key: same key succeeds on retry", async () => {
+  it("upload-stage chunked failure on passive reply never consumes msg_seq nor caches under Idempotency-Key: same key retries to msg_seq=1", async () => {
     let failFinish = true;
-    let messagesSent = 0;
-    const seqs: number[] = [];
+    const sentBodies: Array<Record<string, unknown>> = [];
 
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
@@ -282,14 +293,14 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
         });
       }
       if (url.endsWith("/upload_part_finish")) {
-        if (failFinish) return Response.json({ err_code: 40093001, message: "BDH channel error" }, { status: 500 });
+        // Simulate business error HTTP 400 with err_code 40093001 (official retryable BDH channel error)
+        if (failFinish) return Response.json({ err_code: 40093001, message: "BDH channel error" }, { status: 400 });
         return Response.json({});
       }
       if (url.endsWith("/files")) return Response.json({ file_info: "FI_OK" });
       if (url.endsWith("/messages")) {
-        messagesSent++;
-        seqs.push(body.msg_seq as number);
-        return Response.json({ id: "m-ok-" + messagesSent });
+        sentBodies.push(body);
+        return Response.json({ id: `msg-${sentBodies.length}` });
       }
       throw new Error("unexpected " + url);
     }) as typeof fetch;
@@ -309,7 +320,6 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
       h.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
 
-      // Upload 6MB file
       const up = await h.app.request("http://localhost/v1/media", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/zip", "x-file-name": "a.zip" },
@@ -317,25 +327,31 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       });
       const { mediaId } = await up.json() as { mediaId: string };
 
-      const push = () => h.app.request("http://localhost/v1/bots/qq/messages", {
+      const replyToken = h.replySigner.sign({
+        v: 1, sessionId: "qq:session-retry-1", botId: "qq", platform: "qq", workerId: "w", scene: "c2c",
+        conversationId: "u1", senderId: "u1", replyToMessageId: "orig-msg-1",
+        exp: Date.now() + 60_000, maxMessages: 4,
+      });
+      const push = () => h.app.request("http://localhost/v1/replies", {
         method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": "retry-zip-1" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": "retry-zip-reply-1" },
         body: JSON.stringify({
-          scene: "c2c", targetId: "u1",
+          replyToken,
           message: { type: "media", mediaType: "file", media: { mediaId } },
         }),
       });
 
       const r1 = await push();
       expect(r1.status).toBe(503);
-      expect(await r1.json()).toMatchObject({ code: "DELIVERY_RETRYABLE", retryable: true, deliveryState: "rejected" });
-      expect(messagesSent).toBe(0); // Upload failed before /messages -> NO message sent, NO msg_seq used
+      expect(await r1.json()).toMatchObject({ code: "DELIVERY_RETRYABLE", retryable: true, deliveryState: "rejected", platformCode: 40093001 });
+      expect(sentBodies).toHaveLength(0); // Upload failed before /messages -> NO message sent, NO msg_seq consumed
 
       failFinish = false;
-      const r2 = await push(); // SAME Idempotency-Key
+      const r2 = await push(); // SAME Idempotency-Key, same replyToken
       expect(r2.status).toBe(200);
-      expect(await r2.json()).toMatchObject({ ok: true, messageId: "m-ok-1" });
-      expect(messagesSent).toBe(1);
+      expect(await r2.json()).toMatchObject({ ok: true, seq: 1, messageId: "msg-1" });
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0]).toMatchObject({ msg_type: 7, msg_id: "orig-msg-1", msg_seq: 1 });
     } finally {
       h.dispose();
       h.db.close();
@@ -410,6 +426,218 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       expect(await r2.json()).toMatchObject({ ok: true, fallbackUsed: true });
       expect(sentMessages).toHaveLength(1);
       expect(sentMessages[0]).toMatchObject({ msg_type: 0, content: "今日大文件额度已用完，请稍后再试" });
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+});
+
+describe("QQ chunked upload regression hardening (Round 2 fixes)", () => {
+  function makeHarness(fetchImpl: typeof fetch) {
+    const h = createGatewayApp({ config: testConfig(), fetchImpl });
+    return h;
+  }
+
+  async function setupWorkerAndMedia(h: ReturnType<typeof makeHarness>, bytes: number, contentType = "application/zip", fileName = "archive.zip") {
+    await h.app.request("http://localhost/admin/bots", {
+      method: "POST",
+      headers: ADMIN_AUTH,
+      body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+    });
+    const wRes = await h.app.request("http://localhost/admin/workers", {
+      method: "POST",
+      headers: ADMIN_AUTH,
+      body: JSON.stringify({ id: "w", name: "W" }),
+    });
+    const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+    h.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+    const up = await h.app.request("http://localhost/v1/media", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": contentType, "x-file-name": fileName },
+      body: new Uint8Array(bytes),
+    });
+    const { mediaId } = await up.json() as { mediaId: string };
+    return { token, mediaId };
+  }
+
+  function makeReplyToken(h: ReturnType<typeof makeHarness>, sessionId: string, replyToMessageId = "m1") {
+    return h.replySigner.sign({
+      v: 1, sessionId, botId: "qq", platform: "qq", workerId: "w", scene: "c2c",
+      conversationId: "u1", senderId: "u1", replyToMessageId,
+      exp: Date.now() + 60_000, maxMessages: 4,
+    });
+  }
+
+  it("P1 regression: HTTP 206 Partial Content from media.url is rejected before upload_prepare and never delivered or cached", async () => {
+    let prepareCalls = 0;
+    let messageCalls = 0;
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      if (url === "https://cdn.example.com/partial.zip") {
+        return new Response(new Uint8Array(5 * 1024 * 1024), {
+          status: 206,
+          headers: {
+            "content-type": "application/zip",
+            "content-length": String(5 * 1024 * 1024),
+            "content-range": `bytes 0-${5 * 1024 * 1024 - 1}/${13 * 1024 * 1024}`,
+          },
+        });
+      }
+      if (url.includes("api.bot.qq.com")) {
+        if (url.endsWith("/upload_prepare")) {
+          prepareCalls++;
+          return Response.json({ upload_id: "X", parts: [{ index: 0, presigned_url: "https://cos.accelerate.myqcloud.com/0" }] });
+        }
+        if (url.endsWith("/messages")) {
+          messageCalls++;
+          return Response.json({ id: "m-should-not-happen" });
+        }
+      }
+      throw new Error("unexpected " + url);
+    }) as typeof fetch;
+
+    const h = makeHarness(fetchImpl);
+    try {
+      const { token } = await setupWorkerAndMedia(h, 16);
+      const replyToken = makeReplyToken(h, "s-partial-1");
+      const send = () => h.app.request("http://localhost/v1/replies", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": "partial-206-key" },
+        body: JSON.stringify({
+          replyToken,
+          message: { type: "media", mediaType: "file", media: { url: "https://cdn.example.com/partial.zip" } },
+        }),
+      });
+
+      const r1 = await send();
+      expect(r1.status).toBe(422); // terminal rejection of partial response (retryable: false)
+      expect(await r1.json()).toMatchObject({ code: "DELIVERY_REJECTED", retryable: false, deliveryState: "rejected" });
+      expect(prepareCalls).toBe(0); // upload_prepare NEVER started on partial download
+      expect(messageCalls).toBe(0);
+
+      // Repeat same Idempotency-Key: still fails (not cached as success), still zero uploads/messages
+      const r2 = await send();
+      expect(r2.status).toBe(422);
+      expect(prepareCalls).toBe(0);
+      expect(messageCalls).toBe(0);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+
+  it("P2 regression: non-contiguous duplicate indices [0,0,2] or incomplete part list [0,1] are rejected before any COS PUT", async () => {
+    const scenarios = [
+      [{ index: 0 }, { index: 0 }, { index: 2 }], // duplicate index 0
+      [{ index: 0 }, { index: 1 }],               // only 10MiB parts for a 13MiB file (doesn't cover file)
+    ];
+    for (const indices of scenarios) {
+      let putCalls = 0;
+      let finishCalls = 0;
+      let mergeCalls = 0;
+      const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+        if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
+          putCalls++;
+          return new Response("", { status: 200 });
+        }
+        if (url.endsWith("/upload_prepare")) {
+          return Response.json({
+            upload_id: "U_BAD",
+            block_size: String(5 * 1024 * 1024),
+            parts: indices.map((x) => ({
+              index: x.index,
+              presigned_url: "https://cos.accelerate.myqcloud.com/p" + x.index,
+              block_size: String(5 * 1024 * 1024),
+            })),
+          });
+        }
+        if (url.endsWith("/upload_part_finish")) { finishCalls++; return Response.json({}); }
+        if (url.endsWith("/files")) {
+          mergeCalls++;
+          return Response.json({ file_info: "FI_SHOULD_NOT_HAPPEN" });
+        }
+        if (url.endsWith("/messages")) return Response.json({ id: "m1" });
+        throw new Error("unexpected " + url);
+      }) as unknown as typeof fetch;
+
+      const h = makeHarness(fetchImpl);
+      try {
+        const { token, mediaId } = await setupWorkerAndMedia(h, 13 * 1024 * 1024);
+        const r = await h.app.request("http://localhost/v1/bots/qq/messages", {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: JSON.stringify({ scene: "c2c", targetId: "u1", message: { type: "media", mediaType: "file", media: { mediaId } } }),
+        });
+        expect(r.status).toBe(422);
+        expect(await r.json()).toMatchObject({ code: "DELIVERY_REJECTED", retryable: false });
+        expect(putCalls).toBe(0);
+        expect(finishCalls).toBe(0);
+        expect(mergeCalls).toBe(0);
+      } finally {
+        h.dispose();
+        h.db.close();
+      }
+    }
+  });
+
+  it("P2 regression: URL-pull terminal error 40093002 is not masked by chunked transport errors, and still triggers fallbackText", async () => {
+    const sentMessages: Array<Record<string, unknown>> = [];
+    let chunkedAttempts = 0;
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith("/files")) {
+        if (body.url) {
+          return Response.json({ err_code: 40093002, message: "超过今天发送文件容量上限" }, { status: 400 });
+        }
+        return Response.json({ file_info: "FI_UNEXPECTED" });
+      }
+      if (url.endsWith("/upload_prepare")) {
+        chunkedAttempts++;
+        return Response.json({ err_code: 40093001, message: "BDH channel error" }, { status: 400 });
+      }
+      if (url.endsWith("/messages")) {
+        sentMessages.push(body);
+        return Response.json({ id: "fb-msg-1" });
+      }
+      throw new Error("unexpected " + url);
+    }) as typeof fetch;
+
+    const h = makeHarness(fetchImpl);
+    try {
+      const { token, mediaId } = await setupWorkerAndMedia(h, 64 * 1024, "image/png", "small.png");
+
+      // 1. Active push without fallbackText -> must stay 422 non-retryable 40093002 (NOT 503 40093001 from chunked)
+      const r1 = await h.app.request("http://localhost/v1/bots/qq/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: "c2c", targetId: "u1",
+          message: { type: "media", mediaType: "image", media: { mediaId } },
+        }),
+      });
+      expect(r1.status).toBe(422);
+      expect(await r1.json()).toMatchObject({ code: "DELIVERY_REJECTED", retryable: false, platformCode: 40093002 });
+      expect(chunkedAttempts).toBe(0); // Never attempted chunked upload after terminal daily-quota error
+
+      // 2. Reply with fallbackText -> fallbackText sent cleanly
+      const replyToken = makeReplyToken(h, "s-quota-fb");
+      const r2 = await h.app.request("http://localhost/v1/replies", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          replyToken,
+          message: { type: "media", mediaType: "image", media: { mediaId }, fallbackText: "今日额度已达上限" },
+        }),
+      });
+      expect(r2.status).toBe(200);
+      expect(await r2.json()).toMatchObject({ ok: true, fallbackUsed: true });
+      expect(sentMessages).toEqual([expect.objectContaining({ msg_type: 0, content: "今日额度已达上限" })]);
     } finally {
       h.dispose();
       h.db.close();

@@ -14,7 +14,6 @@ const SERVER_ERROR_MIN = 50_000_000;
 const SERVER_ERROR_MAX = 59_999_999;
 const MAX_SERVER_ERROR_RETRIES = 2;
 const DEFAULT_UPLOAD_PART_SIZE_BYTES = 5 * 1024 * 1024;
-const MAX_UPLOAD_PART_SIZE_BYTES = 50 * 1024 * 1024;
 const MD5_10M_PREFIX_BYTES = 10_002_432;
 const DEFAULT_PART_CONCURRENCY = 1;
 const MAX_PART_CONCURRENCY = 4;
@@ -255,14 +254,19 @@ export class QqApiClient {
       break;
     }
 
-    if (!response || !response.ok) {
+    if (!response || !response.ok || response.status !== 200 || response.headers.has("content-range")) {
       const status = response?.status ?? 502;
+      const isPartial = response?.status === 206 || Boolean(response?.headers.has("content-range"));
       await response?.body?.cancel().catch(() => {});
       throw new PlatformApiError({
         platform: "qq",
-        message: `Media URL returned HTTP ${status} during download`,
+        // Partial responses (206 / Content-Range) would silently truncate files (e.g. half a ZIP):
+        // reject outright with terminal status (never start upload_prepare or send a corrupt archive).
+        message: isPartial
+          ? `Media URL returned partial content (HTTP ${status}, Content-Range) — refusing to upload a truncated file`
+          : `Media URL returned HTTP ${status} during download`,
         status,
-        retryable: status >= 500 || status === 429,
+        retryable: isPartial ? false : (status >= 500 || status === 429),
         deliveryState: "rejected",
       });
     }
@@ -307,6 +311,14 @@ export class QqApiClient {
           cause: error,
         });
       }
+    }
+    if (declaredLength > 0 && received !== declaredLength) {
+      throw new PlatformApiError({
+        platform: "qq",
+        message: `Media URL body length mismatch (expected ${declaredLength}, got ${received} bytes)`,
+        retryable: true,
+        deliveryState: "rejected",
+      });
     }
     const buffer = new Uint8Array(received);
     let offset = 0;
@@ -392,7 +404,18 @@ export class QqApiClient {
     }> = [];
     for (let i = 0; i < sortedParts.length; i++) {
       const p = sortedParts[i]!;
-      const index = Number.isInteger(p.index) && (p.index as number) >= 0 ? (p.index as number) : i;
+      // Official contract: part indices are contiguous integers starting at 0. Reject duplicate/gapped indices
+      // (e.g. [0,0,2]) before uploading anything so we never confirm part_index=0 twice for different bytes.
+      if (p.index !== i) {
+        throw new PlatformApiError({
+          platform: "qq",
+          message: `QQ upload_prepare returned non-contiguous part index (expected ${i}, got ${String(p.index)}) (no message sent)`,
+          status: 200,
+          retryable: false,
+          deliveryState: "rejected",
+        });
+      }
+      const index = i;
       if (typeof p.presigned_url !== "string" || !p.presigned_url.startsWith("https://")) {
         throw new PlatformApiError({
           platform: "qq",
@@ -402,7 +425,7 @@ export class QqApiClient {
           deliveryState: "rejected",
         });
       }
-      const blockSize = Math.min(MAX_UPLOAD_PART_SIZE_BYTES, parsePositiveInt(p.block_size, defaultBlockSize));
+      const blockSize = parsePositiveInt(p.block_size, defaultBlockSize);
       if (cursor >= buffer.byteLength) {
         throw new PlatformApiError({
           platform: "qq",
@@ -422,6 +445,17 @@ export class QqApiClient {
         md5: createHash("md5").update(slice).digest("hex"),
       });
       cursor = end;
+    }
+
+    // Full file must be covered exactly once (e.g. reject [0,1] part manifest for a 13MiB file that only slices 10MiB).
+    if (cursor !== buffer.byteLength) {
+      throw new PlatformApiError({
+        platform: "qq",
+        message: `QQ upload_prepare parts do not cover full file (${cursor}/${buffer.byteLength} bytes) (no message sent)`,
+        status: 200,
+        retryable: false,
+        deliveryState: "rejected",
+      });
     }
 
     const cfg = prepare.upload_config ?? {};
