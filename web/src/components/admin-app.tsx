@@ -799,9 +799,6 @@ export function AdminApp() {
         <span slot="header">{editingBot ? `编辑 Bot「${editingBot.id}」` : "新增 Bot"}</span>
         <form key={botFormSession} ref={botFormRef} id="gw-bot-form" className="gw-dialog-body" onSubmit={handleSaveBot}>
           <button type="submit" className="gw-sr-only" tabIndex={-1} disabled={botSaving} aria-hidden="true" />
-          <p className="gw-dialog-desc">
-            平台凭据将使用 <code className="gw-mono">MASTER_KEY</code> 以 AES-256-GCM 加密存库；编辑时留空密钥字段代表保持原值不变。
-          </p>
 
           <div className="gw-form-grid">
             {!editingBot ? (
@@ -884,7 +881,7 @@ export function AdminApp() {
                 <M3eTextField
                   label="Bot Username（可选）"
                   placeholder="my_bot"
-                  hintText="群聊场景自动去除 /cmd@botUsername 后缀并忽略发往其他机器人的指令"
+                  hintText="群聊自动去除 @username 后缀"
                   hideSubscript="never"
                   value={tgUsername}
                   onInput={(e) => setTgUsername((e.currentTarget as unknown as { value: string }).value)}
@@ -895,7 +892,6 @@ export function AdminApp() {
             <div className="gw-switch-row">
               <div className="gw-switch-text">
                 <strong>启用该 Bot</strong>
-                <small>关闭后将拒绝处理入站 Webhook 与出站发送</small>
               </div>
               <M3eSwitch
                 icons="both"
@@ -939,9 +935,6 @@ export function AdminApp() {
         <span slot="header">{editingWorker ? `编辑 Worker「${editingWorker.id}」` : "新增 Worker"}</span>
         <form key={workerFormSession} ref={workerFormRef} id="gw-worker-form" className="gw-dialog-body" onSubmit={handleSaveWorker}>
           <button type="submit" className="gw-sr-only" tabIndex={-1} disabled={workerSaving} aria-hidden="true" />
-          <p className="gw-dialog-desc">
-            创建后将自动生成独立的 API Token（出站鉴权）与 HMAC Signing Secret（入站验签）。纯主动推送服务可将 Endpoint 留空。
-          </p>
 
           <div className="gw-form-grid">
             {!editingWorker ? (
@@ -988,7 +981,6 @@ export function AdminApp() {
             <div className="gw-switch-row">
               <div className="gw-switch-text">
                 <strong>启用该 Worker</strong>
-                <small>关闭后入站路由与出站 API Token 均暂停生效</small>
               </div>
               <M3eSwitch
                 icons="both"
@@ -1029,12 +1021,9 @@ export function AdminApp() {
         closeLabel="关闭"
         onClosed={() => setGrantModalOpen(false)}
       >
-        <span slot="header">配置 Bot ↔ Worker 可见性策略</span>
+        <span slot="header">配置可见性策略</span>
         <form ref={grantFormRef} id="gw-grant-form" className="gw-dialog-body" onSubmit={handleSaveGrant}>
           <button type="submit" className="gw-sr-only" tabIndex={-1} disabled={grantSaving} aria-hidden="true" />
-          <p className="gw-dialog-desc">
-            控制 Bot 如何将用户消息路由到该 Worker，以及 Worker 是否有权通过该 Bot 主动推送消息。
-          </p>
 
           <div className="gw-form-grid">
             <div className="gw-form-row-2">
@@ -1102,15 +1091,15 @@ export function AdminApp() {
               <M3eTextField
                 label="命令前缀覆盖（可选）"
                 placeholder="/arc"
-                hintText="留空则沿用 Worker Manifest 的 namespace"
+                hintText="留空沿用 Manifest namespace"
                 hideSubscript="never"
                 value={grantPrefix}
                 onInput={(e) => setGrantPrefix((e.currentTarget as unknown as { value: string }).value)}
               />
 
               <M3eNumberField
-                label="优先级（0–10000，越小越优先）"
-                hintText="任意整数，留空默认 100"
+                label="优先级（越小越优先）"
+                hintText="0–10000，留空默认 100"
                 hideSubscript="never"
                 min={0}
                 max={10000}
@@ -1161,8 +1150,8 @@ export function AdminApp() {
 
             <div className="gw-switch-row">
               <div className="gw-switch-text">
-                <strong>暴露顶层命令别名（如 /b50）</strong>
-                <small>关闭后仅允许通过前缀调用，彻底避免多 Worker 命令撞名</small>
+                <strong>暴露顶层命令别名</strong>
+                <small>关闭后仅允许前缀调用</small>
               </div>
               <M3eSwitch
                 icons="both"
@@ -1175,8 +1164,8 @@ export function AdminApp() {
 
             <div className="gw-switch-row">
               <div className="gw-switch-text">
-                <strong>允许此 Worker 借该 Bot 主动推送</strong>
-                <small>开启后 Worker 可调用 /v1/bots/:botId/messages 主动下发通知</small>
+                <strong>允许主动推送</strong>
+                <small>允许调用 /v1/bots/:botId/messages</small>
               </div>
               <M3eSwitch
                 icons="both"
@@ -1215,8 +1204,7 @@ export function AdminApp() {
 
             <div className="gw-switch-row">
               <div className="gw-switch-text">
-                <strong>启用此可见性规则</strong>
-                <small>临时停用不会删除配置，可随时恢复</small>
+                <strong>启用规则</strong>
               </div>
               <M3eSwitch
                 icons="both"

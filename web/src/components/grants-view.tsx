@@ -133,11 +133,8 @@ export function GrantsView({
             </span>
           </M3eShape>
           <M3eHeading variant="title" size="large" emphasized>
-            需要至少 1 个 Bot 与 1 个 Worker 才能建立连接
+            请先注册至少 1 个 Bot 与 1 个 Worker
           </M3eHeading>
-          <p>
-            未授权的 Worker 对 Bot 默认完全不可见。请先完成两侧节点注册，再回到此处连线编排路由策略。
-          </p>
           <div className="gw-action-row">
             {bots.length === 0 ? (
               <M3eButton variant="filled" onClick={onGoToBots}>
@@ -252,13 +249,8 @@ export function GrantsView({
             </span>
           </M3eShape>
           <M3eHeading variant="title" size="medium" emphasized>
-            {grants.length === 0 ? "尚未配置任何可见性规则" : "没有匹配的规则"}
+            {grants.length === 0 ? "暂无可见性规则" : "没有匹配的规则"}
           </M3eHeading>
-          <p>
-            {grants.length === 0
-              ? "点击右上角「配置授权」或切回网状拓扑拖拽连线，即可向 Bot 开放对应 Worker 能力。"
-              : "尝试更换搜索条件。"}
-          </p>
         </div>
       ) : (
         <div className="gw-card-grid">

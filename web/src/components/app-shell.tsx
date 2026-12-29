@@ -47,29 +47,25 @@ interface AppShellProps {
   children: React.ReactNode;
 }
 
-const TAB_META: Record<NavTab, { label: string; title: string; subtitle: string; icon: string }> = {
+const TAB_META: Record<NavTab, { label: string; title: string; icon: string }> = {
   overview: {
     label: "总览",
     title: "网关总览",
-    subtitle: "多平台 Bot 入口、后端 Worker 能力提供方与 N:M 路由状态",
     icon: "dashboard",
   },
   bots: {
     label: "Bots",
-    title: "Bots · 平台入口",
-    subtitle: "管理 QQ Official、Telegram 机器人凭据、Webhook 回调与生效指令表",
+    title: "Bots",
     icon: "smart_toy",
   },
   workers: {
     label: "Workers",
-    title: "Workers · 能力提供方",
-    subtitle: "管理交互式业务子站与纯主动推送服务，探测 Manifest 与轮换凭据",
+    title: "Workers",
     icon: "dns",
   },
   grants: {
     label: "可见性",
-    title: "Bot ↔ Worker 可见性拓扑",
-    subtitle: "通过动态网状连接、矩阵或规则列表编排指令路由与主动推送权限",
+    title: "可见性拓扑",
     icon: "hub",
   },
 };
@@ -180,7 +176,6 @@ export function AppShell({
                 <BrandMark size={34} />
                 <div className="gw-rail-brand-text">
                   <strong>Bot Gateway</strong>
-                  <small>Protocol v1 Hub</small>
                 </div>
               </>
             ) : null}
@@ -299,7 +294,6 @@ export function AppShell({
                 <M3eHeading variant="headline" size="small" level={1} emphasized>
                   {currentMeta.title}
                 </M3eHeading>
-                <span className="gw-top-bar-subtitle">{currentMeta.subtitle}</span>
               </div>
             </div>
 
@@ -341,9 +335,9 @@ export function AppShell({
           <main className="gw-content-scroll">{children}</main>
 
           <footer className="gw-footer-bar">
-            <span>Bot Gateway · Protocol v1 · Material 3 Expressive</span>
+            <span>Bot Gateway · Protocol v1</span>
             <span>
-              鉴权：{authMode === "access" ? "Cloudflare Access SSO" : "ADMIN_SECRET 会话"}
+              {authMode === "access" ? "Cloudflare Access" : "ADMIN_SECRET 会话"}
             </span>
           </footer>
         </div>
@@ -397,20 +391,16 @@ export function AppShell({
         </M3eNavBar>
       </div>
 
-      {/* MD3e Theme Studio Dialog (Custom Seed Color + Scheme + Variant) */}
+      {/* Theme Studio Dialog (Custom Seed Color + Scheme + Variant) */}
       <M3eDialog
         className="gw-dialog"
         open={themeOpen}
         dismissible
-        closeLabel="关闭主题工坊"
+        closeLabel="关闭外观设置"
         onClosed={() => setThemeOpen(false)}
       >
-        <span slot="header">MD3e 主题与自定义种子色</span>
+        <span slot="header">外观与主题</span>
         <div className="gw-dialog-body">
-          <p className="gw-dialog-desc">
-            基于 HCT 色彩空间实时派生完整 5 级 Surface Container 与 Expressive 弹簧动效，更改立即持久化到本机浏览器。
-          </p>
-
           <div className="gw-field-group">
             <span className="gw-field-label">明暗外观</span>
             <M3eSegmentedButton>
@@ -439,7 +429,7 @@ export function AppShell({
           </div>
 
           <div className="gw-field-group">
-            <span className="gw-field-label">自定义种子色（任意 Hex / 取色器）</span>
+            <span className="gw-field-label">自定义种子色</span>
             <div className="gw-custom-seed-row">
               <label className="gw-color-picker-wrap" title="打开系统取色器">
                 <input
@@ -461,8 +451,6 @@ export function AppShell({
                 placeholder="#5B52D6"
                 error={hexInvalid}
                 errorText="请输入 6 位十六进制颜色，如 #5B52D6"
-                hintText="输入合法 Hex 或点击左侧色块实时生成动态色板"
-                hideSubscript="never"
                 onFocus={() => { hexFocusedRef.current = true; }}
                 onBlur={handleHexBlur}
                 onInput={(e) => handleHexInput((e.currentTarget as unknown as { value: string }).value)}
@@ -471,7 +459,7 @@ export function AppShell({
           </div>
 
           <div className="gw-field-group">
-            <span className="gw-field-label">精选种子色预设</span>
+            <span className="gw-field-label">预设种子色</span>
             <div className="gw-seed-grid">
               {SEED_PRESETS.map((preset) => {
                 const active = theme.color.toUpperCase() === preset.hex.toUpperCase();
@@ -491,7 +479,7 @@ export function AppShell({
           </div>
 
           <div className="gw-field-group">
-            <span className="gw-field-label">MD3e 色板派生风格</span>
+            <span className="gw-field-label">色板风格</span>
             <M3eFilterChipSet aria-label="选择色板派生风格">
               {VARIANT_OPTIONS.map((opt) => (
                 <M3eFilterChip

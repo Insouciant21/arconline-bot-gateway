@@ -605,7 +605,7 @@ export function GrantsMesh({
               fontWeight="700"
               letterSpacing="0.08em"
             >
-              BOTS · 平台入口 ({bots.length})
+              BOTS ({bots.length})
             </text>
             <text
               x={WORKER_COL_X + 6}
@@ -615,7 +615,7 @@ export function GrantsMesh({
               fontWeight="700"
               letterSpacing="0.08em"
             >
-              WORKERS · 能力提供方 ({workers.length})
+              WORKERS ({workers.length})
             </text>
 
             {/* Grant Edge Curves & Hit Targets (rendered beneath all pills so crossing curves never obscure or intercept pills) */}
@@ -1060,7 +1060,7 @@ export function GrantsMesh({
         ) : armedSource ? (
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: 12 }}>
             <span style={{ fontSize: 13, fontWeight: 600, color: "var(--md-sys-color-primary)" }}>
-              已选中 {armedSource.kind === "bot" ? `Bot「${armedSource.id}」` : `Worker「${armedSource.id}」`} 的连接端点 — 请点击另一侧节点的端点完成连线授权
+              已选中 {armedSource.kind === "bot" ? `Bot「${armedSource.id}」` : `Worker「${armedSource.id}」`} — 点击另一侧端点连线
             </span>
             <M3eButton variant="text" size="extra-small" onClick={() => setArmedSource(null)}>
               取消
@@ -1069,7 +1069,7 @@ export function GrantsMesh({
         ) : (
           <span style={{ fontSize: 12.5, color: "var(--md-sys-color-on-surface-variant)", display: "inline-flex", alignItems: "center", gap: 8 }}>
             <M3eIcon variant="rounded" name="touch_app" />
-            拖拽节点自由排布 · 从圆点端口拖拽（或依次点击两端点）即可连线授权 · 点击连线查看或编辑规则
+            拖拽节点排布 · 拖拽或点击端点连线 · 点击连线编辑
           </span>
         )}
       </div>
