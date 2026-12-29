@@ -11,6 +11,7 @@ Bot Gateway 通过 `ChannelAdapter` 接口屏蔽不同聊天平台的 Webhook �
 | Webhook 入口 | `POST /webhooks/qq/:botId` | `POST /webhooks/telegram/:botId` |
 | 入站验签 | Ed25519（`X-Signature-Ed25519` + ±5min 时间戳）+ `op=13` 挑战 | `X-Telegram-Bot-Api-Secret-Token` 恒定时间比对 |
 | 支持场景 | `c2c`（`C2C_MESSAGE_CREATE`）、`group`（`GROUP_AT_MESSAGE_CREATE`） | `c2c`（`private`）、`group`（`group` / `supergroup`） |
+| 原始消息透传 | `event.raw` = 原始 `d`（含 `msg_elements` 引用原文、`ark_data`、`nudge`，仅剥除 `message_scene.ext` 的 `auth_token`）；`text` 为空的纯引用/媒体消息走 `default`/`exclusive` | `event.raw` = 原始 `message`（含 `entities` 超链接、`reply_to_message`、视频/语音/贴纸 `file_id`）；纯视频/语音/贴纸/动图消息放行，入群/置顶等纯服务事件仍忽略 |
 | 群聊触发 | `@Bot`（仅当 `mentions` 标记 `is_you` 确认是机器人自身时剥离开头 `<@!...>`，保留用户主动 `@` 其他成员的前缀与正文内容） | `/cmd`、`/cmd@Bot`、`@Bot /cmd`（忽略 `@其他Bot` 与 `/cmd@其他Bot`；忽略无文本/附件的服务消息；匿名管理员发言以 `sender.kind="chat"` 标识） |
 | 单消息回复上限 | 单聊 `4`（平台 C2C 限制）、群聊 `5`（`ReplyCoordinator` 串行递增 `msg_seq`） | `20`（网关侧单消息额度保护，非平台硬限制；通过 `reply_parameters` 回复原消息） |
 | 文本增强 | 原生 Markdown（`format: "markdown"` → `msg_type=2` + `markdown.content`，不传 `content`）；单聊 `suggestPrompts`（`suggest_prompt`，1~3 条 ≤20 字）；单聊主动召回 `isWakeup`（`is_wakeup=true`，30 天 4 周期各 1 条，与 `msg_id` 互斥，被动回复与媒体降级不携带） | `format: "markdown"` 目前按纯文本发送；`suggestPrompts` 与 `isWakeup` 忽略（`isWakeup` 主动推送在非 QQ C2C 上返回 400） |

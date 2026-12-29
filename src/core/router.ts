@@ -489,6 +489,12 @@ export class GatewayRouter {
       : null;
 
     const isTelegramStartForm = bot.platform === "telegram" && (isWellFormedStart || isMalformedStart);
+
+    // Pure non-text messages (video, voice, sticker, quoted msg_elements without text, etc.) have empty `text`:
+    // they cannot match command routes or help; deliver directly to the scene's `default`/`exclusive` Worker
+    // (`command: null`) and silently drop if none is configured (never reply with "unrecognized command" spam).
+    const isNonTextContentMessage = !inbound.text.trim() && !lowerHead;
+
     if (lowerHead === "/help" || lowerHead === "help" || ((lowerHead === "/start" || isTelegramStartForm) && !deeplinkWorker)) {
       await sendDirectText(buildBotHelpText(bot, grants, workersById, inbound.scene));
       return;
@@ -551,6 +557,13 @@ export class GatewayRouter {
           matchedRoute: matched.trigger,
         };
       }
+    } else if (isNonTextContentMessage) {
+      // Pure non-text content: deliver to default/exclusive Worker (`command: null`), silently drop if none.
+      targetWorker = resolved.defaultWorkerId ? (workersById.get(resolved.defaultWorkerId) ?? null) : null;
+      if (!targetWorker || !targetWorker.enabled || !targetWorker.endpointUrl) {
+        return;
+      }
+      command = null;
     } else if (resolved.defaultWorkerId) {
       targetWorker = workersById.get(resolved.defaultWorkerId) ?? null;
       const fallbackGrant = targetWorker
@@ -638,6 +651,7 @@ export class GatewayRouter {
         attachments: inbound.attachments,
         ...(inbound.mentions && inbound.mentions.length > 0 ? { mentions: inbound.mentions } : {}),
         ...(inbound.replyTo ? { replyTo: inbound.replyTo } : {}),
+        ...(inbound.raw ? { raw: inbound.raw } : {}),
       },
       reply: {
         endpoint: replyEndpoint,
