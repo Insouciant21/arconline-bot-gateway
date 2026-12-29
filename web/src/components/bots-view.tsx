@@ -179,14 +179,11 @@ export function BotsView({
             </span>
           </M3eShape>
           <M3eHeading variant="title" size="large" emphasized>
-            尚未注册任何聊天平台 Bot
+            尚未注册 Bot
           </M3eHeading>
-          <p>
-            接入 QQ Official 或 Telegram 机器人后，网关会统一处理签名校验、媒体中转，并按可见性规则路由到后端 Workers。
-          </p>
           <M3eButton variant="filled" onClick={onAddBot}>
             <M3eIcon slot="icon" variant="rounded" name="add" />
-            立即注册第一个 Bot
+            新增 Bot
           </M3eButton>
         </div>
       ) : filteredBots.length === 0 ? (
@@ -199,7 +196,6 @@ export function BotsView({
           <M3eHeading variant="title" size="medium" emphasized>
             没有匹配的 Bot
           </M3eHeading>
-          <p>尝试清空搜索关键词或切换平台筛选条件。</p>
           <M3eButton
             variant="tonal"
             onClick={() => {
@@ -377,10 +373,6 @@ export function BotsView({
           Bot「{routePreviewBot?.label || routePreviewBot?.id}」生效指令表
         </span>
         <div className="gw-dialog-body">
-          <p className="gw-dialog-desc">
-            根据当前已启用的可见性授权（Grants）与 Worker Manifest 动态仲裁生成；可按私聊 / 群聊场景分别检视。
-          </p>
-
           {!routePreview ? (
             <div style={{ display: "grid", placeItems: "center", padding: "32px 0", gap: 12 }}>
               <M3eLoadingIndicator variant="contained" />
@@ -483,8 +475,8 @@ export function BotsView({
               {filteredRoutes.length === 0 ? (
                 <M3eCallout variant="surface">
                   <M3eIcon slot="icon" variant="rounded" name="info" />
-                  <span slot="label">当前场景未暴露显式指令</span>
-                  请确认已为该 Bot 配置启用状态的可见性授权，并探测同步了对应 Worker 的 Manifest。
+                  <span slot="label">当前场景无生效指令</span>
+                  请检查授权配置及 Worker Manifest。
                 </M3eCallout>
               ) : (
                 <div className="gw-route-list">

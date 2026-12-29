@@ -20,11 +20,8 @@ export function SessionLoadingView({ redirecting }: SessionLoadingViewProps) {
       <div className="gw-auth-loading" role="status" aria-live="polite">
         <M3eLoadingIndicator variant="contained" />
         <M3eHeading variant="title" size="medium" emphasized>
-          {redirecting ? "正在前往 Cloudflare Access" : "正在验证管理会话"}
+          {redirecting ? "正在前往 Cloudflare Access…" : "正在验证会话…"}
         </M3eHeading>
-        <span style={{ fontSize: 13 }}>
-          {redirecting ? "即将自动跳转 Zero Trust 单点登录…" : "请稍候，正在检查当前凭证…"}
-        </span>
       </div>
     </div>
   );
@@ -71,17 +68,10 @@ export function LoginView({
           <div className="gw-auth-hero-inner">
             <div className="gw-auth-brand-row">
               <BrandMark size={48} />
-              <div>
-                <div className="gw-auth-brand-sub">Multi-Platform Routing Hub</div>
-                <M3eHeading variant="headline" size="medium" emphasized level={1}>
-                  Bot Gateway
-                </M3eHeading>
-              </div>
+              <M3eHeading variant="headline" size="medium" emphasized level={1}>
+                Bot Gateway
+              </M3eHeading>
             </div>
-
-            <p className="gw-auth-hero-desc">
-              星型解耦多平台聊天机器人（Bots）与后端能力子站（Workers），通过 N:M 可见性与动态路由矩阵统一编排指令、媒体中转与主动推送。
-            </p>
           </div>
 
           <div className="gw-auth-pills">
@@ -102,14 +92,9 @@ export function LoginView({
 
         {/* Form Pane */}
         <div className="gw-auth-form-pane">
-          <div style={{ display: "grid", gap: 6 }}>
-            <M3eHeading variant="headline" size="small" emphasized level={2}>
-              登录管理控制台
-            </M3eHeading>
-            <p className="gw-dialog-desc">
-              请输入部署配置的 <code className="gw-mono">ADMIN_SECRET</code> 以建立 12 小时 HttpOnly 安全会话。
-            </p>
-          </div>
+          <M3eHeading variant="headline" size="small" emphasized level={2}>
+            登录控制台
+          </M3eHeading>
 
           <form className="gw-auth-form" onSubmit={onSubmit}>
             <M3eTextField

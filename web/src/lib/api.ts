@@ -102,10 +102,10 @@ export const MODE_LABELS: Record<InboundMode, string> = {
 };
 
 export const MODE_DESCRIPTIONS: Record<InboundMode, string> = {
-  commands: "按命令前缀与别名精准分发，支持多 Worker 共存（推荐）",
-  default: "参与指令路由，并兜底处理未命中任何指令的普通消息",
-  exclusive: "独占所选场景，同场景其他 Worker 将对该 Bot 完全屏蔽",
-  disabled: "不接收用户入站指令，仅允许 Worker 主动推送消息",
+  commands: "按前缀与别名分发",
+  default: "指令路由 + 未命中消息兜底",
+  exclusive: "独占所选场景，屏蔽其他 Worker",
+  disabled: "仅允许主动推送，不接收指令",
 };
 
 export const MODE_ICONS: Record<InboundMode, string> = {

@@ -120,14 +120,11 @@ export function WorkersView({
             </span>
           </M3eShape>
           <M3eHeading variant="title" size="large" emphasized>
-            尚未注册任何 Worker 能力提供方
+            尚未注册 Worker
           </M3eHeading>
-          <p>
-            注册任意实现 Protocol v1 的后端子站（Cloudflare Workers、自托管服务或定时推送脚本），通过可见性拓扑按需开放给任意 Bot。
-          </p>
           <M3eButton variant="filled" onClick={onAddWorker}>
             <M3eIcon slot="icon" variant="rounded" name="add" />
-            注册第一个 Worker
+            新增 Worker
           </M3eButton>
         </div>
       ) : filteredWorkers.length === 0 ? (
@@ -140,7 +137,6 @@ export function WorkersView({
           <M3eHeading variant="title" size="medium" emphasized>
             没有匹配的 Worker
           </M3eHeading>
-          <p>调整搜索词或切换筛选类型重试。</p>
           <M3eButton
             variant="tonal"
             onClick={() => {
@@ -225,7 +221,7 @@ export function WorkersView({
                     <div className="gw-meta-chips">
                       <span className="gw-status-pill tertiary">
                         <M3eIcon variant="rounded" name="notifications_active" />
-                        纯主动推送模式（无入站 Endpoint）
+                        仅主动推送
                       </span>
                     </div>
                   )}
