@@ -3,9 +3,16 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { WorkersBridgeClient, WorkersBridgeError } from "../bridge/workers-client.js";
 import { constantTimeEqual } from "../crypto/aes.js";
+import {
+  accessLoginUrl,
+  accessLogoutUrl,
+  checkAccess,
+  type AccessConfig,
+  type JwksResolver,
+} from "../auth/access.js";
 import type { GatewayRepository, ImageMode } from "../db/repositories.js";
 
 const VALID_ID = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -45,6 +52,8 @@ interface AdminRoutesDeps {
   adminSecret: string;
   publicBaseUrl: string | null;
   bridge: WorkersBridgeClient;
+  access?: AccessConfig;
+  accessJwks?: JwksResolver;
 }
 
 function sha256Hex(value: string): string {
@@ -172,6 +181,63 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     });
   };
 
+  // Access mode: protect every /admin and /admin/* path (pages, static bundles, login/logout and API)
+  // with a verified Cloudflare Access JWT. Non-Access deployments keep ADMIN_SECRET / session cookie auth.
+  const accessGuard = async (c: Context, next: () => Promise<void>) => {
+    if (!deps.access) {
+      await next();
+      return;
+    }
+    const status = await checkAccess(c.req.raw, deps.access, deps.accessJwks);
+    if (status === "email-denied") {
+      const pathname = new URL(c.req.url).pathname;
+      if (pathname === "/admin" || pathname === "/admin/") {
+        const logoutUrl = accessLogoutUrl(c.req.raw, deps.publicBaseUrl);
+        return new Response(
+          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无权访问 · ArcOnline Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">当前账号无权访问</h1><p style="color:#9aa3c7;line-height:1.6">你已通过 Cloudflare Access 登录，但当前邮箱不在网关允许列表中。</p><a href="${logoutUrl}" style="display:inline-block;margin-top:12px;padding:10px 18px;border-radius:8px;background:#7c6cff;color:#fff;text-decoration:none">退出并切换账号</a></main></body></html>`,
+          { status: 403, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": ADMIN_CSP } },
+        );
+      }
+      return Response.json(
+        { error: "当前 Access 账号不在允许访问的邮箱列表中。", code: "ACCESS_FORBIDDEN" },
+        { status: 403, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+      );
+    }
+    if (status === "unavailable") {
+      const pathname = new URL(c.req.url).pathname;
+      if (pathname === "/admin" || pathname === "/admin/") {
+        return new Response(
+          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>认证服务暂不可用 · ArcOnline Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">认证服务暂时不可用</h1><p style="color:#9aa3c7;line-height:1.6">无法连接 Cloudflare Access 公钥服务，请稍后刷新重试。</p></main></body></html>`,
+          { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": ADMIN_CSP } },
+        );
+      }
+      return Response.json(
+        { error: "Access 验证服务暂时不可用，请稍后重试", code: "ACCESS_UNAVAILABLE" },
+        { status: 503, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+      );
+    }
+    if (status !== "ok") {
+      const loginUrl = accessLoginUrl(deps.access, c.req.raw, deps.publicBaseUrl);
+      const pathname = new URL(c.req.url).pathname;
+      if (pathname === "/admin" || pathname === "/admin/") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: loginUrl, "cache-control": "no-store" },
+        });
+      }
+      return Response.json(
+        { error: "Unauthorized", code: "AUTH_REQUIRED", loginUrl },
+        { status: 401, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } },
+      );
+    }
+    // Access uses ambient cookies too, so CSRF origin checks remain mandatory on mutations.
+    if (c.req.method !== "GET" && c.req.method !== "HEAD" && !hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
+      return c.json({ error: "Invalid origin" }, 403);
+    }
+    await next();
+  };
+  router.use("/admin/*", accessGuard);
+
   router.get("/admin", serveIndex);
   router.get("/admin/", serveIndex);
   router.get("/admin/favicon.svg", () => {
@@ -207,6 +273,9 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
   });
 
   router.post("/admin/login", async (c) => {
+    if (deps.access) {
+      return c.json({ error: "Password login is disabled in Cloudflare Access mode", code: "ACCESS_ONLY" }, 404);
+    }
     if (!hasValidOrigin(c.req.raw, deps.publicBaseUrl)) {
       return c.json({ error: "Invalid origin" }, 403);
     }
@@ -255,19 +324,23 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       deps.repo.deleteAdminSession(sha256Hex(cookieToken));
     }
     const secure = isHttpsRequest(c.req.raw, deps.publicBaseUrl);
+    const headers = new Headers({
+      "set-cookie": buildSessionCookie("", 0, secure),
+      "cache-control": "no-store",
+    });
     return Response.json(
-      { ok: true },
-      {
-        headers: {
-          "set-cookie": buildSessionCookie("", 0, secure),
-          "cache-control": "no-store",
-        },
-      },
+      { ok: true, ...(deps.access ? { redirectTo: accessLogoutUrl(c.req.raw, deps.publicBaseUrl) } : {}) },
+      { headers },
     );
   });
 
   const api = new Hono();
   api.use("*", async (c, next) => {
+    if (deps.access) {
+      // Already verified by accessGuard (and CSRF-checked on non-GET/HEAD).
+      await next();
+      return;
+    }
     const header = c.req.header("authorization") ?? "";
     const match = header.match(/^Bearer\s+(.+)$/i);
     const supplied = match?.[1]?.trim() ?? "";
@@ -293,6 +366,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
   api.get("/session", (c) => c.json({
     authenticated: true,
     publicBaseUrl: deps.publicBaseUrl,
+    authMode: deps.access ? "access" : "password",
   }));
 
   api.get("/bots", (c) => c.json({ bots: deps.repo.listBots() }));

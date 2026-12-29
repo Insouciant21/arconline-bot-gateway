@@ -56,6 +56,7 @@ interface BindingItem {
 interface SessionInfo {
   authenticated: boolean;
   publicBaseUrl: string | null;
+  authMode?: "access" | "password";
 }
 
 interface BannerNotice {
@@ -63,17 +64,46 @@ interface BannerNotice {
   ok: boolean;
 }
 
+function safeAccessRedirectUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" || !url.pathname.startsWith("/cdn-cgi/access/login/")) return null;
+    // Always return the user to the current UI page (never an /admin/<api> JSON URL).
+    if (window.location.pathname === "/admin" || window.location.pathname.startsWith("/admin/")) {
+      url.searchParams.set("redirect_url", "/admin");
+    }
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
+    ...init,
     credentials: "same-origin",
     headers: {
       ...(init.body ? { "content-type": "application/json" } : {}),
+      "x-requested-with": "XMLHttpRequest",
       ...init.headers,
     },
-    ...init,
   });
-  const data = await response.json().catch(() => ({})) as T & { error?: string };
+  const data = await response.json().catch(() => ({})) as T & { error?: string; code?: string; loginUrl?: unknown };
   if (!response.ok) {
+    if (response.status === 401) {
+      const target = safeAccessRedirectUrl(data.loginUrl);
+      if (target) {
+        if (target !== window.location.href) window.location.assign(target);
+        const err = new Error("正在跳转 Cloudflare Access 登录…") as Error & { status?: number };
+        err.status = 401;
+        throw err;
+      }
+    }
+    if (response.status === 403 && data.code === "ACCESS_FORBIDDEN") {
+      // Reload the page so top-level navigation renders the 403 account-switch HTML (no loop).
+      window.location.reload();
+    }
     const err = new Error(data.error || `请求失败 (${response.status})`) as Error & { status?: number };
     err.status = response.status;
     throw err;
@@ -83,6 +113,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export function AdminApp() {
   const [checkingSession, setCheckingSession] = React.useState(true);
+  const [redirectingToLogin, setRedirectingToLogin] = React.useState(false);
   const [session, setSession] = React.useState<SessionInfo | null>(null);
   const [bots, setBots] = React.useState<BotItem[]>([]);
   const [instances, setInstances] = React.useState<InstanceItem[]>([]);
@@ -144,7 +175,12 @@ export function AdminApp() {
     } catch (error) {
       const status = (error as { status?: number }).status;
       if (status === 401) {
-        setSession(null);
+        // Access 401s trigger a full-page redirect inside apiFetch; keep loading UI while leaving.
+        if (error instanceof Error && error.message === "正在跳转 Cloudflare Access 登录…") {
+          setRedirectingToLogin(true);
+        } else {
+          setSession(null);
+        }
       } else {
         setBotNotice({ text: error instanceof Error ? error.message : "加载数据失败", ok: false });
       }
@@ -181,7 +217,15 @@ export function AdminApp() {
   }
 
   async function handleLogout() {
-    await apiFetch("/admin/logout", { method: "POST" }).catch(() => {});
+    if (session?.authMode === "access") {
+      window.location.assign("/cdn-cgi/access/logout");
+      return;
+    }
+    const res = await apiFetch<{ ok?: boolean; redirectTo?: string }>("/admin/logout", { method: "POST" }).catch(() => null);
+    if (res?.redirectTo && res.redirectTo.startsWith("https://")) {
+      window.location.assign(res.redirectTo);
+      return;
+    }
     setSession(null);
   }
 
@@ -333,6 +377,17 @@ export function AdminApp() {
             <Loader2 className="spin" size={24} style={{ color: "var(--purple)" }} />
             <p className="auth-description" style={{ margin: "14px auto 0" }}>正在检查管理会话…</p>
           </div>
+        </section>
+      </main>
+    );
+  }
+
+  if (redirectingToLogin) {
+    return (
+      <main className="auth-shell">
+        <section className="auth-content" style={{ textAlign: "center", paddingTop: "20vh" }}>
+          <Loader2 className="spin" size={28} />
+          <p className="auth-description">正在跳转 Cloudflare Access 登录…</p>
         </section>
       </main>
     );
