@@ -54,11 +54,34 @@ describe("Outbound extraBody pass-through and expanded media types", () => {
   it("QQ merges extraBody (keyboard, message_reference) without allowing msg_type/msg_id/msg_seq/content override, and maps video/voice file_type", async () => {
     const uploadedFiles: Array<Record<string, unknown>> = [];
     const sentMessages: Array<Record<string, unknown>> = [];
+    const chunkedPrepares: Array<Record<string, unknown>> = [];
+    const partFinishes: Array<Record<string, unknown>> = [];
+    const presignedPuts: Array<{ url: string; bytes: number }> = [];
     const h = createGatewayApp({
       config: baseConfig(),
       fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+        if (url === "https://cdn.example.com/voice.silk") {
+          return new Response(new Uint8Array([1, 2, 3, 4, 5]), { headers: { "content-type": "audio/silk" } });
+        }
+        if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
+          presignedPuts.push({ url, bytes: (init?.body as Uint8Array)?.byteLength ?? 0 });
+          return new Response("", { status: 200 });
+        }
+        if (url.endsWith("/upload_prepare")) {
+          const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+          chunkedPrepares.push(body);
+          return Response.json({
+            upload_id: "UP_" + chunkedPrepares.length,
+            block_size: "5242880",
+            parts: [{ index: 0, presigned_url: "https://cos.accelerate.myqcloud.com/put?partNumber=1", block_size: "5242880" }],
+          });
+        }
+        if (url.endsWith("/upload_part_finish")) {
+          partFinishes.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+          return Response.json({});
+        }
         if (url.endsWith("/files")) {
           uploadedFiles.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
           return Response.json({ file_info: `FI_${uploadedFiles.length}` });
@@ -140,7 +163,7 @@ describe("Outbound extraBody pass-through and expanded media types", () => {
         media: { file_info: "FI_1" },
       });
 
-      // 3. Voice via URL -> file_type=3 (not file_type 4)
+      // 3. Voice via URL -> downloaded by gateway then uploaded via chunked upload with file_type=3 (not file_type 4, no URL pull)
       const r3 = await h.app.request("http://localhost/v1/bots/qq/messages", {
         method: "POST",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -151,7 +174,12 @@ describe("Outbound extraBody pass-through and expanded media types", () => {
         }),
       });
       expect(r3.status).toBe(200);
-      expect(uploadedFiles[1]).toMatchObject({ file_type: 3, url: "https://cdn.example.com/voice.silk" });
+      expect(chunkedPrepares).toHaveLength(1);
+      expect(chunkedPrepares[0]).toMatchObject({ file_type: 3, file_name: "voice.silk", file_size: "5" });
+      expect(presignedPuts).toHaveLength(1);
+      expect(partFinishes).toHaveLength(1);
+      expect(uploadedFiles[1]).toMatchObject({ file_type: 3, upload_id: "UP_1", file_name: "voice.silk", srv_send_msg: false });
+      expect(uploadedFiles[1]!.url).toBeUndefined();
     } finally {
       h.dispose();
       h.db.close();

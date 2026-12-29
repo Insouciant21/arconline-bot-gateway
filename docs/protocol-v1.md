@@ -267,11 +267,17 @@ Worker 返回 `HTTP 200` 合法 JSON：
     - `video` → `file_type: 2`（支持 mp4，显示视频封面可播放，平台软限 30MB）；
     - `voice` → `file_type: 3`（支持 silk/mp3/wav/ogg，显示为语音条，平台软限 20MB）；
     - `file` → `file_type: 4`（任意文件卡片，200MB）。
-    - `extraBody` 合入发消息 `/messages` 请求体（例如 `keyboard`、`message_reference`）。**注意 QQ 上传大小限制**：网关 `/files` 走 URL 拉取（配置 `PUBLIC_BASE_URL` 时自动签发短链，或 Worker 直接传 `media.url` 公网 https 直链）或 ≤5MB `file_data` base64 上传；未实现 QQ 分片上传（`upload_prepare`/`upload_part_finish`）。超过 5MB 的文件务必确保 `PUBLIC_BASE_URL` 可达或提供公网 `media.url`（QQ 平台拉取超限会返回 `850031`，不会重复发送消息）。
+    - `extraBody` 合入发消息 `/messages` 请求体（例如 `keyboard`、`message_reference`）。
+    - **QQ 上传方式（内置官方分片上传，彻底规避跨境 URL 拉取与 base64 限制）**：获取 `file_info` 全部在网关侧以 `srv_send_msg=false` 完成，拿到 `file_info` 后才调 `/messages`（`msg_type=7`）发消息。Worker 传 `mediaId`（经 `/v1/media` 上传）或公网 `media.url` 时按类型与大小自动选择通道：
+      - **分片上传（`upload_prepare` → COS 预签名 PUT → `upload_part_finish` → `/files` 携带 `upload_id` 合并）**：适用于 `mediaType: "file"`（如 ZIP 分卷包）、大于 `5MiB` 的文件、语音/视频大文件，以及 URL 拉取/直传失败后的回退。分片接口严格按当前场景使用单聊 `/v2/users/{openid}/...` 或群聊 `/v2/groups/{openid}/...`（单群不混用）。预签名 COS PUT 不携带 QQ Token，受 `upload_config` 并发与重试参数控制。
+      - **URL 拉取**（`/files` 传 URL）：仅用于 `≤5MiB` 的图片。使用网关自签短链 `/media/:token`（传 `mediaId` 且配置了 `PUBLIC_BASE_URL`）时，若 URL 拉取失败，`>1MiB` 回退分片上传、`≤1MiB` 回退 `file_data`（终态业务拒绝如 `40093002` 直接原样抛出）。使用 Worker 传入的外部 `media.url` 时，QQ 拉取的临时网络/超时/5xx/429 失败会按既有契约返回 `503` 供同 `Idempotency-Key` 重试；仅当 QQ 以非额度类明确 4xx 拒绝拉取该 URL 时，才由网关下载后走分片上传。
+      - **`file_data` base64 直传**：仅用于 `≤1MiB` 的小图片/语音（规避 QQ 内部代理对超过约 1.5MB base64 报 `850012` 的实测问题）；遇 `850012` 自动转分片上传。若 URL 拉取阶段遇到明确的终态 4xx 业务拒绝（如 `40093002` 日额度上限、`850019` 格式不支持），网关不会切换通道硬冲，而是原样返回该终态错误（或触发 `fallbackText`）。
+      - **大小与降级规则**：`mediaType: "image"` 超过 20MiB、`"video"` 超过 30MiB、`"voice"` 超过 20MiB 时，按官方「超过软限制降级为文件类型上传」规则以 `file_type=4` 文件卡片发送。硬上限 200MB（`media.url` 由网关下载中转时分片下载内存保护上限为 100MB）。Worker 传入的初始 `media.url` 必须是公网 **`https:`** 直链（协议 v1 入口仅接受 `https:`）；网关下载时最多跟随 3 跳重定向（每跳需为公网 `http(s)` 且非内网/环回/链路本地地址，拒绝带内嵌凭据的 URL），并**拒绝 `206 Partial Content` / `Content-Range` 部分响应**（防止把只返回首块的源站响应当作完整 ZIP 发送残缺文件）。
+      - **失败语义与重试**：分片上传全程处于消息发送前的准备阶段（未向用户投递任何消息），因此上传失败绝不占用 `msg_seq`、绝不写 `unknown` 幂等缓存。`40093001`（BDH 通道异常）/`850027`/`850012` 及网络/超时/5xx/429 返回 `503 DELIVERY_RETRYABLE`（Worker 可用**同一 `Idempotency-Key`** 安全重试）；`40093002`（当日文件容量上限）、`850019`（格式不支持）、`850031`（超 200MB 硬限）等明确业务拒绝返回 `422 DELIVERY_REJECTED`（`retryable: false`，不再自动重试）。带 `fallbackText` 时上传阶段失败仍会降级发送纯文本；一旦 `file_info` 已拿到并进入 `/messages` 发消息阶段，任何超时/5xx/429/202 审核都不会追加 `fallbackText`（防重复发送）。
 - `media` 二选一：
   - `{ "mediaId": "med_..." }`：先通过 `POST /v1/media` 上传后返回的临时媒体 ID（推荐，无需暴露公网图床）；
-  - `{ "url": "https://..." }`：公网 `https://` 直链。
-- **QQ 与 Telegram 的 `fallbackText` 差异**：QQ 只在媒体 `/files` **上传阶段**失败（此时 `srv_send_msg=false`，确定没有任何消息发给用户）时发送 `fallbackText`；一旦进入 `/messages` 发媒体消息阶段，任何超时、5xx、429 或 202 异步审核结果都会原样向上抛出，绝不追加 `fallbackText`。Telegram 在 `sendPhoto`/`sendDocument` 返回明确的非 403/429 `4xx` 参数错误（如图片尺寸非法 `PHOTO_INVALID_DIMENSIONS`）时会补发 `fallbackText`，但在超时、5xx、429 或 403（机器人被封禁/踢出）时不会补发。
+  - `{ "url": "https://..." }`：公网 `https://` 直链（协议 v1 入口仅接受 `https:`；QQ 大文件/视频/语音/文件类型会先由网关下载再分片上传至 COS，因此需确保该 URL 从网关服务器可访问且返回完整 `200` 响应）。
+- **QQ 与 Telegram 的 `fallbackText` 差异**：QQ 只在媒体**准备阶段**（`/files` URL 拉取 / base64 直传，或 `upload_prepare` / COS PUT / `upload_part_finish` / 分片合并 `/files` 分片上传，均保持 `srv_send_msg=false`，确定没有任何消息发给用户）失败时发送 `fallbackText`；一旦进入 `/messages` 发媒体消息阶段，任何超时、5xx、429 或 202 异步审核结果都会原样向上抛出，绝不追加 `fallbackText`。Telegram 在 `sendPhoto`/`sendDocument` 返回明确的非 403/429 `4xx` 参数错误（如图片尺寸非法 `PHOTO_INVALID_DIMENSIONS`）时会补发 `fallbackText`，但在超时、5xx、429 或 403（机器人被封禁/踢出）时不会补发。
 - **Telegram 长说明行为**：当 `text` 超过 Telegram 1024 字符的 caption 上限时，网关先发图片再补发一条纯文本；若图片已成功送达但补发长文本失败，网关返回 `200 { "ok": true, "messageId": "...", "partial": true }`（不触发 `fallbackText`，也不会让同 `Idempotency-Key` 重试重发图片）。
 - **`fallbackText` 安全边界**：只有在**平台明确拒绝媒体消息（请求确定未送达）**时才发送 `fallbackText`（例如媒体格式被拒）。若发送阶段发生**网络超时、5xx 或 429 限流**（投递结果未知），网关**不会**补发 `fallbackText`，而是返回结构化的 `deliveryState`（见 5.5），避免用户同时收到媒体和兜底文本两条消息。
 
