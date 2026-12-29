@@ -33,17 +33,67 @@ interface QqMessageData {
   content?: string;
   timestamp?: string;
   group_openid?: string;
+  message_type?: number;
+  message_scene?: { ext?: unknown };
   author?: QqMessageAuthor;
-  attachments?: Array<{ url?: string; content_type?: string; filename?: string }>;
+  attachments?: Array<{
+    url?: string;
+    content_type?: string;
+    filename?: string;
+    size?: number;
+    width?: number;
+    height?: number;
+  }>;
+  mentions?: Array<{
+    id?: string;
+    member_openid?: string;
+    username?: string;
+    member_nickname?: string;
+    bot?: boolean;
+    is_you?: boolean;
+    scope?: string;
+  }>;
+  msg_elements?: Array<{ msg_idx?: string; content?: string; message_type?: number }>;
 }
 
-function stripQqMentions(raw: string): string {
-  return raw.replace(/<@!?\w+>/g, "").trim();
+function cleanText(raw: string | undefined): string {
+  return (raw || "").trim();
+}
+
+/**
+ * Group messages: QQ strips the leading bot @mention from `content`, but some client versions
+ * still prepend `<@!botId>` (or `<@botId>`). Strip only leading mention tokens so mentions of
+ * other users inside the message body are preserved.
+ */
+function stripLeadingGroupMention(raw: string | undefined): string {
+  let text = raw || "";
+  while (true) {
+    const next = text.replace(/^\s*<@!?\w+>\s*/, "");
+    if (next === text) break;
+    text = next;
+  }
+  return text.trim();
+}
+
+function parseSceneExt(raw: unknown): Record<string, string> {
+  if (!Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const eq = item.indexOf("=");
+    if (eq <= 0) continue;
+    const key = item.slice(0, eq);
+    // Only whitelist non-sensitive indexing keys (never forward auth_token).
+    if (key === "msg_idx" || key === "ref_msg_idx") out[key] = item.slice(eq + 1);
+  }
+  return out;
 }
 
 export class QqAdapter implements ChannelAdapter {
   readonly platform = "qq" as const;
   readonly maxReplyMessages = 5;
+  /** QQ C2C passive replies allow at most 4 replies per msg_id; group default is 5. */
+  static readonly c2cMaxReplyMessages = 4;
 
   constructor(private readonly qqClient: QqApiClient) {}
 
@@ -118,19 +168,43 @@ export class QqAdapter implements ChannelAdapter {
 
     const data = payload.d as unknown as QqMessageData;
     const messageId = typeof data.id === "string" ? data.id : "";
-    const eventId = (typeof payload.id === "string" && payload.id) || messageId;
-    if (!eventId || !messageId) return { response: ack };
+    if (!messageId) return { response: ack };
+    // Dedup on the platform message ID (d.id) rather than the outer payload.id:
+    // QQ docs state the same message may be redelivered (even with a new delivery ID),
+    // and replyTokens/msg_seq are scoped to d.id anyway.
+    const eventId = messageId;
 
     const attachments = Array.isArray(data.attachments)
       ? data.attachments
         .filter((item) => item && typeof item.url === "string")
         .map((item) => ({
           type: item.content_type?.startsWith("image/") ? "image" : "file",
-          url: item.url,
+          url: item.url!,
           ...(item.content_type ? { mimeType: item.content_type } : {}),
           ...(item.filename ? { fileName: item.filename } : {}),
+          ...(typeof item.size === "number" ? { size: item.size } : {}),
+          ...(typeof item.width === "number" ? { width: item.width } : {}),
+          ...(typeof item.height === "number" ? { height: item.height } : {}),
         }))
       : [];
+
+    const mentions = Array.isArray(data.mentions)
+      ? data.mentions
+        .filter((m) => m && (m.member_openid || m.id) && m.is_you !== true && m.scope !== "all")
+        .map((m) => ({
+          id: (m.member_openid || m.id)!,
+          ...((m.member_nickname || m.username) ? { name: (m.member_nickname || m.username)! } : {}),
+          ...(typeof m.bot === "boolean" ? { isBot: m.bot } : {}),
+        }))
+      : [];
+
+    const sceneExt = parseSceneExt(data.message_scene?.ext);
+    const replyTo = sceneExt.msg_idx || sceneExt.ref_msg_idx
+      ? {
+          ...(sceneExt.ref_msg_idx ? { refMsgIdx: sceneExt.ref_msg_idx } : {}),
+          ...(sceneExt.msg_idx ? { msgIdx: sceneExt.msg_idx } : {}),
+        }
+      : undefined;
 
     if (payload.t === "C2C_MESSAGE_CREATE" && data.author?.user_openid) {
       return {
@@ -141,9 +215,11 @@ export class QqAdapter implements ChannelAdapter {
           messageId,
           sender: { id: data.author.user_openid },
           conversationId: data.author.user_openid,
-          text: stripQqMentions(data.content || ""),
+          text: cleanText(data.content),
           attachments,
-          maxReplyMessages: this.maxReplyMessages,
+          ...(mentions.length > 0 ? { mentions } : {}),
+          ...(replyTo ? { replyTo } : {}),
+          maxReplyMessages: QqAdapter.c2cMaxReplyMessages,
         },
       };
     }
@@ -158,8 +234,11 @@ export class QqAdapter implements ChannelAdapter {
           messageId,
           sender: { id: senderId },
           conversationId: data.group_openid,
-          text: stripQqMentions(data.content || ""),
+          // Preserve body mentions (e.g. `@张三`); only strip any legacy leading mention prefix.
+          text: stripLeadingGroupMention(data.content),
           attachments,
+          ...(mentions.length > 0 ? { mentions } : {}),
+          ...(replyTo ? { replyTo } : {}),
           maxReplyMessages: this.maxReplyMessages,
         },
       };
@@ -185,16 +264,12 @@ export class QqAdapter implements ChannelAdapter {
       return { messageId: res.id };
     }
 
+    // Only fall back to text when media upload itself failed (nothing was sent to the user).
+    // Once the message send request is dispatched, an error/timeout has unknown delivery state —
+    // retrying via sendMessage here could duplicate the media (especially for proactive pushes).
+    let fileInfo: string;
     try {
-      const fileInfo = await this.uploadMedia(creds, target, message, ctx);
-      const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
-        msgType: 7,
-        media: { file_info: fileInfo },
-        ...(message.text ? { content: message.text } : {}),
-        ...(target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
-        ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
-      });
-      return { messageId: res.id };
+      fileInfo = await this.uploadMedia(creds, target, message, ctx);
     } catch (error) {
       if (message.fallbackText) {
         const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
@@ -207,6 +282,15 @@ export class QqAdapter implements ChannelAdapter {
       }
       throw error;
     }
+
+    const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
+      msgType: 7,
+      media: { file_info: fileInfo },
+      ...(message.text ? { content: message.text } : {}),
+      ...(target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
+      ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
+    });
+    return { messageId: res.id };
   }
 
   private async uploadMedia(

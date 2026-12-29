@@ -534,6 +534,8 @@ export class GatewayRouter {
         text: inbound.text,
         command,
         attachments: inbound.attachments,
+        ...(inbound.mentions && inbound.mentions.length > 0 ? { mentions: inbound.mentions } : {}),
+        ...(inbound.replyTo ? { replyTo: inbound.replyTo } : {}),
       },
       reply: {
         endpoint: replyEndpoint,

@@ -34,12 +34,16 @@ export class QqApiClient {
     const path = scene === "group"
       ? `/v2/groups/${encodeURIComponent(targetId)}/files`
       : `/v2/users/${encodeURIComponent(targetId)}/files`;
+    // QQ requires `file_name` for binary (`file_data`) uploads; supply a deterministic
+    // default derived from file_type so fallback uploads never omit it.
+    const defaultFileName = options.fileType === 1 ? "image.png" : "file.bin";
+    const resolvedFileName = options.fileName?.trim() || (options.fileData ? defaultFileName : undefined);
     const payload = await this.request<{ file_info?: string }>(creds, path, {
       file_type: options.fileType,
       srv_send_msg: false,
       ...(options.url ? { url: options.url } : {}),
       ...(options.fileData ? { file_data: options.fileData } : {}),
-      ...(options.fileName ? { file_name: options.fileName } : {}),
+      ...(resolvedFileName ? { file_name: resolvedFileName } : {}),
     });
     if (!payload.file_info) {
       throw new Error("QQ file upload response missing file_info");
