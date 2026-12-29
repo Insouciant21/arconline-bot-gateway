@@ -15,7 +15,7 @@ import ThemeStudioDialog from "@/components/theme-studio-dialog";
 import type { LiveSyncStatus } from "@/lib/live-sync";
 import type { ColorScheme, ThemeSettings } from "@/lib/theme";
 
-export type NavTab = "overview" | "bots" | "workers" | "grants";
+export type NavTab = "overview" | "monitor" | "bots" | "workers" | "grants";
 
 interface AppShellProps {
   activeTab: NavTab;
@@ -41,6 +41,11 @@ const TAB_META: Record<NavTab, { label: string; title: string; icon: string }> =
     title: "网关总览",
     icon: "dashboard",
   },
+  monitor: {
+    label: "监控",
+    title: "请求监控",
+    icon: "speed",
+  },
   bots: {
     label: "Bots",
     title: "Bots",
@@ -58,7 +63,7 @@ const TAB_META: Record<NavTab, { label: string; title: string; icon: string }> =
   },
 };
 
-const NAV_ORDER: readonly NavTab[] = ["overview", "bots", "workers", "grants"];
+const NAV_ORDER: readonly NavTab[] = ["overview", "monitor", "bots", "workers", "grants"];
 
 export const AppShell = React.memo(function AppShell({
   activeTab,

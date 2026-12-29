@@ -239,9 +239,8 @@ export class ReplyCoordinator {
           throw new ReplyLimitExceededError(session.maxMessages);
         }
         const seq = session.sentCount + 1;
-        const adapter = this.adapters.get(bot.platform);
         try {
-          const result = await adapter.sendMessage(
+          const result = await this.adapters.sendMessage(
             bot,
             {
               scene: payload.scene,

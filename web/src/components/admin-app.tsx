@@ -17,6 +17,7 @@ import { AppShell, type NavTab } from "@/components/app-shell";
 import { LoginView, SessionLoadingView } from "@/components/auth-view";
 import { BotsView } from "@/components/bots-view";
 import { GrantsView, type GrantsDisplayMode } from "@/components/grants-view";
+import { MonitorView } from "@/components/monitor-view";
 import { OverviewView } from "@/components/overview-view";
 import { WorkersView } from "@/components/workers-view";
 import {
@@ -34,7 +35,7 @@ import { applyThemeToRoot, loadThemeSettings, type ThemeSettings } from "@/lib/t
 
 function parseHashTab(): NavTab {
   const raw = window.location.hash.replace(/^#\/?/, "").toLowerCase();
-  if (raw === "bots" || raw === "workers" || raw === "grants" || raw === "overview") return raw;
+  if (raw === "bots" || raw === "workers" || raw === "grants" || raw === "monitor") return raw;
   return "overview";
 }
 
@@ -570,6 +571,8 @@ export function AdminApp() {
             />
           </div>
         ) : null}
+
+        {activeTab === "monitor" ? <MonitorView /> : null}
 
         {visitedTabs.has("bots") ? (
           <div className="gw-tab-panel" hidden={activeTab !== "bots"}>
