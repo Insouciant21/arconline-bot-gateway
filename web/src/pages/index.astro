@@ -3,5 +3,10 @@ import Layout from "../layouts/Layout.astro";
 import { AdminApp } from "../components/admin-app";
 ---
 <Layout title="Bot Gateway 管理台">
-  <AdminApp client:load />
+  <AdminApp client:only="react">
+    <div slot="fallback" class="gw-boot-fallback" aria-busy="true">
+      <div class="gw-boot-dot" />
+      <span>正在加载 Bot Gateway 控制台…</span>
+    </div>
+  </AdminApp>
 </Layout>

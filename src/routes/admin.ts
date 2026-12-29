@@ -137,6 +137,26 @@ function resolveClientIp(req: Request): string {
   return "unknown";
 }
 
+function renderAccessStatusPage(opts: {
+  title: string;
+  code: string;
+  heading: string;
+  body: string;
+  tone: "error" | "warn";
+  actionHref?: string;
+  actionLabel?: string;
+}): string {
+  const accentBg = opts.tone === "error" ? "light-dark(#ffdad6,#93000a)" : "light-dark(#ffddb4,#663d00)";
+  const accentFg = opts.tone === "error" ? "light-dark(#410002,#ffdad6)" : "light-dark(#2a1800,#ffddb4)";
+  const iconSvg = opts.tone === "error"
+    ? `<path fill="currentColor" d="M12 2 4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3Zm1 14h-2v-2h2v2Zm0-4h-2V7h2v5Z"/>`
+    : `<path fill="currentColor" d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.994 5.994 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96ZM13 17h-2v-2h2v2Zm0-4h-2V9h2v4Z"/>`;
+  const actionHtml = opts.actionHref && opts.actionLabel
+    ? `<a class="btn" href="${opts.actionHref}">${opts.actionLabel}</a>`
+    : `<a class="btn" href="/admin">重新加载</a>`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${opts.title} · Bot Gateway</title><style>:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px;font-family:"Roboto Flex","Noto Sans SC",system-ui,-apple-system,sans-serif;background:light-dark(#f4f2fc,#12131a);color:light-dark(#1b1b21,#e4e1ec)}.card{width:min(460px,100%);padding:36px 32px;border-radius:32px;background:light-dark(#ffffff,#1e1f28);border:1px solid light-dark(#e3e0ee,#313241);box-shadow:0 20px 56px rgba(0,0,0,.14);display:grid;justify-items:center;text-align:center;gap:14px}.badge{width:64px;height:64px;border-radius:22px;display:grid;place-items:center;background:${accentBg};color:${accentFg}}.code{font-size:12px;font-weight:700;letter-spacing:.1em;padding:4px 12px;border-radius:999px;background:light-dark(#ece9f8,#2a2b38);color:light-dark(#5b52d6,#c5bfff)}h1{margin:4px 0 0;font-size:24px;font-weight:700;letter-spacing:-.02em}p{margin:0;font-size:14px;line-height:1.7;color:light-dark(#464652,#c7c5d3)}.btn{display:inline-flex;align-items:center;justify-content:center;margin-top:10px;min-height:44px;padding:0 24px;border-radius:999px;background:light-dark(#5b52d6,#c5bfff);color:light-dark(#ffffff,#261b8d);font-weight:600;font-size:14px;text-decoration:none;transition:transform .25s cubic-bezier(.42,1.67,.21,.9),border-radius .25s}.btn:active{transform:scale(.97);border-radius:14px}</style></head><body><main class="card"><div class="badge" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24">${iconSvg}</svg></div><span class="code">${opts.code}</span><h1>${opts.heading}</h1><p>${opts.body}</p>${actionHtml}</main></body></html>`;
+}
+
 export function createAdminRoutes(deps: AdminRoutesDeps) {
   const router = new Hono();
   const loginFailures = new Map<string, { count: number; resetAt: number }>();
@@ -181,7 +201,15 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       if (pathname === "/admin" || pathname === "/admin/") {
         const logoutUrl = accessLogoutUrl(c.req.raw, deps.publicBaseUrl);
         return new Response(
-          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无权访问 · Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">当前账号无权访问</h1><p style="color:#9aa3c7;line-height:1.6">你已通过 Cloudflare Access 登录，但当前邮箱不在网关允许列表中。</p><a href="${logoutUrl}" style="display:inline-block;margin-top:12px;padding:10px 18px;border-radius:8px;background:#7c6cff;color:#fff;text-decoration:none">退出并切换账号</a></main></body></html>`,
+          renderAccessStatusPage({
+            title: "无权访问",
+            code: "403 · ACCESS FORBIDDEN",
+            heading: "当前账号无权访问",
+            body: "你已通过 Cloudflare Access 登录，但当前邮箱不在网关允许列表中。请切换授权账号后再试。",
+            tone: "error",
+            actionHref: logoutUrl,
+            actionLabel: "退出并切换账号",
+          }),
           { status: 403, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": ADMIN_CSP } },
         );
       }
@@ -194,7 +222,13 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       const pathname = new URL(c.req.url).pathname;
       if (pathname === "/admin" || pathname === "/admin/") {
         return new Response(
-          `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>认证服务暂不可用 · Bot Gateway</title><body style="margin:0;min-height:100dvh;display:grid;place-items:center;background:#111218;color:#f5f5fa;font-family:system-ui,sans-serif"><main style="max-width:420px;text-align:center;padding:24px"><h1 style="font-size:20px">认证服务暂时不可用</h1><p style="color:#9aa3c7;line-height:1.6">无法连接 Cloudflare Access 公钥服务，请稍后刷新重试。</p></main></body></html>`,
+          renderAccessStatusPage({
+            title: "认证服务暂不可用",
+            code: "503 · ACCESS UNAVAILABLE",
+            heading: "认证服务暂时不可用",
+            body: "网关暂时无法连接 Cloudflare Access 公钥服务（JWKS），请稍后刷新重试。",
+            tone: "warn",
+          }),
           { status: 503, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-frame-options": "DENY", "content-security-policy": ADMIN_CSP } },
         );
       }
