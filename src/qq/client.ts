@@ -397,6 +397,18 @@ export class QqApiClient {
     const rawParts = prepare.parts;
     // Sort by `index` so parts are processed in deterministic order regardless of server array order.
     const sortedParts = [...rawParts].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+    // Docs mention 0-based indices, but live QQ OpenAPI returns 1-based contiguous indices (1, 2, ...).
+    // Accept either 0-based or 1-based contiguous sequences and echo the exact index back to upload_part_finish.
+    const baseIndex = sortedParts[0]?.index;
+    if (baseIndex !== 0 && baseIndex !== 1) {
+      throw new PlatformApiError({
+        platform: "qq",
+        message: `QQ upload_prepare returned unsupported starting part index (${String(baseIndex)}) (no message sent)`,
+        status: 200,
+        retryable: false,
+        deliveryState: "rejected",
+      });
+    }
     let cursor = 0;
     const parts: Array<{
       index: number;
@@ -407,18 +419,19 @@ export class QqApiClient {
     }> = [];
     for (let i = 0; i < sortedParts.length; i++) {
       const p = sortedParts[i]!;
-      // Official contract: part indices are contiguous integers starting at 0. Reject duplicate/gapped indices
-      // (e.g. [0,0,2]) before uploading anything so we never confirm part_index=0 twice for different bytes.
-      if (p.index !== i) {
+      const expectedIndex = baseIndex + i;
+      // Reject duplicate/gapped indices (e.g. [0,0,2] or [1,1,3]) before uploading anything
+      // so we never confirm the same part_index twice for different bytes.
+      if (p.index !== expectedIndex) {
         throw new PlatformApiError({
           platform: "qq",
-          message: `QQ upload_prepare returned non-contiguous part index (expected ${i}, got ${String(p.index)}) (no message sent)`,
+          message: `QQ upload_prepare returned non-contiguous part index (expected ${expectedIndex}, got ${String(p.index)}) (no message sent)`,
           status: 200,
           retryable: false,
           deliveryState: "rejected",
         });
       }
-      const index = i;
+      const index = p.index;
       if (typeof p.presigned_url !== "string" || !p.presigned_url.startsWith("https://")) {
         throw new PlatformApiError({
           platform: "qq",
@@ -480,12 +493,17 @@ export class QqApiClient {
         const part = parts[nextPart++]!;
         try {
           await this.uploadPartWithRetry(part.presignedUrl, part.index, part.slice, maxRetries, retryDelayMs, retryDeadline);
-          await this.request(creds, `${basePath}/upload_part_finish`, {
-            upload_id: uploadId,
-            part_index: part.index,
-            block_size: String(part.blockSize),
-            md5: part.md5,
-          }, { isUpload: true });
+          await this.runUploadStepWithRetry(
+            () => this.request(creds, `${basePath}/upload_part_finish`, {
+              upload_id: uploadId,
+              part_index: part.index,
+              block_size: String(part.blockSize),
+              md5: part.md5,
+            }, { isUpload: true }),
+            maxRetries,
+            retryDelayMs,
+            retryDeadline,
+          );
         } catch (error) {
           if (!fatalError) fatalError = error;
           return;
@@ -507,11 +525,44 @@ export class QqApiClient {
     }
 
     // Final merge at POST .../files with upload_id (official contract: url omitted/empty).
-    return this.uploadFile(creds, scene, targetId, {
-      fileType,
-      fileName,
-      uploadId,
-    });
+    // Retry transient BDH/5xx errors (e.g. HTTP 500 err_code=850012 "bdh need retry") before giving up.
+    return this.runUploadStepWithRetry(
+      () => this.uploadFile(creds, scene, targetId, {
+        fileType,
+        fileName,
+        uploadId,
+      }),
+      maxRetries,
+      retryDelayMs,
+      retryDeadline,
+    );
+  }
+
+  private async runUploadStepWithRetry<T>(
+    fn: () => Promise<T>,
+    maxRetries: number,
+    retryDelayMs: number,
+    retryDeadline: number,
+  ): Promise<T> {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (attempt > 0) {
+        if (Date.now() >= retryDeadline) break;
+        const waitMs = Math.min(retryDelayMs * attempt, Math.max(0, retryDeadline - Date.now()));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      try {
+        return await fn();
+      } catch (error) {
+        lastErr = error;
+        // Only retry explicitly retryable upload-stage errors (e.g. HTTP 500 err_code=850012 "bdh need retry",
+        // 40093001, 850027, 429, network timeout); fail immediately on terminal rejections (40093002, 850019, etc.).
+        if (!(error instanceof PlatformApiError) || !error.retryable) {
+          throw error;
+        }
+      }
+    }
+    throw lastErr;
   }
 
   private async uploadPartWithRetry(
@@ -682,10 +733,11 @@ export class QqApiClient {
     // 5. HTTP 5xx without a specific 5xxxxxxx code, or unreadable/empty body after 2xx headers:
     //    for message sends delivery cannot be confirmed (`unknown`); for uploads nothing was sent.
     if ((response.status >= 500 && !response.ok) || (response.ok && bodyReadFailed)) {
+      const detail = payload?.message || payload?.msg || rawText.slice(0, 200) || "empty body";
       throw new PlatformApiError({
         platform: "qq",
         message: isUpload
-          ? `QQ media upload ${path} returned unreadable/failed response (${response.status}, no message sent)`
+          ? `QQ media upload ${path} failed (${response.status}${errCode !== undefined ? `, err_code=${errCode}` : ""}, no message sent): ${detail}`
           : `QQ OpenAPI ${path} returned ${response.status} with unreadable/unexpected body (delivery state unknown): ${rawText.slice(0, 200) || "empty body"}`,
         status: response.status,
         ...(errCode !== undefined ? { platformCode: errCode } : {}),

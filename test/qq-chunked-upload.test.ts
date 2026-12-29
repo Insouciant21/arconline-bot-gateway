@@ -775,4 +775,203 @@ describe("PR #29 non-blocking review polish", () => {
       h.db.close();
     }
   });
+
+  it("supports live QQ 1-based part indices [1, 2] (even out of order) and rejects invalid starting base [2, 3]", async () => {
+    const finishPartIndices: number[] = [];
+    const putSizes: number[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
+        putSizes.push((init?.body as Uint8Array).byteLength);
+        return new Response("", { status: 200 });
+      }
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith("/upload_prepare")) {
+        return Response.json({
+          upload_id: "U_ONE_BASED",
+          block_size: String(10 * 1024 * 1024),
+          // Live QQ OpenAPI returns 1-based indices (out-of-order here to verify sorting too)
+          parts: [
+            { index: 2, presigned_url: "https://cos.accelerate.myqcloud.com/p2", block_size: String(3 * 1024 * 1024) },
+            { index: 1, presigned_url: "https://cos.accelerate.myqcloud.com/p1", block_size: String(10 * 1024 * 1024) },
+          ],
+          upload_config: { concurrency: 1, retry_timeout: 300, retry_delay: 1 },
+        });
+      }
+      if (url.endsWith("/upload_part_finish")) {
+        finishPartIndices.push(body.part_index as number);
+        return Response.json({});
+      }
+      if (url.endsWith("/files")) return Response.json({ file_info: "FI_1BASED" });
+      if (url.endsWith("/messages")) return Response.json({ id: "m-1based" });
+      throw new Error("unexpected " + url);
+    }) as typeof fetch;
+
+    const h = createGatewayApp({ config: testConfig(), fetchImpl });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST", headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+      });
+      const wRes = await h.app.request("http://localhost/admin/workers", {
+        method: "POST", headers: ADMIN_AUTH, body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+      h.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+
+      const up = await h.app.request("http://localhost/v1/media", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/zip", "x-file-name": "live1based.zip" },
+        body: new Uint8Array(13 * 1024 * 1024),
+      });
+      const { mediaId } = await up.json() as { mediaId: string };
+
+      const r = await h.app.request("http://localhost/v1/bots/qq/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: "c2c", targetId: "u1",
+          message: { type: "media", mediaType: "file", media: { mediaId } },
+        }),
+      });
+      expect(r.status).toBe(200);
+      expect(await r.json()).toMatchObject({ ok: true, messageId: "m-1based" });
+      expect(putSizes).toEqual([10 * 1024 * 1024, 3 * 1024 * 1024]);
+      expect(finishPartIndices).toEqual([1, 2]);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+
+    // Invalid base index [2, 3] must still be rejected before any COS PUT
+    let badPutCalls = 0;
+    const badFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) { badPutCalls++; return new Response("", { status: 200 }); }
+      if (url.endsWith("/upload_prepare")) {
+        return Response.json({
+          upload_id: "U_BAD_BASE",
+          block_size: String(5 * 1024 * 1024),
+          parts: [
+            { index: 2, presigned_url: "https://cos.accelerate.myqcloud.com/p2", block_size: String(5 * 1024 * 1024) },
+            { index: 3, presigned_url: "https://cos.accelerate.myqcloud.com/p3", block_size: String(5 * 1024 * 1024) },
+          ],
+        });
+      }
+      throw new Error("unexpected " + url);
+    }) as typeof fetch;
+    const h2 = createGatewayApp({ config: testConfig(), fetchImpl: badFetch });
+    try {
+      await h2.app.request("http://localhost/admin/bots", {
+        method: "POST", headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+      });
+      const wRes = await h2.app.request("http://localhost/admin/workers", {
+        method: "POST", headers: ADMIN_AUTH, body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+      h2.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+      const up = await h2.app.request("http://localhost/v1/media", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/zip", "x-file-name": "bad.zip" },
+        body: new Uint8Array(10 * 1024 * 1024),
+      });
+      const { mediaId } = await up.json() as { mediaId: string };
+      const r = await h2.app.request("http://localhost/v1/bots/qq/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ scene: "c2c", targetId: "u1", message: { type: "media", mediaType: "file", media: { mediaId } } }),
+      });
+      expect(r.status).toBe(422);
+      expect(badPutCalls).toBe(0);
+    } finally {
+      h2.dispose();
+      h2.db.close();
+    }
+  });
+
+  it("retries upload_part_finish and merge on HTTP 500 err_code=850012 ('large file upload, bdh need retry') and delivers without fallbackText", async () => {
+    let finishAttempts = 0;
+    let mergeAttempts = 0;
+    const sentMessages: Array<Record<string, unknown>> = [];
+
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) return new Response("", { status: 200 });
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      if (url.endsWith("/upload_prepare")) {
+        return Response.json({
+          upload_id: "U_BDH_RETRY",
+          block_size: String(10 * 1024 * 1024),
+          parts: [{ index: 1, presigned_url: "https://cos.accelerate.myqcloud.com/p1", block_size: String(body.file_size) }],
+          upload_config: { concurrency: 1, retry_timeout: 300, retry_delay: 1 },
+        });
+      }
+      if (url.endsWith("/upload_part_finish")) {
+        finishAttempts++;
+        if (finishAttempts === 1) {
+          return Response.json(
+            { message: "large file upload, bdh need retry", code: 850012, err_code: 850012 },
+            { status: 500 },
+          );
+        }
+        return Response.json({});
+      }
+      if (url.endsWith("/files")) {
+        mergeAttempts++;
+        if (mergeAttempts === 1) {
+          return Response.json(
+            { message: "large file upload, bdh need retry", code: 850012, err_code: 850012 },
+            { status: 500 },
+          );
+        }
+        return Response.json({ file_info: "FI_RECOVERED" });
+      }
+      if (url.endsWith("/messages")) {
+        sentMessages.push(body);
+        return Response.json({ id: "m-recovered" });
+      }
+      throw new Error("unexpected " + url);
+    }) as typeof fetch;
+
+    const h = createGatewayApp({ config: testConfig(), fetchImpl });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST", headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "qq", platform: "qq", credentials: { appId: "1020", clientSecret: "s".repeat(32) } }),
+      });
+      const wRes = await h.app.request("http://localhost/admin/workers", {
+        method: "POST", headers: ADMIN_AUTH, body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+      h.repo.upsertGrant({ botId: "qq", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+
+      const up = await h.app.request("http://localhost/v1/media", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/zip", "x-file-name": "retry.zip" },
+        body: new Uint8Array(6 * 1024 * 1024),
+      });
+      const { mediaId } = await up.json() as { mediaId: string };
+
+      const r = await h.app.request("http://localhost/v1/bots/qq/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          scene: "c2c", targetId: "u1",
+          message: { type: "media", mediaType: "file", media: { mediaId }, fallbackText: "should-not-fallback" },
+        }),
+      });
+      expect(r.status).toBe(200);
+      expect(await r.json()).toMatchObject({ ok: true, messageId: "m-recovered" });
+      expect(finishAttempts).toBe(2);
+      expect(mergeAttempts).toBe(2);
+      expect(sentMessages).toEqual([expect.objectContaining({ msg_type: 7, media: { file_info: "FI_RECOVERED" } })]);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
 });

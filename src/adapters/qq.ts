@@ -337,6 +337,10 @@ export class QqAdapter implements ChannelAdapter {
       fileInfo = await this.uploadMedia(creds, target, message, ctx);
     } catch (error) {
       if (message.fallbackText) {
+        console.warn(
+          "[gateway] QQ media upload failed, sending fallbackText:",
+          error instanceof Error ? error.message : error,
+        );
         const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
           msgType: 0,
           content: message.fallbackText,
