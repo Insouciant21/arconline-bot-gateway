@@ -101,6 +101,11 @@ function normalizeTelegramText(
   const match = trimmed.match(/^(\/[a-zA-Z0-9_]+)@([a-zA-Z0-9_]+)(\s[\s\S]*)?$/);
   if (!match) return { ignore: false, text: trimmed };
   const targetUser = match[2]!.toLowerCase();
+  // Telegram usernames are 5-32 chars; conservatively accept 3-32 for @cmd@ suffixes and never strip
+  // malformed addressing (e.g. `/start@ab` or 33+ chars) into bare `/start`.
+  if (!/^[a-z0-9_]{3,32}$/.test(targetUser)) {
+    return { ignore: false, text: trimmed };
+  }
   const ownUsernames = (botUsernames ?? []).map((u) => u.toLowerCase().replace(/^@/, ""));
   if (ownUsernames.length > 0) {
     if (!ownUsernames.includes(targetUser)) {

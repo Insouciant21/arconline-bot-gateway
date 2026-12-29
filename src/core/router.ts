@@ -111,6 +111,33 @@ export function findDeclaredCommand(
 
 const RESERVED_PREFIXES = new Set(["/help", "/start"]);
 
+function workerWinsAnyStartPrefix(
+  grants: GrantRecord[],
+  workersById: Map<string, WorkerRecord>,
+  scene: Scene,
+  worker: WorkerRecord,
+): boolean {
+  const resolvedForStart = resolveSceneRouting(grants, workersById, scene);
+  const eligible = grants.filter((g) => {
+    if (!g.enabled || g.inboundMode === "disabled" || !g.allowedScenes.includes(scene)) return false;
+    if (resolvedForStart.exclusiveWorkerId && resolvedForStart.exclusiveWorkerId !== g.workerId) return false;
+    const w = workersById.get(g.workerId);
+    if (!w || !w.enabled || !w.endpointUrl || !w.manifest?.startPrefixes?.length) return false;
+    return isCommandAllowedInScene(findDeclaredCommand(w.manifest, "start"), scene);
+  });
+  for (const prefix of worker.manifest?.startPrefixes ?? []) {
+    const owners: Array<{ workerId: string; priority: number }> = [];
+    for (const g of eligible) {
+      if (g.workerId === worker.id || workersById.get(g.workerId)?.manifest?.startPrefixes?.includes(prefix)) {
+        owners.push({ workerId: g.workerId, priority: g.priority });
+      }
+    }
+    owners.sort((a, b) => a.priority - b.priority || a.workerId.localeCompare(b.workerId));
+    if (owners[0]?.workerId === worker.id) return true;
+  }
+  return false;
+}
+
 function resolveSceneRouting(
   grants: GrantRecord[],
   workersById: Map<string, WorkerRecord>,
@@ -206,11 +233,13 @@ function resolveSceneRouting(
     if (hasRoute) continue;
 
     // Deep-link-only Workers (Telegram `/start <prefix>_...` via startPrefixes) DO have a reachable
-    // entry point in this scene when `start` is allowed in this scene.
+    // entry point in this scene when `start` is allowed in this scene AND the Worker can win at least
+    // one of its declared `startPrefixes` (not fully shadowed by a higher-priority / lower-id competitor).
     if (
       platform === "telegram" &&
       worker.manifest?.startPrefixes?.length &&
-      isCommandAllowedInScene(findDeclaredCommand(worker.manifest, "start"), scene)
+      isCommandAllowedInScene(findDeclaredCommand(worker.manifest, "start"), scene) &&
+      workerWinsAnyStartPrefix(grants, workersById, scene, worker)
     ) {
       continue;
     }

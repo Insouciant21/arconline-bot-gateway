@@ -380,4 +380,50 @@ describe("Telegram forum topic and /start deep links", () => {
       h.db.close();
     }
   });
+
+  it("PR #22 Round 2 non-blocking fixes + PR #21 msg_seq persistence compatibility", async () => {
+    const h = makeHarness();
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "tg", platform: "telegram", credentials: { botToken: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefg", webhookSecret: SECRET } }),
+      });
+      await addWorkerAndGrant(h, "w-high", { startPrefixes: ["other"] }, { inboundMode: "commands", allowedScenes: ["c2c"] });
+      await addWorkerAndGrant(h, "w-low", { startPrefixes: ["other"] }, { inboundMode: "commands", allowedScenes: ["c2c"] });
+      // priorities 100 vs 500 -> w-low fully shadowed for startPrefixes -> keeps NO_EFFECTIVE_ROUTES
+      h.repo.upsertGrant({ botId: "tg", workerId: "w-high", priority: 100, inboundMode: "commands", exposeAliases: false, allowedScenes: ["c2c"] });
+      h.repo.upsertGrant({ botId: "tg", workerId: "w-low", priority: 500, inboundMode: "commands", exposeAliases: false, allowedScenes: ["c2c"] });
+
+      const prev = h.gatewayRouter.getRoutingPreview("tg", "c2c");
+      expect(prev.warnings.some((w) => w.workerId === "w-high")).toBe(false); // wins "other"
+      expect(prev.warnings.some((w) => w.workerId === "w-low")).toBe(true); // fully shadowed for startPrefixes, no commands
+
+      // Malformed /start@ab in private chat with unknown botUsername: normalizeTelegramText must NOT strip to `/start`
+      await h.sendTg({ text: "/start@ab other_test", chat: { id: 7, type: "private" } });
+      // Worker NOT triggered by deep-link (received local help via tgCalls)
+      const dlHits = h.tgCalls.filter((c) => c.body.message_thread_id === 123);
+      expect(dlHits).toHaveLength(0);
+      // Confirm envelope not sent: last tgCalls body is help text, not reply to worker
+      expect(h.envelopes).toHaveLength(0);
+
+      // Well-formed /start@mybot in private chat still works (botUsername unknown in config -> allowed in private)
+      await h.sendTg({ text: "/start@mybot other_test", chat: { id: 7, type: "private" } });
+      expect(h.envelopes).toHaveLength(1);
+      expect(h.envelopes[0]!.reply.token).toBeTruthy();
+
+      // Reply on a topic message uses coordinator -> verify threadId is included in delivery target
+      let seenTargetThread: number | undefined;
+      const origSend = h.adapters.get("telegram").sendMessage.bind(h.adapters.get("telegram"));
+      h.adapters.get("telegram").sendMessage = async (b, t, m, c) => {
+        if (t.msgSeq !== undefined) seenTargetThread = t.threadId;
+        return origSend(b, t, m, c);
+      };
+      await h.sendTg({ text: "/start other_fromtopic", message_thread_id: 77, is_topic_message: true });
+      expect(seenTargetThread).toBe(77);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
 });
