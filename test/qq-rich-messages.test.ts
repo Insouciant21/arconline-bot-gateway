@@ -315,4 +315,42 @@ describe("QQ rich messages: native Markdown, suggestPrompts, is_wakeup, and ment
       h.db.close();
     }
   });
+
+  it("QQ Markdown 202 async review under #21 error taxonomy never sends content or fallback and caches unknown", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const h = makeQqHarness(async (url, init) => {
+      if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+      if (url.endsWith("/messages")) {
+        bodies.push(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
+        return Response.json({ err_code: 304024, message: "awaiting audit" }, { status: 202 });
+      }
+      return new Response(null, { status: 204 });
+    });
+    try {
+      await h.app.request("http://localhost/admin/bots", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "qq-b", platform: "qq", credentials: { appId: "1020001", clientSecret: QQ_SECRET } }),
+      });
+      const wRes = await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({ id: "w", name: "W" }),
+      });
+      const token = (await wRes.json() as { credentials: { apiToken: string } }).credentials.apiToken;
+      h.repo.upsertGrant({ botId: "qq-b", workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+
+      const res = await h.app.request("http://localhost/v1/bots/qq-b/messages", {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "idempotency-key": "md-202" },
+        body: JSON.stringify({ scene: "c2c", targetId: "u1", message: { type: "text", text: "**hello**", format: "markdown" } }),
+      });
+      expect(res.status).toBe(502);
+      expect(await res.json()).toMatchObject({ code: "DELIVERY_UNKNOWN", deliveryState: "unknown" });
+      expect(bodies).toEqual([{ msg_type: 2, markdown: { content: "**hello**" } }]);
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
 });
