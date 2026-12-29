@@ -188,26 +188,10 @@ export function AppShell({
 
           <div className="gw-rail-fab-wrap">
             {railExpanded ? (
-              <>
-                <M3eButton variant="filled" size="small" className="gw-rail-create-btn">
-                  <M3eIcon slot="icon" variant="rounded" name="add" />
-                  <M3eMenuTrigger htmlFor="gw-rail-create-menu">快速新建</M3eMenuTrigger>
-                </M3eButton>
-                <M3eMenu id="gw-rail-create-menu">
-                  <M3eMenuItem onClick={onCreateBot}>
-                    <M3eIcon slot="icon" variant="rounded" name="smart_toy" />
-                    新增 Bot
-                  </M3eMenuItem>
-                  <M3eMenuItem onClick={onCreateWorker}>
-                    <M3eIcon slot="icon" variant="rounded" name="dns" />
-                    新增 Worker
-                  </M3eMenuItem>
-                  <M3eMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
-                    <M3eIcon slot="icon" variant="rounded" name="add_link" />
-                    配置可见性授权
-                  </M3eMenuItem>
-                </M3eMenu>
-              </>
+              <M3eButton variant="filled" size="small" className="gw-rail-create-btn">
+                <M3eIcon slot="icon" variant="rounded" name="add" />
+                <M3eMenuTrigger htmlFor="gw-rail-create-menu">快速新建</M3eMenuTrigger>
+              </M3eButton>
             ) : (
               <>
                 <M3eFab
@@ -216,27 +200,27 @@ export function AppShell({
                   size="small"
                   aria-label="快速新建"
                 >
-                  <M3eFabMenuTrigger htmlFor="gw-desktop-fab-menu">
+                  <M3eMenuTrigger htmlFor="gw-rail-create-menu">
                     <M3eIcon variant="rounded" name="add" />
-                  </M3eFabMenuTrigger>
+                  </M3eMenuTrigger>
                 </M3eFab>
                 <M3eTooltip htmlFor="gw-compact-fab" position="after">快速新建</M3eTooltip>
-                <M3eFabMenu id="gw-desktop-fab-menu" variant="primary">
-                  <M3eFabMenuItem onClick={onCreateBot}>
-                    <M3eIcon slot="icon" variant="rounded" name="smart_toy" filled />
-                    新增 Bot
-                  </M3eFabMenuItem>
-                  <M3eFabMenuItem onClick={onCreateWorker}>
-                    <M3eIcon slot="icon" variant="rounded" name="dns" filled />
-                    新增 Worker
-                  </M3eFabMenuItem>
-                  <M3eFabMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
-                    <M3eIcon slot="icon" variant="rounded" name="add_link" filled />
-                    配置可见性授权
-                  </M3eFabMenuItem>
-                </M3eFabMenu>
               </>
             )}
+            <M3eMenu id="gw-rail-create-menu" positionX="after" positionY="below">
+              <M3eMenuItem onClick={onCreateBot}>
+                <M3eIcon slot="icon" variant="rounded" name="smart_toy" />
+                新增 Bot
+              </M3eMenuItem>
+              <M3eMenuItem onClick={onCreateWorker}>
+                <M3eIcon slot="icon" variant="rounded" name="dns" />
+                新增 Worker
+              </M3eMenuItem>
+              <M3eMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
+                <M3eIcon slot="icon" variant="rounded" name="add_link" />
+                配置可见性授权
+              </M3eMenuItem>
+            </M3eMenu>
           </div>
 
           <M3eNavRail
