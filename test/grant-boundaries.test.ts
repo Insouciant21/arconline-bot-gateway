@@ -363,3 +363,76 @@ describe("Grant & routing boundaries", () => {
     }
   });
 });
+
+describe("PR review round 1 regressions", () => {
+  it("exact command name wins over an earlier command's alias on prefix invocation", async () => {
+    const h = makeTgHarness((env) => ({
+      action: "reply",
+      messages: [{ type: "text", text: `ok:${env.event.command?.name}` }],
+    }));
+    try {
+      await registerTgBot(h);
+      await h.app.request("http://localhost/admin/workers", {
+        method: "POST",
+        headers: ADMIN_AUTH,
+        body: JSON.stringify({
+          id: "w",
+          name: "W",
+          endpointUrl: "https://worker.example.com/hook",
+          manifest: {
+            namespace: "ops",
+            commands: [
+              { name: "personal", aliases: ["/stats"], scenes: ["c2c"] },
+              { name: "stats", scenes: ["group"] },
+            ],
+          },
+        }),
+      });
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "w", inboundMode: "commands", exposeAliases: false, allowedScenes: ["c2c", "group"] });
+
+      // Group must hit `stats` (exact name), not `personal` (earlier alias /stats)
+      await h.sendTg("supergroup", "/ops stats");
+      expect(h.dispatched).toHaveLength(1);
+      expect(h.dispatched[0]!.event.command?.name).toBe("stats");
+
+      // Private `/ops stats` still hits exact `stats` if allowed; with scenes group-only it's blocked, alias `/personal` or name `personal` works
+      await h.sendTg("private", "/ops personal");
+      expect(h.dispatched[1]!.event.command?.name).toBe("personal");
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+
+  it("distinguishes conflict-shadowed routes and reserved /start, /help prefixes in warnings", async () => {
+    const h = makeTgHarness(() => undefined);
+    try {
+      await registerTgBot(h);
+      for (const id of ["w1", "w2", "w3"]) {
+        h.repo.createWorker({
+          id,
+          name: id,
+          endpointUrl: "https://worker.example.com/hook",
+          manifest: { namespace: id, commands: [{ name: "x", scenes: ["group"] }] },
+        });
+      }
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "w1", commandPrefix: "/ops", exposeAliases: false, allowedScenes: ["group"], priority: 10 });
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "w2", commandPrefix: "/ops", exposeAliases: false, allowedScenes: ["group"], priority: 20 });
+      h.repo.upsertGrant({ botId: "tg-b", workerId: "w3", commandPrefix: "/start", exposeAliases: false, allowedScenes: ["group"], priority: 30 });
+
+      const res = await h.app.request("http://localhost/admin/bots/tg-b/routes", { headers: ADMIN_AUTH });
+      const preview = await res.json() as {
+        routes: Array<{ trigger: string }>;
+        warnings: Array<{ workerId: string; message: string }>;
+      };
+      expect(preview.routes.map((r) => r.trigger)).not.toContain("/start");
+      const w2Warn = preview.warnings.find((w) => w.workerId === "w2");
+      expect(w2Warn?.message).toContain("已被更高优先级");
+      const w3Warn = preview.warnings.find((w) => w.workerId === "w3");
+      expect(w3Warn?.message).toContain("保留指令");
+    } finally {
+      h.dispose();
+      h.db.close();
+    }
+  });
+});

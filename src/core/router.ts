@@ -62,11 +62,15 @@ export function findDeclaredCommand(
   if (!manifest) return undefined;
   const normalized = normalizeCommandToken(token);
   if (!normalized) return undefined;
+  const exact = manifest.commands.find((c) => c.name === normalized);
+  if (exact) return exact;
   const slash = `/${normalized}`;
   return manifest.commands.find(
-    (c) => c.name === normalized || (c.aliases ?? []).some((a) => a.toLowerCase() === slash),
+    (c) => (c.aliases ?? []).some((a) => a.toLowerCase() === slash),
   );
 }
+
+const RESERVED_PREFIXES = new Set(["/help", "/start"]);
 
 function resolveSceneRouting(
   grants: GrantRecord[],
@@ -104,7 +108,7 @@ function resolveSceneRouting(
     }
 
     const prefix = grant.commandPrefix || (worker.manifest?.namespace ? `/${worker.manifest.namespace}` : null);
-    if (prefix) {
+    if (prefix && !RESERVED_PREFIXES.has(prefix)) {
       const winner = claimed.get(prefix);
       if (winner && winner !== worker.id) {
         conflicts.push({ trigger: prefix, scene, winnerWorkerId: winner, shadowedWorkerId: worker.id });
@@ -153,22 +157,31 @@ function resolveSceneRouting(
   }
 
   // Surface grants that cannot be triggered by any command in this scene (excluding
-  // intentional shadowing by an `exclusive` grant or priority conflicts reported above).
+  // intentional shadowing by an `exclusive` grant; priority-shadowed grants are described by `conflicts`).
   for (const grant of activeGrants) {
     if (grant.inboundMode !== "commands") continue;
     if (exclusiveGrant && exclusiveGrant.workerId !== grant.workerId) continue;
     const worker = workersById.get(grant.workerId)!;
     const hasRoute = routes.some((route) => route.workerId === worker.id);
-    if (!hasRoute) {
-      warnings.push({
-        code: "NO_EFFECTIVE_ROUTES",
-        scene,
-        workerId: worker.id,
-        message: grant.exposeAliases
-          ? "未配置 commandPrefix / namespace 且当前场景无可暴露别名，该 Worker 无法通过指令触发"
-          : "exposeAliases=false 且未配置有效 commandPrefix / namespace，该 Worker 在此场景下没有任何可用路由",
-      });
+    if (hasRoute) continue;
+
+    const prefix = grant.commandPrefix || (worker.manifest?.namespace ? `/${worker.manifest.namespace}` : null);
+    const shadowedByConflict = conflicts.some((c) => c.scene === scene && c.shadowedWorkerId === worker.id);
+
+    let message: string;
+    if (shadowedByConflict) {
+      message = "配置的前缀或别名在本场景中已被更高优先级 Worker 占用（详见 conflicts），当前无独立可用路由";
+    } else if (prefix && RESERVED_PREFIXES.has(prefix) && !grant.exposeAliases) {
+      message = `${prefix} 是网关保留指令（帮助菜单），无法作为触发前缀；请设置其他 commandPrefix 或开启 exposeAliases`;
+    } else if (!prefix) {
+      message = grant.exposeAliases
+        ? "未配置 commandPrefix / namespace 且当前场景无可暴露别名，该 Worker 无法通过指令触发"
+        : "exposeAliases=false 且未配置有效 commandPrefix / namespace，该 Worker 在此场景下没有任何可用路由";
+    } else {
+      message = "当前场景下没有可命中的指令路由（命令的 scenes 限制排除了当前场景）";
     }
+
+    warnings.push({ code: "NO_EFFECTIVE_ROUTES", scene, workerId: worker.id, message });
   }
 
   return {
