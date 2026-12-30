@@ -116,7 +116,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 **`manifest` 字段约束**：
 - `namespace` 与每个 `commands[].name` 须满足 `/^[a-z0-9][a-z0-9_-]{0,31}$/`（注意：若希望命令同时出现在 Telegram `/` 菜单中，建议仅使用 `[a-z0-9_]`，不含连字符 `-`）。
 - `commands[].scenes` 可选，可包含 `c2c`、`group`、`channel` 和 `channelDm`。省略时跟随 Grant 的 `allowedScenes`。显式提供时必须是非空合法场景数组，`ping` 返回无效 Manifest 时网关保留上一份有效缓存。
-- `events` 可按需声明 `["message.edited", "interaction.created", "conversation.updated"]` 中的事件。例如 `"manifest": { "commands": [], "events": ["conversation.updated"] }`。普通 `message.created` 继续按命令和兜底策略路由。
+- `events` 可按需声明 `["message.edited", "interaction.created", "conversation.updated", "message.reaction"]` 中的事件。例如 `"manifest": { "commands": [], "events": ["conversation.updated"] }`。普通 `message.created` 继续按命令和兜底策略路由。
 - 网关会在顶层别名、前缀调用和兜底调用上统一强制执行 `scenes` 场景限制：
   - 前缀调用（如 `/demo bind`）同样支持使用声明的子命令别名（如 `/demo <alias>`），但 Worker 收到的 `event.command.name` 始终是规范化后的主命令名（`bind`），且别名与主命令名共享同一 `scenes` 限制；
   - 当 Grant 关闭 `exposeAliases` 时，即使该 Worker 是 `default` / `exclusive` 兜底，也不会通过兜底重新暴露隐藏的顶层命令（隐藏命令只能走 `commandPrefix` + 子命令触发）。
@@ -176,7 +176,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - 命中前缀（如 `/demo report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/demo"`；
   - 命中别名（如 `/report text`）时：`name = "report"`，`args = ["text"]`，`rawArgs = "text"`，`matchedRoute = "/report"`；
   - 命中 `default` / `exclusive` 兜底且非 `/` 开头文本时：`command = null`（Worker 直接读 `event.text`）。
-- `reply.maxMessages` 是本次被动回复的额度。QQ 单聊为 4 条，群聊默认为 5 条，已配置扩展额度的群为 50 条，Telegram 为 20 条。实际发送的普通 `pendingNotice` 和媒体组内每项都占用额度。
+- `reply.maxMessages` 是本次被动回复的额度。QQ 单聊为 4 条，群聊默认为 5 条，已配置扩展额度的群为 50 条，Telegram 为 20 条。实际发送的普通 `pendingNotice`、媒体组内每项和 Telegram Markdown 的每段都占用额度。
 - `event.text`：QQ 单聊取平台正文；QQ 群聊仅在平台 `mentions` 标记 `is_you: true` 确认是机器人自身时剥离开头的 `@机器人` 前缀，**正文中或开头用户 `@` 的其他成员（如 `<@member_openid>`）都会保留**（群场景 `mentions` 非空时其结构见 `event.mentions`）。
 - `mentions`（可选）：消息中明确 `@` 的其他用户列表（QQ 群聊场景由平台 `mentions` 提供，已排除机器人自身）。
 - `replyTo`（可选）：QQ 消息上下文索引（`refMsgIdx` 为被引用消息索引，`msgIdx` 为当前消息索引；注意非引用消息也可能带有 `msgIdx`，判断是否引用回复请看 `refMsgIdx` 或 `raw.message_type === 103`）。
@@ -188,6 +188,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 #### 编辑、按钮点击与会话事件
 
 - Telegram 的 `edited_message` 和 `edited_channel_post` 投递为 `message.edited`，保留原消息 ID。QQ 好友、群成员、进退群与推送设置等事件投递为 `conversation.updated`。Worker 可用 `event.platformEvent` 区分平台事件名。
+- Go 网关把 Telegram `my_chat_member` 和 `chat_join_request` 投递为 `conversation.updated`，把 `message_reaction` 投递为 `message.reaction`。这三种事件的 `reply.canReply` 均为 `false`。匹配对应 Manifest `events` 的 Worker 可用 `event.raw` 读取原始事件对象。对已有 Telegram Bot 执行「同步 TG」以更新 Webhook 订阅。Telegram 要求 Bot 有相应权限才会发送加群申请和回应事件。
 - 按钮点击投递为 `interaction.created`，`event.interaction` 包含 `id`、`data` 和可选的 QQ `buttonId`。网关为聊天消息内的 Telegram `reply_markup.inline_keyboard[].callback_data` 和 QQ 自定义 `keyboard` 中 `action.type = 1` 的 `action.data` 保存 7 天的 SQLite 路由，收到点击后把原数据交回发出按钮的 Worker。Telegram `callback_data` 须为 1～64 字节。Telegram Bot 的回调需携带关联的聊天消息。
 - 无专属路由的事件匹配当前场景中声明了该事件的 Worker，受 Grant 优先级和独占规则约束。专属路由过期或授权被撤销时，网关丢弃该回调。
 - 当 `reply.canReply === false` 时，该事件只用于通知或操作 API。收到过期 QQ 消息时也会标记此字段。
@@ -223,6 +224,8 @@ Worker 返回 `HTTP 200` 合法 JSON：
 
 3. **静默忽略（HTTP `204` 或 `200 {"action":"ignore"}`）** — 不向用户发送任何消息。
 
+Telegram 按钮回调的 HTTP `200` 响应可以附带 `callbackAnswer`。例如 `{ "action": "ignore", "callbackAnswer": { "text": "已收藏", "showAlert": false } }`。`text` 最多 200 个字符，默认显示 Toast，`showAlert: true` 显示弹窗。网关最多等待两秒，超过时限、未匹配 Worker 或未收到反馈文本时会发送空应答。每次点击只调用一次 `answerCallbackQuery`，晚到的普通回复仍按原流程处理。
+
 ---
 
 ## 4. 通用消息结构（`OutboundMessage`）
@@ -248,13 +251,17 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - **安全边界（网关保留字段不可被覆盖）**：为保护配额、去重和防越权，网关强制忽略/覆盖 `extraBody` 中的路由与载荷字段——QQ 忽略 `msg_type`/`content`/`markdown`/`media`/`msg_id`/`msg_seq`/`event_id`/`is_wakeup`/`suggest_prompt`；TG 忽略 `chat_id`/`text`/`caption`/`photo`/`video`/`voice`/`document`/`message_thread_id`/`reply_parameters` 等。当出站本身就是被动回复（带 `replyToMessageId`/`msg_id`）时始终按当前消息回复。
 - `format`：可选，`"plain"`（默认）或 `"markdown"`。
   - **QQ**（群聊与单聊均支持原生 Markdown，无需模板 ID）：`"markdown"` 时以 `msg_type: 2` + `markdown: { content: text }` 发送（官方规定传 `markdown` 时 `content` 留空，网关会自动处理）；`"plain"` 或省略时以 `msg_type: 0` 纯文本发送。Markdown 语法与内容安全仍由 QQ 平台审核，语法非法或含不支持链接会被平台明确拒绝。
-  - **Telegram / 其他平台**：统一按纯文本原样发送 `text`（**不设置 `parse_mode`，不会解析或转义 Markdown 标记**，因此 `**bold**` 会把星号原样展示给用户；希望渲染粗体/链接等样式请优先使用平台原生 HTML/Markdown 或在 Worker 侧按目标平台生成文本）。
+  - **Telegram（Go 网关）**：`markdown` 以安全的 Telegram HTML 渲染，支持标题、粗体、斜体、删除线、代码、列表、引用和公开 HTTP(S) 链接。图片显示替代文本。每段最多 4096 个 UTF-16 单位，按钮和引用显示在首段。主动传入 `extraBody.parse_mode` 或 `entities` 时使用原生格式，由 Worker 控制长度。长消息返回按发送顺序排列的 `messageIds`。后续分段失败会返回已确认的 ID 和 `partial: true`，相同 `Idempotency-Key` 重放该结果。
 - `suggestPrompts`（可选，仅 QQ 单聊文本/Markdown 生效）：1~3 条自动建议回复文本，每条非空且不超过 20 个字（码点）。网关映射为官方 `suggest_prompt: [{ "text": "..." }]`；点击后用户端会直接发送该建议文本。注意网关入口会对所有出站消息做**统一格式校验**（格式非法在任何场景都返回 `400 INVALID_MESSAGE` / `INVALID_PAYLOAD`），格式合法但用于群聊、Telegram 或其他不支持的场景时会自动忽略、不下发。
 - `verifyImageResources: true` 在 QQ Markdown 中启用 `force_verify_image_resource`。QQ 素材链接可写为 `![说明 #800px #400px](qqbot-media://image/v1/…)`。
 - `isWakeup`（可选，仅 QQ 单聊**主动消息**生效）：设为 `true` 时映射为官方互动召回消息 `is_wakeup: true`——用户主动与机器人对话后 30 天内分 4 个周期（当天、1~3 天、3~7 天、7~30 天）各可下发 1 条召回消息，不受普通主动消息开关限制。
   - 仅限 `POST /v1/bots/:botId/messages` 主动推送且 `scene: "c2c"` 的 QQ Bot；在该主动推送 API 中向其他平台或群场景传 `isWakeup: true` 会返回 `400 INVALID_PAYLOAD`（被动回复接口 `/v1/replies` 与 `pendingNotice` 中的 `isWakeup` 会被安全忽略，不会报错也不会下发）。
   - 被动回复（`msg_id` 存在）永远不会携带 `is_wakeup`（与官方 `msg_id`/`event_id` 互斥规则一致）；媒体上传失败的 `fallbackText` 降级消息也**不会**携带 `is_wakeup`，避免意外消耗 30 天召回配额。
   - 每个周期上限与触达资格由 QQ 平台判定，超出周期次数会返回平台明确错误（如 `40034122` 召回已达上限）。
+
+### Telegram 投票（Go 网关）
+
+在回复或主动推送的 `message` 里传入 `type: "poll"`、`question`（1～300 字符）和 `options`（1～12 个字符串，各 1～100 字符）。可选 `anonymous`、`multipleAnswers` 和 `extraBody`。提供从 0 开始的 `correctOptionIds` 数组时发送测验投票。成功返回 `messageId` 和 `pollId`。
 
 ### 媒体消息（图片 / 文件）
 
@@ -455,6 +462,11 @@ Worker 返回 `HTTP 200` 合法 JSON：
 | Telegram | `editText` / `editCaption` / `editKeyboard` | `scene`、`targetId`、`messageId`、可选 `extraBody`。前两者还需 `text`，清除键盘可省略 `extraBody` |
 | Telegram | `editMedia` | `scene`、`targetId`、`messageId`、`message`（媒体消息，支持照片、视频、动画、音频和文档） |
 | Telegram | `forward` / `copy` | 目标 `scene` / `targetId`、`source` 会话、1～100 个 `messageIds`，可选目标 `threadId` |
+| Telegram | `setMessageReaction` | `scene`、`targetId`、`messageId`，提供 `emoji` 或 `customEmojiId` 设置一个回应，两者都省略时清除回应。可选 `isBig` |
+| Telegram | `getChatMember` / `groupMember` | `scene`、`targetId`、`memberId`。`groupMember` 限群聊 |
+| Telegram | `banChatMember` / `unbanChatMember` | 群聊或频道、`targetId`、`memberId`。封禁可传 RFC 3339 `until` 和 `revokeMessages`。解封仅作用于已封禁成员 |
+| Telegram | `setGroupMute` | 超级群、`targetId`、`memberId`、`operation`（`add` / `update` / `del`）；增加或更新时传 30 秒至 366 天内的 RFC 3339 `until` |
+| Telegram | `approveChatJoinRequest` / `declineChatJoinRequest` | 群聊或频道、`targetId`、申请者的 `memberId`（入站 `event.sender.id`） |
 | QQ | `groupMembers` / `groupJoinRequests` | `scene: "group"`、`targetId`、可选 `cursor`，申请列表另可传 `limit`（1～50） |
 | QQ | `groupMember` / `groupMuteStatus` | `scene: "group"`、`targetId`，查单个成员时加 `memberId` |
 | QQ | `setGroupMute` | `scene: "group"`、`targetId`、`memberId`、`operation`（`add` / `update` / `del`），增加或更新时还需 30 天以内的 RFC 3339 到期时间 `until` |
@@ -481,7 +493,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
 
 ### 5.6 下载入站附件 `POST /v1/media/inbound`
 
-传入 `{ "replyToken": "rpl_eyJ...", "fileId": "..." }`，其中 `fileId` 取自同一事件的 `event.attachments[].fileId`。网关校验 Worker、Bot、场景和令牌有效期，成功后返回 `application/octet-stream` 二进制流，Telegram Bot Token 留在网关服务端。云端 Bot API 的下载体积上限为 20 MiB。
+传入 `{ "replyToken": "rpl_eyJ...", "fileId": "..." }`，其中 `fileId` 取自同一事件的 `event.attachments[].fileId`。网关校验 Worker、Bot、场景和令牌有效期，成功后返回 `application/octet-stream` 二进制流。Telegram Bot Token 留在网关服务端，云端 Bot API 下载上限为 20 MiB。
 
 ### 5.7 常见错误码
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+	"time"
 )
 
 func telegramID(id string) (int64, bool) {
@@ -50,6 +51,49 @@ func (g *gateway) telegramAction(ctx context.Context, worker workerIdentity, bot
 		extra = bound
 	}
 	switch kind {
+	case "setMessageReaction":
+		method = kind
+		reactions := []map[string]string{}
+		if emoji := action.text("emoji"); emoji != "" {
+			reactions = append(reactions, map[string]string{"type": "emoji", "emoji": emoji})
+		} else if id := action.text("customEmojiId"); id != "" {
+			reactions = append(reactions, map[string]string{"type": "custom_emoji", "custom_emoji_id": id})
+		}
+		fields["reaction"], fields["is_big"] = reactions, action.flag("isBig")
+	case "getChatMember", "groupMember", "banChatMember", "unbanChatMember", "setGroupMute", "approveChatJoinRequest", "declineChatJoinRequest":
+		user, valid := telegramID(action.text("memberId"))
+		if !valid {
+			return actionFailed("Telegram user IDs must be positive integers")
+		}
+		method, fields["user_id"] = kind, user
+		if until := action.text("until"); until != "" {
+			expiry, _ := time.Parse(time.RFC3339Nano, until)
+			remaining := time.Until(time.Unix(expiry.Unix(), 0))
+			if remaining < 30*time.Second || remaining > 366*24*time.Hour {
+				return actionFailed("Telegram timed restrictions must expire in 30 seconds to 366 days")
+			}
+			fields["until_date"] = expiry.Unix()
+		}
+		switch kind {
+		case "groupMember":
+			method = "getChatMember"
+		case "banChatMember":
+			if action.has("revokeMessages") {
+				fields["revoke_messages"] = action.flag("revokeMessages")
+			}
+		case "unbanChatMember":
+			fields["only_if_banned"] = true
+		case "setGroupMute":
+			method = "restrictChatMember"
+			lift := action.text("operation") == "del"
+			permissions := make(map[string]bool)
+			for _, permission := range []string{"can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos", "can_send_videos",
+				"can_send_video_notes", "can_send_voice_notes", "can_send_polls", "can_send_other_messages", "can_add_web_page_previews",
+				"can_react_to_messages", "can_edit_tag", "can_change_info", "can_invite_users", "can_pin_messages", "can_manage_topics"} {
+				permissions[permission] = lift
+			}
+			fields["permissions"], fields["use_independent_chat_permissions"] = permissions, true
+		}
 	case "forward", "copy", "deleteMessages":
 		values, _ := action.get("messageIds").([]string)
 		ids := make([]int64, len(values))

@@ -242,7 +242,7 @@ func (g *gateway) adminSyncBot(w http.ResponseWriter, r *http.Request) {
 	}
 	if g.publicBase != "" {
 		if !call("setWebhook", map[string]any{"url": g.publicBase + "/webhooks/telegram/" + url.PathEscape(bot.id), "secret_token": cred.WebhookSecret,
-			"allowed_updates": []string{"message", "edited_message", "channel_post", "edited_channel_post", "callback_query"}}) {
+			"allowed_updates": []string{"message", "edited_message", "channel_post", "edited_channel_post", "callback_query", "my_chat_member", "chat_join_request", "message_reaction"}}) {
 			return
 		}
 		result["webhookSynced"] = true

@@ -126,6 +126,9 @@ func (g *gateway) authorizeDelivery(ctx context.Context, worker workerIdentity, 
 
 func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRecord, target deliveryTarget, message wireObject, allowed func(workerGrant) bool) (result apiResponse) {
 	kind := message.text("type")
+	if bot.platform == "telegram" && target.textParts == nil {
+		target.textParts = planTelegramText(message)
+	}
 	attachments := 0
 	if kind == "mediaGroup" {
 		attachments = messageCount(message)
@@ -134,7 +137,7 @@ func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRec
 		kind = message.text("mediaType")
 	}
 	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (" + kind + ")", BotID: bot.id, WorkerID: worker.id,
-		Platform: bot.platform, Scene: target.scene, MessageCount: messageCount(message), AttachmentCount: attachments})
+		Platform: bot.platform, Scene: target.scene, MessageCount: max(messageCount(message), len(target.textParts)), AttachmentCount: attachments})
 	defer func() { span.finishPlatform(result) }()
 	authorize := func() apiResponse {
 		return g.authorizeDelivery(ctx, worker, bot, allowed)

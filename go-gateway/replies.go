@@ -228,6 +228,10 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 		}
 	}
 	count := messageCount(message)
+	if bot.platform == "telegram" {
+		target.textParts = planTelegramText(message)
+		count = max(count, len(target.textParts))
+	}
 	if kind == "typing" && bot.platform == "telegram" {
 		count = 0
 	}
@@ -258,6 +262,9 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 
 	result := g.deliver(ctx, worker, bot, target, message, allowed)
 	if result.status == http.StatusOK || result.unknown {
+		if result.consumed > 0 {
+			count = result.consumed
+		}
 		state.sent += count
 	}
 	if result.status == http.StatusOK {

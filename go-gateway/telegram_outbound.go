@@ -84,6 +84,9 @@ func (g *gateway) sendTelegram(ctx context.Context, worker workerIdentity, bot b
 	token := cred.BotToken
 	switch message.text("type") {
 	case "text":
+		if len(target.textParts) > 0 {
+			return g.sendTelegramMarkdown(ctx, token, target, message.object("extraBody"), authorize)
+		}
 		return g.telegramText(ctx, token, target, message.text("text"), message.object("extraBody"), authorize)
 	case "typing":
 		if target.scene == "channel" {
@@ -102,9 +105,55 @@ func (g *gateway) sendTelegram(ctx context.Context, worker workerIdentity, bot b
 		return g.telegramAlbum(ctx, worker, token, target, message, authorize)
 	case "media":
 		return g.telegramMedia(ctx, worker, token, target, message, authorize)
+	case "poll":
+		return g.telegramPoll(ctx, token, target, message, authorize)
 	default:
 		return rejected("This message type requires a QQ bot", false).response("telegram")
 	}
+}
+
+func (g *gateway) sendTelegramMarkdown(ctx context.Context, token string, target deliveryTarget, extra wireObject, authorize func() apiResponse) apiResponse {
+	fields := allowedExtra(extra, telegramTextReserved)
+	telegramTargetFields(fields, target, true)
+	fields["parse_mode"] = "HTML"
+	ids := make([]string, 0, len(target.textParts))
+	partial := func(failure apiResponse) apiResponse {
+		if len(ids) == 0 {
+			if failure.unknown {
+				failure.consumed = 1
+			}
+			return failure
+		}
+		result := successResult(map[string]any{"ok": true, "partial": true, "messageId": ids[0], "messageIds": ids})
+		result.consumed = len(ids)
+		if failure.unknown {
+			result.consumed++
+		}
+		return result
+	}
+	for i, part := range target.textParts {
+		if denied := authorize(); denied.status != 0 {
+			return partial(denied)
+		}
+		if i == 1 {
+			// Buttons and the reply reference belong on the first message only.
+			delete(fields, "reply_markup")
+			delete(fields, "reply_parameters")
+		}
+		fields["text"] = part
+		var sent telegramSent
+		if failure := g.tg.call(ctx, token, "sendMessage", fields, nil, &sent); failure != nil {
+			return partial(failure.response("telegram"))
+		}
+		if len(target.textParts) == 1 {
+			return telegramResult(sent)
+		}
+		if sent.ID == nil || *sent.ID <= 0 || *sent.ID >= 1<<53 {
+			return partial((&deliveryError{message: "Telegram sendMessage returned an invalid message ID", unknown: true}).response("telegram"))
+		}
+		ids = append(ids, strconv.FormatInt(*sent.ID, 10))
+	}
+	return successResult(map[string]any{"ok": true, "messageId": ids[0], "messageIds": ids})
 }
 
 func mediaReference(media wireObject) string {

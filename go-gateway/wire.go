@@ -372,6 +372,10 @@ func normalizeMessage(body wireObject) wireObject {
 			}
 			message.set("durationSeconds", duration)
 		}
+	case "poll":
+		if !normalizeTelegramPoll(&message, body) {
+			return nil
+		}
 	case "stream":
 		index, ok := safeInteger(body.get("index"))
 		text, format := body.text("text"), body.text("format")
