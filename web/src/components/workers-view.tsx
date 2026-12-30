@@ -1,6 +1,5 @@
 import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
-import { M3eButtonGroup } from "@m3e/react/button-group";
 import { M3eCard } from "@m3e/react/card";
 import { M3eChip, M3eChipSet, M3eFilterChip, M3eFilterChipSet } from "@m3e/react/chips";
 import { M3eExpansionPanel } from "@m3e/react/expansion-panel";
@@ -287,10 +286,11 @@ export const WorkersView = React.memo(function WorkersView({
                 </div>
 
                 <div className="gw-entity-actions">
-                  <M3eButtonGroup size="small">
+                  <div className="gw-action-row">
                     {worker.endpointUrl ? (
                       <M3eButton
                         variant="tonal"
+                        size="small"
                         loading={pinging}
                         disabled={pinging}
                         onClick={() => onPingWorker(worker)}
@@ -301,6 +301,7 @@ export const WorkersView = React.memo(function WorkersView({
                     ) : null}
                     <M3eButton
                       variant="outlined"
+                      size="small"
                       loading={rotating}
                       disabled={rotating}
                       onClick={() => onRotateToken(worker)}
@@ -308,7 +309,7 @@ export const WorkersView = React.memo(function WorkersView({
                       <M3eIcon slot="icon" variant="rounded" name="vpn_key" />
                       轮换 Token
                     </M3eButton>
-                  </M3eButtonGroup>
+                  </div>
 
                   <div className="gw-action-row">
                     <M3eIconButton
