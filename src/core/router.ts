@@ -14,6 +14,7 @@ import {
   type WorkerManifest,
 } from "../protocol/types.js";
 import type { ReplyCoordinator } from "./reply-coordinator.js";
+import type { RequestMonitor, RequestRecord } from "./request-monitor.js";
 import type { WorkerClient } from "./worker-client.js";
 
 const REPLY_TOKEN_TTL_MS = 5 * 60 * 1000;
@@ -476,6 +477,7 @@ export class GatewayRouter {
       adapters: AdapterRegistry;
       mediaStore: MediaStore;
       workerClient: WorkerClient;
+      requestMonitor: RequestMonitor;
       replyCoordinator: ReplyCoordinator;
       replySigner: ReplyTokenSigner;
       publicBaseUrl: string | null;
@@ -492,7 +494,13 @@ export class GatewayRouter {
     return resolveBotRouting(grants, workersById, scene, this.deps.repo.getBot(botId)?.platform);
   }
 
-  async handleInboundMessage(bot: BotRecord, inbound: NormalizedInboundMessage): Promise<void> {
+  handleInboundMessage(bot: BotRecord, inbound: NormalizedInboundMessage): Promise<void> {
+    return this.deps.requestMonitor.observe({
+      kind: "routing", operation: "message.created", botId: bot.id, platform: bot.platform, scene: inbound.scene,
+    }, (record) => this.routeInboundMessage(bot, inbound, record));
+  }
+
+  private async routeInboundMessage(bot: BotRecord, inbound: NormalizedInboundMessage, record: RequestRecord): Promise<void> {
     const grants = this.deps.repo.listGrantsForBot(bot.id);
     const workersById = new Map<string, WorkerRecord>();
     for (const grant of grants) {
@@ -537,6 +545,7 @@ export class GatewayRouter {
     const isNonTextContentMessage = !inbound.text.trim() && !lowerHead;
 
     if (lowerHead === "/help" || lowerHead === "help" || ((lowerHead === "/start" || isTelegramStartForm) && !deeplinkWorker)) {
+      record.code = "ROUTE_BOT_HELP";
       await sendDirectText(buildBotHelpText(bot, grants, workersById, inbound.scene));
       return;
     }
@@ -562,6 +571,8 @@ export class GatewayRouter {
         const subName = normalizeCommandToken(sub.head);
         if (!subName || subName === "help") {
           if (targetWorker) {
+            record.code = "ROUTE_WORKER_HELP";
+            record.workerId = targetWorker.id;
             const winningAliases = new Map<string, string[]>();
             for (const r of resolved.routes) {
               if (r.workerId === targetWorker.id && r.kind === "alias" && r.commandName) {
@@ -578,6 +589,8 @@ export class GatewayRouter {
         // uniformly on `/ops <name>` and `/ops <alias>`.
         const declared = findDeclaredCommand(targetWorker?.manifest, subName);
         if (declared && !isCommandAllowedInScene(declared, inbound.scene)) {
+          record.code = "ROUTE_SCENE_BLOCKED";
+          record.outcome = "skipped";
           if (inbound.scene === "c2c") {
             await sendDirectText(`指令 ${matched.trigger} ${subName} 不支持在当前场景使用。`);
           }
@@ -602,6 +615,8 @@ export class GatewayRouter {
       // Pure non-text content: deliver to default/exclusive Worker (`command: null`), silently drop if none.
       targetWorker = resolved.defaultWorkerId ? (workersById.get(resolved.defaultWorkerId) ?? null) : null;
       if (!targetWorker || !targetWorker.enabled || !targetWorker.endpointUrl) {
+        record.code = "ROUTE_NO_WORKER";
+        record.outcome = "skipped";
         return;
       }
       command = null;
@@ -616,6 +631,8 @@ export class GatewayRouter {
           // With exposeAliases=false, declared top-level commands/aliases are only reachable via
           // commandPrefix; never let the default/exclusive fallback resurrect them.
           if (fallbackGrant?.exposeAliases === false && findDeclaredCommand(targetWorker?.manifest, parsedName)) {
+            record.code = "ROUTE_ALIAS_DISABLED";
+            record.outcome = "skipped";
             if (inbound.scene === "c2c") {
               await sendDirectText("未识别的指令。发送 /help 查看当前机器人可用的命令。");
             }
@@ -624,6 +641,8 @@ export class GatewayRouter {
           // Enforce declared command scene constraints when falling back to a default/exclusive worker.
           const declared = findDeclaredCommand(targetWorker?.manifest, parsedName);
           if (declared && !isCommandAllowedInScene(declared, inbound.scene)) {
+            record.code = "ROUTE_SCENE_BLOCKED";
+            record.outcome = "skipped";
             if (inbound.scene === "c2c") {
               await sendDirectText(`指令 /${parsedName} 不支持在当前场景使用。`);
             }
@@ -640,12 +659,20 @@ export class GatewayRouter {
     }
 
     if (!targetWorker || !targetWorker.enabled || !targetWorker.endpointUrl) {
+      record.code = "ROUTE_NO_WORKER";
+      record.outcome = "skipped";
       if (inbound.scene === "c2c") {
         await sendDirectText("未识别的指令。发送 /help 查看当前机器人可用的命令。");
       }
       return;
     }
 
+    record.workerId = targetWorker.id;
+    if (command) record.command = findDeclaredCommand(targetWorker.manifest, command.name)?.name;
+    record.code = deeplinkWorker ? "ROUTE_START_LINK"
+      : matched?.kind === "prefix" ? "ROUTE_PREFIX"
+        : matched ? "ROUTE_ALIAS"
+          : resolved.exclusiveWorkerId === targetWorker.id ? "ROUTE_EXCLUSIVE" : "ROUTE_DEFAULT";
     const now = Date.now();
     const expiresAt = now + REPLY_TOKEN_TTL_MS;
     const sessionId = `${bot.id}:${inbound.scene}:${inbound.conversationId}:${inbound.messageId}`;
@@ -661,6 +688,7 @@ export class GatewayRouter {
       replyToMessageId: inbound.messageId,
       exp: expiresAt,
       maxMessages: inbound.maxReplyMessages,
+      traceId: record.traceId,
       ...(inbound.threadId !== undefined ? { threadId: inbound.threadId } : {}),
     };
 
@@ -726,6 +754,8 @@ export class GatewayRouter {
       if (outcome.action === "reply") {
         for (const msg of outcome.messages) {
           if (!canDeliverReplyNow()) {
+            record.code = "ROUTE_GRANT_CHANGED";
+            record.outcome = "skipped";
             console.warn(`[gateway] skipping reply for bot "${bot.id}" worker "${targetWorker.id}": grant/scene no longer permitted`);
             break;
           }
@@ -734,7 +764,11 @@ export class GatewayRouter {
         return;
       }
       if (outcome.action === "defer" && outcome.pendingNotice) {
-        if (!canDeliverReplyNow()) return;
+        if (!canDeliverReplyNow()) {
+          record.code = "ROUTE_GRANT_CHANGED";
+          record.outcome = "skipped";
+          return;
+        }
         this.deps.replyCoordinator.schedulePendingNotice(
           bot,
           replyPayload,
@@ -743,6 +777,8 @@ export class GatewayRouter {
         );
       }
     } catch (error) {
+      record.outcome = "error";
+      record.code = "ROUTE_DELIVERY_FAILED";
       console.error(`[gateway] dispatch to worker "${targetWorker.id}" failed:`, error);
       // Enqueue onto the session's serial queue: at actual execution time it re-checks whether a real reply
       // already succeeded, is still in flight, or ended with unknown/throttled state (timeout / 5xx / 429 / 202).

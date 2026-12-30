@@ -14,7 +14,7 @@ import {
   type JwksResolver,
 } from "../auth/access.js";
 import type { AdminEventHub, AdminSnapshotEvent } from "../core/admin-events.js";
-import { REQUEST_KINDS, type RequestMonitor } from "../core/request-monitor.js";
+import { REQUEST_KINDS, REQUEST_OUTCOMES, type RequestMonitor } from "../core/request-monitor.js";
 import type { GatewayRouter } from "../core/router.js";
 import { isAllowedWorkerUrl, WorkerClient, WorkerClientError } from "../core/worker-client.js";
 import { constantTimeEqual } from "../crypto/aes.js";
@@ -503,11 +503,25 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
 
   api.get("/requests", (c) => {
     c.header("cache-control", "no-store");
-    return c.json(deps.requestMonitor.snapshot({
-      kind: REQUEST_KINDS.find((value) => value === c.req.query("kind")),
-      requestId: c.req.query("requestId"),
-      errorsOnly: c.req.query("errorsOnly") === "1",
-    }));
+    const { kind, requestId, platform, botId, workerId, outcome, errorsOnly, hours, cursor } = c.req.query();
+    if (requestId && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)) {
+      return c.json({ error: "Invalid request ID" }, 400);
+    }
+    try {
+      return c.json(deps.requestMonitor.snapshot({
+        kind: REQUEST_KINDS.find((value) => value === kind),
+        requestId: requestId?.toLowerCase() || undefined,
+        platform: [...VALID_PLATFORMS].find((value) => value === platform),
+        botId: botId || undefined,
+        workerId: workerId || undefined,
+        outcome: REQUEST_OUTCOMES.find((value) => value === outcome),
+        errorsOnly: errorsOnly === "1",
+        hours: Number(hours),
+        cursor,
+      }));
+    } catch {
+      return c.json({ error: "Request history is temporarily unavailable" }, 503);
+    }
   });
 
   api.get("/events", (c) => {

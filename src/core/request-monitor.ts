@@ -1,35 +1,61 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { PlatformApiError, type DeliveryState } from "../adapters/errors.js";
-import type { Platform } from "../protocol/types.js";
+import { REQUEST_CAPACITY, REQUEST_RETENTION_MS, type RequestHistory } from "../db/request-history.js";
+import type { Platform, Scene } from "../protocol/types.js";
 
-const MAX_RECORDS = 2_000;
-const WINDOW_MS = 15 * 60_000;
-const PAGE_SIZE = 100;
+const MAX_PENDING_WRITES = 2_000;
+const DEFAULT_WINDOW_MS = 24 * 60 * 60_000;
+const FLUSH_MS = 250;
 
-export const REQUEST_KINDS = ["incoming", "worker", "platform"] as const;
+export const REQUEST_KINDS = ["incoming", "routing", "worker", "platform"] as const;
 export type RequestKind = typeof REQUEST_KINDS[number];
+export const REQUEST_OUTCOMES = ["running", "ok", "error", "skipped", "fallback", "partial", "interrupted"] as const;
+export type RequestOutcome = typeof REQUEST_OUTCOMES[number];
 
 interface RequestTarget {
   botId?: string;
   workerId?: string;
   platform?: Platform;
+  scene?: Scene;
 }
 
 interface RequestDescription extends RequestTarget {
   kind: RequestKind;
   operation: string;
+  messageCount?: number;
+  attachmentCount?: number;
 }
 
 export interface RequestRecord extends RequestDescription {
   id: string;
   requestId: string;
+  traceId: string;
+  parentId?: string;
   startedAt: number;
   durationMs: number | null;
   httpStatus: number | null;
-  outcome: "running" | "ok" | "error" | "fallback" | "partial";
+  outcome: RequestOutcome;
+  code?: string;
+  command?: string;
   platformCode?: number;
   deliveryState?: DeliveryState;
+  retryable?: boolean;
+  retryAfterSeconds?: number;
+  mediaBytes?: number;
+  mediaType?: string;
+}
+
+export interface RequestFilter {
+  kind?: RequestKind;
+  requestId?: string;
+  platform?: Platform;
+  botId?: string;
+  workerId?: string;
+  outcome?: RequestOutcome;
+  errorsOnly?: boolean;
+  hours?: number;
+  cursor?: string;
 }
 
 export interface RequestMonitorSnapshot {
@@ -40,81 +66,114 @@ export interface RequestMonitorSnapshot {
   p95Ms: number | null;
   windowMs: number;
   capacity: number;
+  retentionMs: number;
+  traceId: string | null;
+  nextCursor: string | null;
+  writePending: number;
+  droppedUpdates: number;
 }
 
 export class RequestMonitor {
   private readonly currentRequest = new AsyncLocalStorage<RequestRecord>();
-  private readonly records = new Array<RequestRecord | undefined>(MAX_RECORDS);
-  private nextIndex = 0;
+  private readonly pending = new Map<string, RequestRecord>();
+  private flushTimer?: ReturnType<typeof setTimeout>;
+  private droppedUpdates = 0;
+  private writeFailed = false;
 
-  tag(target: RequestTarget): void {
+  constructor(private readonly history: RequestHistory) {}
+
+  tag(target: Partial<Pick<RequestRecord, keyof RequestTarget | "traceId" | "code" | "outcome" |
+    "messageCount" | "attachmentCount" | "mediaBytes" | "mediaType">>): void {
     const request = this.currentRequest.getStore();
-    if (request) Object.assign(request, target);
+    if (!request) return;
+    Object.assign(request, target);
+    this.enqueue(request);
   }
 
   observe<T>(description: RequestDescription, action: (record: RequestRecord) => Promise<T>): Promise<T> {
-    const incoming = description.kind === "incoming";
-    const parent = incoming ? undefined : this.currentRequest.getStore();
+    const parent = description.kind === "incoming" ? undefined : this.currentRequest.getStore();
     const id = randomUUID();
     const record: RequestRecord = {
       botId: parent?.botId,
       workerId: parent?.workerId,
       platform: parent?.platform,
+      scene: parent?.scene,
       ...description,
       id,
       requestId: parent?.requestId ?? id,
+      traceId: parent?.traceId ?? id,
+      parentId: parent?.id,
       startedAt: Date.now(),
       durationMs: null,
       httpStatus: null,
       outcome: "running",
     };
-    this.records[this.nextIndex] = record;
-    this.nextIndex = (this.nextIndex + 1) % MAX_RECORDS;
+    this.enqueue(record);
     const started = performance.now();
 
-    const run = async () => {
+    return this.currentRequest.run(record, async () => {
       try {
         const result = await action(record);
         if (record.outcome === "running") record.outcome = (record.httpStatus ?? 0) >= 400 ? "error" : "ok";
+        if (record.outcome === "error") record.code ??= "HTTP_ERROR";
         return result;
       } catch (error) {
         record.outcome = "error";
         if (error instanceof PlatformApiError) {
           record.httpStatus = error.status ?? null;
           record.deliveryState = error.deliveryState;
-          if (typeof error.platformCode === "number") record.platformCode = error.platformCode;
+          record.retryable = error.retryable;
+          if (typeof error.retryAfterSeconds === "number" && Number.isFinite(error.retryAfterSeconds)) {
+            record.retryAfterSeconds = error.retryAfterSeconds;
+          }
+          if (typeof error.platformCode === "number" && Number.isFinite(error.platformCode)) {
+            record.platformCode = error.platformCode;
+          }
+          record.code ??= error.code;
         }
+        record.code ??= error instanceof Error && error.name === "TimeoutError" ? "TIMEOUT" : "REQUEST_FAILED";
         throw error;
       } finally {
         record.durationMs = Math.round((performance.now() - started) * 10) / 10;
+        this.enqueue(record);
       }
-    };
-    return incoming ? this.currentRequest.run(record, run) : run();
+    });
   }
 
-  snapshot(filter: { kind?: RequestKind; requestId?: string; errorsOnly?: boolean } = {}): RequestMonitorSnapshot {
-    const cutoff = Date.now() - WINDOW_MS;
-    const records: RequestRecord[] = [];
-    const durations: number[] = [];
-    let count = 0;
-    let errors = 0;
-    let inProgress = 0;
-    for (let i = 1; i <= MAX_RECORDS; i++) {
-      const record = this.records[(this.nextIndex - i + MAX_RECORDS) % MAX_RECORDS];
-      if (!record || record.startedAt < cutoff) continue;
-      if (filter.kind && record.kind !== filter.kind) continue;
-      if (filter.requestId && record.requestId !== filter.requestId) continue;
-      if (filter.errorsOnly && record.outcome !== "error") continue;
-      count++;
-      if (record.outcome === "error") errors++;
-      if (record.durationMs === null) inProgress++;
-      else durations.push(record.durationMs);
-      if (records.length < PAGE_SIZE) records.push(record);
+  private enqueue(record: RequestRecord): void {
+    if (this.pending.has(record.id) || this.pending.size < MAX_PENDING_WRITES) {
+      this.pending.set(record.id, record);
+    } else {
+      this.droppedUpdates++;
     }
-    durations.sort((a, b) => a - b);
+    this.flushTimer ??= setTimeout(() => this.flush(), FLUSH_MS).unref();
+  }
+
+  flush(): void {
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    if (this.pending.size === 0) return;
+    try {
+      this.history.write(this.pending.values());
+      this.pending.clear();
+      this.writeFailed = false;
+    } catch {
+      if (!this.writeFailed) console.error("[gateway] request history write failed");
+      this.writeFailed = true;
+    }
+  }
+
+  snapshot(filter: RequestFilter = {}): RequestMonitorSnapshot {
+    this.flush();
+    const hours = filter.hours;
+    const windowMs = filter.requestId ? REQUEST_RETENTION_MS
+      : hours !== undefined && Number.isFinite(hours) && hours > 0
+        ? Math.min(REQUEST_RETENTION_MS, hours * 60 * 60_000)
+        : DEFAULT_WINDOW_MS;
     return {
-      records, count, errors, inProgress, windowMs: WINDOW_MS, capacity: MAX_RECORDS,
-      p95Ms: durations[Math.ceil(durations.length * 0.95) - 1] ?? null,
+      ...this.history.read(filter, windowMs),
+      windowMs, capacity: REQUEST_CAPACITY, retentionMs: REQUEST_RETENTION_MS,
+      writePending: this.pending.size, droppedUpdates: this.droppedUpdates,
     };
   }
 }

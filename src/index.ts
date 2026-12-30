@@ -3,7 +3,7 @@ import { createGatewayApp } from "./app.js";
 import { loadConfig } from "./config.js";
 
 const config = loadConfig();
-const { app, db, beginDrain, drainAndDispose } = createGatewayApp({ config });
+const { app, db, requestMonitor, beginDrain, drainAndDispose } = createGatewayApp({ config });
 
 const server = serve({
   fetch: app.fetch,
@@ -33,6 +33,7 @@ function shutdown() {
     finalized = true;
     if (idleSweepTimer !== null) clearInterval(idleSweepTimer);
     if (forceTimer !== null) clearTimeout(forceTimer);
+    requestMonitor.flush();
     db.close();
     process.exit(0);
   };

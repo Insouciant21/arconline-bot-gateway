@@ -183,6 +183,7 @@ export interface ReplyTokenPayload {
   replyToMessageId: string;
   exp: number;
   maxMessages: number;
+  traceId?: string;
   /** Forum topic ID for replies targeting a specific Telegram forum topic. */
   threadId?: number;
 }

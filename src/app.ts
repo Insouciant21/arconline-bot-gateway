@@ -13,6 +13,7 @@ import { GatewayRouter } from "./core/router.js";
 import { WorkerClient } from "./core/worker-client.js";
 import { openDatabase } from "./db/client.js";
 import { GatewayRepository } from "./db/repositories.js";
+import { RequestHistory } from "./db/request-history.js";
 import { MediaStore } from "./media/store.js";
 import { ReplyTokenSigner } from "./protocol/signing.js";
 import { QqApiClient } from "./qq/client.js";
@@ -57,7 +58,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
 
   const tokenManager = new QqTokenManager(options.fetchImpl);
   const qqClient = new QqApiClient(tokenManager, options.fetchImpl);
-  const requestMonitor = new RequestMonitor();
+  const requestMonitor = new RequestMonitor(new RequestHistory(db));
   const adapters = new AdapterRegistry(requestMonitor);
   adapters.register(new QqAdapter(qqClient));
   adapters.register(new TelegramAdapter(options.fetchImpl));
@@ -74,6 +75,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     repo,
     adapters,
     mediaStore,
+    requestMonitor,
     workerClient,
     replyCoordinator,
     replySigner,
@@ -88,6 +90,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     await requestMonitor.observe({ kind: "incoming", operation }, async (record) => {
       await next();
       record.httpStatus = c.res.status;
+      if (record.httpStatus >= 500) record.code ??= "GATEWAY_INTERNAL_ERROR";
       c.header("x-request-id", record.requestId);
     });
   });
@@ -128,6 +131,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
   app.get("/health", (c) => c.json({ ok: true, timestamp: new Date().toISOString() }));
   app.use("/webhooks/*", async (c, next) => {
     if (shuttingDown) {
+      requestMonitor.tag({ code: "GATEWAY_DRAINING" });
       c.header("retry-after", "10");
       return c.json({ error: "Gateway is shutting down, please retry shortly" }, 503);
     }
@@ -145,7 +149,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     isShuttingDown: () => shuttingDown,
     nowSeconds: options.nowSeconds,
   }));
-  app.route("/", createMediaRoutes({ mediaStore }));
+  app.route("/", createMediaRoutes({ mediaStore, requestMonitor }));
   app.route("/", createV1Routes({
     repo,
     adapters,
@@ -175,6 +179,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
     adminEvents.dispose();
     replyCoordinator.dispose();
     mediaStore.dispose();
+    requestMonitor.flush();
   };
 
   /**
@@ -192,5 +197,6 @@ export function createGatewayApp(options: GatewayAppOptions) {
     dispose();
   };
 
-  return { app, db, repo, adminEvents, mediaStore, adapters, replyCoordinator, replySigner, gatewayRouter, dispose, beginDrain, drainAndDispose };
+  return { app, db, repo, adminEvents, mediaStore, adapters, replyCoordinator, replySigner, gatewayRouter,
+    requestMonitor, dispose, beginDrain, drainAndDispose };
 }

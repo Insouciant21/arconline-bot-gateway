@@ -67,14 +67,9 @@ export class PlatformApiError extends Error {
   } {
     // `code` reflects whether delivery can be confirmed: `DELIVERY_RETRYABLE` is reserved for
     // errors where the platform definitively did NOT accept the message (`rejected` + `retryable`).
-    const code = this.deliveryState === "unknown"
-      ? "DELIVERY_UNKNOWN"
-      : this.retryable
-        ? "DELIVERY_RETRYABLE"
-        : "DELIVERY_REJECTED";
     return {
       ok: false,
-      code,
+      code: this.code,
       error: this.message,
       platform: this.platform,
       retryable: this.retryable,
@@ -84,6 +79,11 @@ export class PlatformApiError extends Error {
       ...(this.migrateToChatId !== undefined ? { migrateToChatId: this.migrateToChatId } : {}),
       ...(this.traceId ? { traceId: this.traceId } : {}),
     };
+  }
+
+  get code(): "DELIVERY_UNKNOWN" | "DELIVERY_RETRYABLE" | "DELIVERY_REJECTED" {
+    return this.deliveryState === "unknown" ? "DELIVERY_UNKNOWN"
+      : this.retryable ? "DELIVERY_RETRYABLE" : "DELIVERY_REJECTED";
   }
 
   get httpStatus(): 422 | 502 | 503 {

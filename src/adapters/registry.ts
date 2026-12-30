@@ -1,5 +1,5 @@
 import type { RequestMonitor } from "../core/request-monitor.js";
-import type { Platform } from "../protocol/types.js";
+import { replyMessageCount, type Platform } from "../protocol/types.js";
 import type { ChannelAdapter } from "./types.js";
 
 export class AdapterRegistry {
@@ -20,12 +20,16 @@ export class AdapterRegistry {
   }
 
   sendMessage(...args: Parameters<ChannelAdapter["sendMessage"]>) {
-    const [bot, , message, { workerId }] = args;
+    const [bot, target, message, { workerId }] = args;
     return this.requestMonitor.observe({
       kind: "platform",
       operation: `sendMessage (${message.type === "media" ? message.mediaType : message.type})`,
       botId: bot.id,
       platform: bot.platform,
+      scene: target.scene,
+      messageCount: replyMessageCount(message),
+      ...(message.type === "mediaGroup" ? { attachmentCount: message.media.length }
+        : message.type === "media" ? { attachmentCount: 1 } : {}),
       ...(workerId ? { workerId } : {}),
     }, async (record) => {
       const result = await this.get(bot.platform).sendMessage(...args);
