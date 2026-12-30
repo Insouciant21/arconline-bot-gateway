@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createGatewayApp } from "../src/app.js";
 import type { GatewayConfig } from "../src/config.js";
+import { QqApiClient } from "../src/qq/client.js";
+import { QqTokenManager } from "../src/qq/token.js";
 
 const ADMIN_AUTH = { authorization: "Bearer test-admin-secret", "content-type": "application/json" };
 
@@ -25,8 +30,79 @@ function testConfig(): GatewayConfig {
 
 const MD5_10M_BYTES = 10_002_432;
 
+async function consumeCosPut(init?: RequestInit): Promise<Uint8Array> {
+  const bytes = new Uint8Array(await new Response(init?.body).arrayBuffer());
+  expect(new Headers(init?.headers).get("content-length")).toBe(String(bytes.byteLength));
+  return bytes;
+}
+
+it("cancels an unbounded download when it crosses the byte limit", async () => {
+  const cancel = vi.fn();
+  const fetchImpl = async () => new Response(new ReadableStream({
+    pull(controller) { controller.enqueue(Uint8Array.of(1, 2, 3)); },
+    cancel,
+  }));
+  const client = new QqApiClient(new QqTokenManager(fetchImpl), fetchImpl);
+  await expect(client.downloadMediaFile("https://cdn.example.com/large.zip", 4)).rejects.toMatchObject({
+    retryable: false,
+    deliveryState: "rejected",
+  });
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+it("limits active external transfers across bots and closes staged files after prepare errors", async () => {
+  const finishPrepare = Promise.withResolvers<void>();
+  const downloads: string[] = [];
+  let prepares = 0;
+  const fetchImpl = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.startsWith("https://cdn.example.com/")) {
+      downloads.push(url);
+      return new Response(Uint8Array.of(1, 2, 3));
+    }
+    if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
+    if (url.endsWith("/upload_prepare")) {
+      prepares++;
+      await finishPrepare.promise;
+      return Response.json({});
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  }) as typeof fetch;
+  const stage = vi.spyOn(QqApiClient.prototype, "downloadMediaFile");
+  const h = createGatewayApp({ config: testConfig(), fetchImpl });
+  const { apiToken } = h.repo.createWorker({ id: "w", name: "Worker" });
+  const requests = ["qq1", "qq2", "qq3"].map((id) => {
+    h.repo.upsertBot({ id, platform: "qq", credentials: { appId: id, clientSecret: "fixture" } });
+    h.repo.upsertGrant({ botId: id, workerId: "w", allowProactive: true, proactiveScenes: ["c2c"] });
+    return h.app.request(`http://localhost/v1/bots/${id}/messages`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        scene: "c2c", targetId: "u1",
+        message: { type: "media", mediaType: "file", media: { url: `https://cdn.example.com/${id}.zip` } },
+      }),
+    });
+  });
+  try {
+    await vi.waitFor(() => expect(prepares).toBe(2));
+    expect(downloads).toHaveLength(2);
+    finishPrepare.resolve();
+    const responses = await Promise.all(requests);
+    expect(responses.map(({ status }) => status)).toEqual([503, 503, 503]);
+    expect(downloads).toHaveLength(3);
+    const files = await Promise.all(stage.mock.results.map(({ value }) => value));
+    expect(files.map(({ file }) => file.fd)).toEqual([-1, -1, -1]);
+  } finally {
+    finishPrepare.resolve();
+    await Promise.allSettled(requests);
+    stage.mockRestore();
+    h.dispose();
+    h.db.close();
+  }
+});
+
 describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_finish -> merge)", () => {
-  it("uploads a 13MB ZIP (mediaId) via chunked upload to group with exact slices, hashes, and no URL pull", async () => {
+  it("uploads a 13 MiB disk-cached ZIP with exact slices and hashes after cache eviction", async () => {
     const prepareBodies: Array<{ path: string; body: Record<string, unknown> }> = [];
     const finishBodies: Array<{ path: string; body: Record<string, unknown> }> = [];
     const putCalls: Array<{ url: string; body: Uint8Array; headers: Headers }> = [];
@@ -40,7 +116,7 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
         expect(init?.method).toBe("PUT");
         const headers = new Headers(init?.headers);
         expect(headers.get("authorization")).toBeNull(); // Must NOT forward QQ access token to COS!
-        putCalls.push({ url, body: init?.body as Uint8Array, headers });
+        putCalls.push({ url, body: await consumeCosPut(init), headers });
         // Make first PUT of part 1 fail once with 503 to verify retry works
         const partNumber = new URL(url).searchParams.get("partNumber");
         if (partNumber === "2" && putCalls.filter((c) => c.url === url).length === 1) {
@@ -53,6 +129,8 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
         const path = new URL(url).pathname;
         if (path.endsWith("/upload_prepare")) {
           prepareBodies.push({ path, body });
+          h.mediaStore.pruneExpired(Infinity);
+          expect(await readdir(mediaDir)).toEqual([]);
           return Response.json({
             upload_id: "UPLOAD_ZIP_1",
             block_size: String(5 * 1024 * 1024),
@@ -82,7 +160,8 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       throw new Error(`Unexpected fetch: ${url} `);
     }) as typeof fetch;
 
-    const h = createGatewayApp({ config: testConfig(), fetchImpl });
+    const mediaDir = await mkdtemp(join(tmpdir(), "gateway-qq-cache-test-"));
+    const h = createGatewayApp({ config: { ...testConfig(), mediaDir }, fetchImpl });
     try {
       await h.app.request("http://localhost/admin/bots", {
         method: "POST",
@@ -192,6 +271,7 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
     } finally {
       h.dispose();
       h.db.close();
+      await rm(mediaDir, { recursive: true, force: true });
     }
   });
 
@@ -204,7 +284,7 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
       const url = String(input);
       if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
       if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
-        puts.push((init?.body as Uint8Array).byteLength);
+        puts.push((await consumeCosPut(init)).byteLength);
         return new Response("", { status: 200 });
       }
       if (url === "https://cdn.example.com/big.mp4") {
@@ -284,7 +364,10 @@ describe("QQ chunked media upload (upload_prepare -> COS PUT -> upload_part_fini
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
-      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) return new Response("", { status: 200 });
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
+        await consumeCosPut(init);
+        return new Response("", { status: 200 });
+      }
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       if (url.endsWith("/upload_prepare")) {
         return Response.json({
@@ -669,7 +752,7 @@ describe("PR #29 non-blocking review polish", () => {
         });
       }
       if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
-        putTotalBytes += (init?.body as Uint8Array).byteLength;
+        putTotalBytes += (await consumeCosPut(init)).byteLength;
         return new Response("", { status: 200 });
       }
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -722,7 +805,10 @@ describe("PR #29 non-blocking review polish", () => {
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
-      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) return new Response("", { status: 200 });
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
+        await consumeCosPut(init);
+        return new Response("", { status: 200 });
+      }
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       if (url.endsWith("/files")) {
         if (body.url) return Response.json({ err_code: 40093007, message: "富媒体文件下载失败" }, { status: 400 });
@@ -783,7 +869,7 @@ describe("PR #29 non-blocking review polish", () => {
       const url = String(input);
       if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
       if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
-        putSizes.push((init?.body as Uint8Array).byteLength);
+        putSizes.push((await consumeCosPut(init)).byteLength);
         return new Response("", { status: 200 });
       }
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
@@ -900,7 +986,10 @@ describe("PR #29 non-blocking review polish", () => {
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("getAppAccessToken")) return Response.json({ access_token: "tok", expires_in: 7200 });
-      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) return new Response("", { status: 200 });
+      if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
+        await consumeCosPut(init);
+        return new Response("", { status: 200 });
+      }
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       if (url.endsWith("/upload_prepare")) {
         return Response.json({

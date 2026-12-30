@@ -68,7 +68,8 @@ describe("Outbound extraBody pass-through and expanded media types", () => {
           return new Response(new Uint8Array([1, 2, 3, 4, 5]), { headers: { "content-type": "audio/silk" } });
         }
         if (url.startsWith("https://cos.accelerate.myqcloud.com/")) {
-          presignedPuts.push({ url, bytes: (init?.body as Uint8Array)?.byteLength ?? 0 });
+          const body = await new Response(init?.body).arrayBuffer();
+          presignedPuts.push({ url, bytes: body.byteLength });
           return new Response("", { status: 200 });
         }
         if (url.endsWith("/upload_prepare")) {
