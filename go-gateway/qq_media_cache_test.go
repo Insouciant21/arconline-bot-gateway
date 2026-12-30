@@ -5,10 +5,12 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -84,7 +86,7 @@ func setupQQCacheGateway(t *testing.T, mock *qqCacheMock) (*gateway, botRecord, 
 		t.Fatal(err)
 	}
 	t.Cleanup(store.close)
-	g := newGatewayService(repo, store, mockQQClient(t, srv.URL))
+	g := newGatewayService(repo, store, qqCacheMockClient(t, srv.URL))
 	now := time.Now().UTC().Format(apiTimeLayout)
 	enc := g.repo.encrypt([]byte(`{"appId":"app-cache-1","clientSecret":"secret-1"}`))
 	if _, err := g.repo.db.Exec(`INSERT INTO bots(id, platform, label, credentials_enc, enabled, created_at, updated_at)
@@ -329,3 +331,32 @@ func TestPreuploadFailureStillDeliversViaNormalSend(t *testing.T) {
 		t.Fatalf("expected exactly 1 message sent, got %d", mock.msgCalls.Load())
 	}
 }
+
+func qqCacheMockClient(t *testing.T, rawURL string) *qqClient {
+	t.Helper()
+	mock, err := url.Parse(rawURL)
+	if err != nil || mock.Scheme != "http" || mock.Hostname() != "127.0.0.1" {
+		t.Fatal("expected local HTTP mock origin")
+	}
+	q := newQQClient()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	t.Cleanup(transport.CloseIdleConnections)
+	rewrite := func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Hostname() {
+		case "api.bot.qq.com", "bots.qq.com", "cos.example.com":
+			cloned := r.Clone(r.Context())
+			cloned.URL.Scheme, cloned.URL.Host, cloned.Host = mock.Scheme, mock.Host, mock.Host
+			return transport.RoundTrip(cloned)
+		default:
+			return nil, errors.New("unexpected mock request host")
+		}
+	}
+	q.api.Transport = roundTripperCacheFunc(rewrite)
+	q.public.Transport = roundTripperCacheFunc(rewrite)
+	return q
+}
+
+type roundTripperCacheFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperCacheFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
