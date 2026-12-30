@@ -58,6 +58,15 @@ CREATE TABLE IF NOT EXISTS worker_alert_grants (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS worker_alert_bind_codes (
+  bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  credentials_hash TEXT NOT NULL,
+  scene TEXT NOT NULL CHECK (scene IN ('c2c', 'group')),
+  target_id TEXT,
+  expires_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS callback_routes (
   token TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
