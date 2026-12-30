@@ -1516,6 +1516,33 @@ samp,
 }
 
 /* Route Preview Drawer / Dialog List */
+.gw-route-preview {
+  overflow-wrap: anywhere;
+}
+
+.gw-route-preview .gw-status-pill {
+  max-width: 100%;
+  white-space: normal;
+}
+
+.gw-route-preview .gw-status-pill > m3e-icon {
+  flex-shrink: 0;
+}
+
+.gw-route-preview m3e-callout [slot="label"] {
+  white-space: normal;
+}
+
+.gw-route-preview-actions {
+  width: 100%;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gw-route-preview-actions > :last-child {
+  margin-inline-start: auto;
+}
+
 .gw-route-list {
   display: flex;
   flex-direction: column;
