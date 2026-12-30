@@ -315,6 +315,7 @@ export const GrantsView = React.memo(function GrantsView({
                       ) : (
                         <M3eChip>禁止主动推送</M3eChip>
                       )}
+                      {grant.allowManage ? <M3eChip variant="elevated">允许平台管理</M3eChip> : null}
                     </M3eChipSet>
                   </div>
                 </div>

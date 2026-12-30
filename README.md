@@ -32,8 +32,8 @@
 1. **Bots（平台入口）**
    - 对应各个聊天平台的机器人账号，凭据使用 `MASTER_KEY` 以 AES-256-GCM 加密存库。
    - 统一 Webhook 入口为 `POST /webhooks/:platform/:botId`：
-     - **QQ Official Bot（`qq`）**：Ed25519 验签、`op=13` 校验挑战、24h 幂等去重、AccessToken 缓存与 401 自动重试；支持私聊（`C2C_MESSAGE_CREATE`）和群聊 `@Bot`（`GROUP_AT_MESSAGE_CREATE`）；支持原生 Markdown、建议回复 `suggestPrompts`、互动召回 `isWakeup`、`extraBody` 透传、`event.raw` 透传；媒体支持 `image`/`video`/`voice`/`file` 及官方**分片上传**（大文件/ZIP 直传腾讯云 COS 预签名 URL，小图优先签名 URL 拉取/小体积 `file_data`，超软限自动降级文件卡片），上传失败可降级 `fallbackText`。
-     - **Telegram Bot（`telegram`）**：恒定时间校验 `X-Telegram-Bot-Api-Secret-Token`，支持私聊（`private`）与群聊（`group` / `supergroup`），自动识别并过滤发往其他 `@BotUsername` 的指令。支持 `multipart` `sendPhoto` / `sendDocument`，也支持用 `mediaGroup` 将 2～10 张图片发成一个原生相册。管理台支持一键调用 `setWebhook` 与 `setMyCommands`。
+     - **QQ Official Bot（`qq`）** 支持 Webhook 和 WebSocket、单聊与全量群聊事件、频道与频道私信。可发 Markdown 和图文卡片、显示输入状态、流式回复、处理按钮点击、管理图片素材及群成员。媒体支持官方分片上传。
+     - **Telegram Bot（`telegram`）** 支持私聊、群聊、频道帖、消息编辑和按钮回调。可下载入站附件、用 `fileId` 重发，以及发送照片、视频、文档或音频组。管理台可同步 Webhook 与命令菜单。
 2. **Workers（能力提供方）**
    - 任意 HTTP 服务或仅主动推送的客户端，网关不限制运行环境。
    - 每个 Worker 拥有独立的两把凭据：
@@ -47,11 +47,12 @@
        - `commands`（推荐）：按前缀和别名路由；
        - `default`：参与指令路由，同时作为当前场景未命中任何指令时的兜底 Worker；
        - `exclusive`：独占当前场景（同场景中优先级最高的 `exclusive` 生效，其余 Worker 在该场景被完全屏蔽）；
-       - `disabled`：禁止入站，仅允许出站主动推送。
+       - `disabled` 禁用入站，已授权的主动推送和平台动作仍可用。
      - **`commandPrefix`**：可选前缀覆盖（如 `/demo`、`/ops`）；留空时沿用 Worker Manifest 声明的 `namespace`。
      - **`exposeAliases`**：是否同时暴露 Worker 声明的顶层命令别名（如 `/status`）；设为 `false` 可强制只走前缀（如 `/ops status`），彻底避免多 Worker 命令撞名。
-     - **`allowedScenes`**：入站允许场景（`c2c` / `group`），与 Worker Manifest 命令级 `scenes` 取交集生效（包括前缀调用和兜底调用）。
+     - **`allowedScenes`** 设定允许入站和管理的场景，与 Worker Manifest 命令级 `scenes` 取交集。场景包括 `c2c`、`group`、`channel` 和 QQ 专用的 `channelDm`。
      - **`allowProactive` & `proactiveScenes`**：是否允许该 Worker 借此 Bot 主动推送消息及允许推送的场景。
+     - **`allowManage`** 对应管理台的「允许平台管理」，默认关闭。开启后 Worker 可在授权场景撤回、编辑或管理会话，并可管理 QQ Bot 的 Markdown 素材。
      - **`priority`**：整数 `0–10000`（越小越优先，默认 `100`），用于同场景命令冲突或默认/独占仲裁。
    - 网关会自动根据当前 Bot 与场景下**实际生效的胜出路由**动态拼接 `/help`（和 `/start`）菜单，并在管理台的「指令表」中按场景预览与提示冲突。
 
@@ -97,6 +98,8 @@ docker compose up -d --build
 | `ACCESS_AUD` | Access 模式必填 | 空 | Access 应用 AUD Tag（多个用英文逗号分隔） |
 | `ACCESS_ALLOWED_EMAILS` | 否 | 空 | 可选邮箱白名单（逗号分隔）；留空表示不额外过滤（仍由 Access 策略把关），填了非空值则必须全为合法邮箱 |
 | `MEDIA_SIGNING_KEY` | 否 | 同 `MASTER_KEY` | 用于签发 `replyToken` 与 `/media/:token` 的独立 HMAC 密钥 |
+| `MARKDOWN_IMAGE_HOST_URL` | 否 | `https://media.moeblue.top` | Markdown 公网图片上传服务的 HTTPS origin |
+| `MARKDOWN_IMAGE_HOST_TOKEN` | 否 | 空 | 启用图床上传，使用具有 `uploads:delegate` 或 `assets:upload` 权限的 API Token |
 | `PORT` / `HOST` | 否 | `8787` / `0.0.0.0` | 服务监听端口与地址 |
 | `GATEWAY_HTTP_PORT` | 否 | `8787` | `compose.yaml` 映射到的宿主机 `127.0.0.1` 端口 |
 | `DB_PATH` | 否 | `./data/gateway.db` | SQLite 数据库文件路径（测试可传 `:memory:`） |
@@ -161,8 +164,9 @@ bot.example.com {
 3. 在 QQ 开放平台：
    - 将服务器出口 IP 加入 **IP 白名单**；
    - 填写上述 Webhook 回调地址（保存时平台会发送 `op=13` 挑战，网关自动完成 Ed25519 签名验证）；
-   - 订阅 `C2C_MESSAGE_CREATE`（私聊）以及按需订阅 `GROUP_AT_MESSAGE_CREATE`（群聊 `@Bot`）。
-4. 在「可见性策略」中为该 Bot 授权对应 Worker 即可使用。
+   - 订阅 `C2C_MESSAGE_CREATE`（私聊），并按需订阅 `GROUP_AT_MESSAGE_CREATE`（群聊 `@Bot`）、`GROUP_MESSAGE_CREATE`（全量群消息）、`INTERACTION_CREATE`（按钮点击）及会话事件。全量群消息需要平台授权。
+4. 使用 QQ 频道时，可在 Bot 设置中启用 WebSocket。默认 Intents 为 `1073741824`，接收公域频道 `@Bot` 消息。私信与其他订阅按 QQ 平台授权填写 Intents。
+5. 在「可见性策略」中为 Worker 授权所需场景。群主或管理员是机器人开发者时，可在 Bot 设置中填入该群 OpenID，启用每条消息 50 次回复额度。群管理和频道操作还受 QQ 侧权限限制。
 
 ### Telegram Bot
 
@@ -175,7 +179,7 @@ bot.example.com {
    - 在 `@BotFather` 用 `/setprivacy` 设为 `Disable`，或把机器人设为群管理员；
    - 修改 Privacy Mode 后，若群里仍收不到普通消息，请将机器人**移出群后重新拉入群**（Telegram 客户端会缓存群权限）。
 4. 在「可见性策略」中配置好该 Bot 可见的 Workers。
-5. 点击该 Bot 行的 **「同步 TG」**（或调用 `POST /admin/bots/:id/sync`），网关会自动向 Telegram 注册 Webhook（`https://<你的域名>/webhooks/telegram/<botId>` + `secret_token`），按私聊/群聊各自可见的指令分别写入 `/` 菜单，并在返回结果中报告 Privacy Mode 状态。每次增删授权或 Worker 指令变更后可再次点击同步。
+5. 点击该 Bot 行的 **「同步 TG」**（或调用 `POST /admin/bots/:id/sync`）。网关会注册 Webhook 并更新命令菜单。已有 Bot 升级后也需同步一次，Telegram 才会按新的订阅投递编辑、频道帖和按钮回调。频道发帖和管理需要对应的 Bot 权限。
 
 ---
 
@@ -189,6 +193,8 @@ bot.example.com {
 | `GET / HEAD /media/:token` | HMAC 短期签名 Token | 供平台拉取 `/v1/media` 暂存的媒体文件 |
 | `GET /v1/bots` | `Bearer <workerApiToken>` | 查询当前 Worker 可见的 Bot 与推送权限 |
 | `POST /v1/media` | `Bearer <workerApiToken>` | 流式上传短期媒体二进制，换取 `mediaId` |
+| `POST /v1/media/inbound` | `Bearer <workerApiToken>` + `replyToken` | 下载签名事件中的 Telegram 附件 |
 | `POST /v1/replies` | `Bearer <workerApiToken>` + `replyToken` | 异步回调被动回复（支持 `Idempotency-Key`） |
 | `POST /v1/bots/:botId/messages` | `Bearer <workerApiToken>` + Grant 校验 | 向授权 Bot 主动推送消息（支持 `Idempotency-Key`） |
+| `POST /v1/bots/:botId/actions` | `Bearer <workerApiToken>` + `allowManage` | 消息、会话与 Markdown 素材管理 |
 | `GET /admin` & `/admin/*` | Cloudflare Access JWT 或 `ADMIN_SECRET` | 管理控制台页面与管理 API |

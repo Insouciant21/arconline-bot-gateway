@@ -62,6 +62,10 @@ export class ReplyTokenSigner {
         typeof parsed.conversationId !== "string" || !parsed.conversationId ||
         typeof parsed.senderId !== "string" || !parsed.senderId ||
         typeof parsed.replyToMessageId !== "string" || !parsed.replyToMessageId ||
+        (parsed.platformEventId !== undefined && (typeof parsed.platformEventId !== "string" || !parsed.platformEventId)) ||
+        (parsed.privateReplyUserId !== undefined && (typeof parsed.privateReplyUserId !== "string" || !parsed.privateReplyUserId)) ||
+        (parsed.fileIds !== undefined && (!Array.isArray(parsed.fileIds) || parsed.fileIds.some((id) => typeof id !== "string" || !id))) ||
+        (parsed.canReply !== undefined && parsed.canReply !== false) ||
         typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp) || parsed.exp <= now ||
         typeof parsed.maxMessages !== "number" || !Number.isSafeInteger(parsed.maxMessages) || parsed.maxMessages < 1 ||
         (parsed.threadId !== undefined && (typeof parsed.threadId !== "number" || !Number.isSafeInteger(parsed.threadId) || parsed.threadId <= 0)) ||

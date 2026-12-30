@@ -20,6 +20,7 @@ import {
   MODE_LABELS,
   notify,
   SCENE_LABELS,
+  scenesForPlatform,
   type BotItem,
   type GrantItem,
   type InboundMode,
@@ -100,6 +101,9 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
   const [botEnabled, setBotEnabled] = React.useState(editingBot?.enabled ?? true);
   const [qqAppId, setQqAppId] = React.useState(editingBot?.meta.appId ?? "");
   const [qqSecret, setQqSecret] = React.useState("");
+  const [qqExtendedGroups, setQqExtendedGroups] = React.useState(editingBot?.meta.extendedReplyGroups?.join(", ") ?? "");
+  const [qqWebSocket, setQqWebSocket] = React.useState(editingBot?.meta.useWebSocket ?? false);
+  const [qqWebSocketIntents, setQqWebSocketIntents] = React.useState(editingBot?.meta.webSocketIntents ?? 2 ** 30);
   const [tgToken, setTgToken] = React.useState("");
   const [tgSecret, setTgSecret] = React.useState("");
   const [tgUsername, setTgUsername] = React.useState(editingBot?.meta.botUsername ?? "");
@@ -117,6 +121,9 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
           ? {
               ...(qqAppId.trim() ? { appId: qqAppId.trim() } : {}),
               ...(qqSecret.trim() ? { clientSecret: qqSecret.trim() } : {}),
+              extendedReplyGroups: qqExtendedGroups.split(/[\s,，]+/).filter(Boolean),
+              useWebSocket: qqWebSocket,
+              ...(qqWebSocket ? { webSocketIntents: qqWebSocketIntents } : {}),
             }
           : {
               ...(tgToken.trim() ? { botToken: tgToken.trim() } : {}),
@@ -223,6 +230,20 @@ export function BotEditorDialog({ editingBot, onClose, onSaved }: BotEditorDialo
                 value={qqSecret}
                 onInput={(e) => setQqSecret((e.currentTarget as unknown as { value: string }).value)}
               />
+              <M3eTextField label="50 条回复额度的群 OpenID" value={qqExtendedGroups}
+                hintText="用逗号分隔，限开发者是群主或管理员的群"
+                onInput={(e) => setQqExtendedGroups((e.currentTarget as unknown as { value: string }).value)}
+              />
+              <div className="gw-switch-row">
+                <div className="gw-switch-text"><strong>启用 QQ WebSocket</strong><small>用于 QQ 频道消息和私信</small></div>
+                <M3eSwitch checked={qqWebSocket}
+                  onChange={(e) => setQqWebSocket((e.currentTarget as unknown as { checked: boolean }).checked)} />
+              </div>
+              {qqWebSocket ? <M3eNumberField label="WebSocket Intents" min={1} max={2 ** 31 - 1} step={1} required
+                hintText="默认 1073741824，订阅公域频道 @ 消息"
+                value={qqWebSocketIntents}
+                onInput={(e) => setQqWebSocketIntents((e.currentTarget as unknown as { value: number }).value)}
+              /> : null}
             </React.Fragment>
           ) : (
             <React.Fragment key="telegram">
@@ -502,23 +523,24 @@ export function GrantEditorDialog({
   const [grantMode, setGrantMode] = React.useState<InboundMode>(initialMatched?.inboundMode ?? "commands");
   const [grantPrefix, setGrantPrefix] = React.useState(initialMatched?.commandPrefix ?? "");
   const [grantExposeAliases, setGrantExposeAliases] = React.useState(initialMatched?.exposeAliases ?? true);
-  const [grantAllowC2C, setGrantAllowC2C] = React.useState(
-    initialMatched ? initialMatched.allowedScenes.includes("c2c") : true,
-  );
-  const [grantAllowGroup, setGrantAllowGroup] = React.useState(
-    initialMatched ? initialMatched.allowedScenes.includes("group") : false,
-  );
+  const [allowedScenes, setAllowedScenes] = React.useState<Scene[]>(initialMatched?.allowedScenes ?? ["c2c"]);
   const [grantProactive, setGrantProactive] = React.useState(initialMatched?.allowProactive ?? false);
-  const [grantProactiveC2C, setGrantProactiveC2C] = React.useState(
-    initialMatched ? initialMatched.proactiveScenes.includes("c2c") : true,
-  );
-  const [grantProactiveGroup, setGrantProactiveGroup] = React.useState(
-    initialMatched ? initialMatched.proactiveScenes.includes("group") : false,
-  );
+  const [grantManage, setGrantManage] = React.useState(initialMatched?.allowManage ?? false);
+  const [proactiveScenes, setProactiveScenes] = React.useState<Scene[]>(initialMatched?.proactiveScenes ?? ["c2c"]);
   const [grantPriority, setGrantPriority] = React.useState<number | null>(initialMatched?.priority ?? 100);
   const [grantEnabled, setGrantEnabled] = React.useState(initialMatched?.enabled ?? true);
   const [saving, setSaving] = React.useState(false);
   const [errorText, setErrorText] = React.useState("");
+  const scenes = scenesForPlatform(bots.find((bot) => bot.id === grantBotId)?.platform ?? "telegram");
+
+  function sceneChips(values: Scene[], setValues: (value: Scene[]) => void, label: string) {
+    return <M3eFilterChipSet multi aria-label={label}>
+      {scenes.map((scene) => <M3eFilterChip key={scene} selected={values.includes(scene)} onChange={(event) => {
+        const selected = (event.currentTarget as unknown as { selected: boolean }).selected;
+        setValues(selected ? [...new Set([...values, scene])] : values.filter((value) => value !== scene));
+      }}>{SCENE_LABELS[scene]}</M3eFilterChip>)}
+    </M3eFilterChipSet>;
+  }
 
   function applyPair(targetBotId: string, targetWorkerId: string) {
     const matched = grants.find((g) => g.botId === targetBotId && g.workerId === targetWorkerId);
@@ -527,11 +549,10 @@ export function GrantEditorDialog({
     setGrantMode(matched?.inboundMode ?? "commands");
     setGrantPrefix(matched?.commandPrefix ?? "");
     setGrantExposeAliases(matched?.exposeAliases ?? true);
-    setGrantAllowC2C(matched ? matched.allowedScenes.includes("c2c") : true);
-    setGrantAllowGroup(matched ? matched.allowedScenes.includes("group") : false);
+    setAllowedScenes(matched?.allowedScenes ?? ["c2c"]);
     setGrantProactive(matched?.allowProactive ?? false);
-    setGrantProactiveC2C(matched ? matched.proactiveScenes.includes("c2c") : true);
-    setGrantProactiveGroup(matched ? matched.proactiveScenes.includes("group") : false);
+    setGrantManage(matched?.allowManage ?? false);
+    setProactiveScenes(matched?.proactiveScenes ?? ["c2c"]);
     setGrantPriority(matched?.priority ?? 100);
     setGrantEnabled(matched?.enabled ?? true);
     setErrorText("");
@@ -545,18 +566,12 @@ export function GrantEditorDialog({
       setErrorText("请先选择 Bot 与 Worker");
       return;
     }
-    const allowedScenes: Scene[] = [];
-    if (grantAllowC2C) allowedScenes.push("c2c");
-    if (grantAllowGroup) allowedScenes.push("group");
     if (allowedScenes.length === 0) {
-      setErrorText("入站允许场景至少选择私聊或群聊之一");
+      setErrorText("至少选择一个入站或管理场景");
       return;
     }
-    const proactiveScenes: Scene[] = [];
-    if (grantProactiveC2C) proactiveScenes.push("c2c");
-    if (grantProactiveGroup) proactiveScenes.push("group");
     if (grantProactive && proactiveScenes.length === 0) {
-      setErrorText("启用主动推送时，至少选择私聊或群聊场景之一");
+      setErrorText("启用主动推送时，至少选择一个场景");
       return;
     }
     const resolvedPriority = grantPriority === null ? 100 : grantPriority;
@@ -578,6 +593,7 @@ export function GrantEditorDialog({
             exposeAliases: grantExposeAliases,
             allowedScenes,
             allowProactive: grantProactive,
+            allowManage: grantManage,
             proactiveScenes: grantProactive ? proactiveScenes : ["c2c"],
             priority: resolvedPriority,
           }),
@@ -700,27 +716,8 @@ export function GrantEditorDialog({
           </div>
 
           <div className="gw-field-group">
-            <span className="gw-field-label">入站允许场景</span>
-            <M3eFilterChipSet multi aria-label="入站允许场景">
-              <M3eFilterChip
-                selected={grantAllowC2C}
-                onChange={(e) =>
-                  setGrantAllowC2C((e.currentTarget as unknown as { selected: boolean }).selected)
-                }
-              >
-                <M3eIcon slot="icon" variant="rounded" name="person" />
-                私聊 (c2c)
-              </M3eFilterChip>
-              <M3eFilterChip
-                selected={grantAllowGroup}
-                onChange={(e) =>
-                  setGrantAllowGroup((e.currentTarget as unknown as { selected: boolean }).selected)
-                }
-              >
-                <M3eIcon slot="icon" variant="rounded" name="group" />
-                群聊 (group)
-              </M3eFilterChip>
-            </M3eFilterChipSet>
+            <span className="gw-field-label">入站与管理场景</span>
+            {sceneChips(allowedScenes, setAllowedScenes, "入站与管理场景")}
           </div>
 
           <div className="gw-switch-row">
@@ -754,28 +751,15 @@ export function GrantEditorDialog({
           {grantProactive ? (
             <div className="gw-field-group">
               <span className="gw-field-label">主动推送允许场景</span>
-              <M3eFilterChipSet multi aria-label="主动推送允许场景">
-                <M3eFilterChip
-                  selected={grantProactiveC2C}
-                  onChange={(e) =>
-                    setGrantProactiveC2C((e.currentTarget as unknown as { selected: boolean }).selected)
-                  }
-                >
-                  <M3eIcon slot="icon" variant="rounded" name="person" />
-                  私聊推送
-                </M3eFilterChip>
-                <M3eFilterChip
-                  selected={grantProactiveGroup}
-                  onChange={(e) =>
-                    setGrantProactiveGroup((e.currentTarget as unknown as { selected: boolean }).selected)
-                  }
-                >
-                  <M3eIcon slot="icon" variant="rounded" name="group" />
-                  群聊推送
-                </M3eFilterChip>
-              </M3eFilterChipSet>
+              {sceneChips(proactiveScenes, setProactiveScenes, "主动推送允许场景")}
             </div>
           ) : null}
+
+          <div className="gw-switch-row">
+            <div className="gw-switch-text"><strong>允许平台管理操作</strong><small>包括消息管理、群管理和 QQ 图片素材</small></div>
+            <M3eSwitch checked={grantManage}
+              onChange={(e) => setGrantManage((e.currentTarget as unknown as { checked: boolean }).checked)} />
+          </div>
 
           <div className="gw-switch-row">
             <div className="gw-switch-text">
@@ -1044,6 +1028,7 @@ export function RoutePreviewDialog({
 }: RoutePreviewDialogProps) {
   const { open, requestClose, handleClosed } = useAnimatedClose(onClose);
   const [routeScene, setRouteScene] = React.useState<"all" | Scene>("all");
+  const botScenes = scenesForPlatform(bot.platform);
 
   const filteredRoutes = React.useMemo(() => {
     if (!preview) return [];
@@ -1077,8 +1062,8 @@ export function RoutePreviewDialog({
       const fallback = candidates.find((g) => g.inboundMode === "default");
       return fallback?.workerId ?? null;
     };
-    return { c2c: resolveScene("c2c"), group: resolveScene("group") };
-  }, [bot.id, grants, workers]);
+    return Object.fromEntries(scenesForPlatform(bot.platform).map((scene) => [scene, resolveScene(scene)]));
+  }, [bot.id, bot.platform, grants, workers]);
 
   return (
     <M3eDialog
@@ -1107,51 +1092,18 @@ export function RoutePreviewDialog({
                 >
                   全部场景 ({preview.routes.length})
                 </M3eButtonSegment>
-                <M3eButtonSegment
-                  checked={routeScene === "c2c"}
-                  onClick={() => setRouteScene("c2c")}
-                >
-                  <M3eIcon slot="icon" variant="rounded" name="person" />
-                  私聊 (c2c)
-                </M3eButtonSegment>
-                <M3eButtonSegment
-                  checked={routeScene === "group"}
-                  onClick={() => setRouteScene("group")}
-                >
-                  <M3eIcon slot="icon" variant="rounded" name="group" />
-                  群聊 (group)
-                </M3eButtonSegment>
+                {botScenes.map((scene) => <M3eButtonSegment key={scene} checked={routeScene === scene} onClick={() => setRouteScene(scene)}>
+                  {SCENE_LABELS[scene]}
+                </M3eButtonSegment>)}
               </M3eSegmentedButton>
 
               <div className="gw-meta-chips">
-                {routeScene === "all" ? (
-                  fallbackByScene.c2c && fallbackByScene.c2c === fallbackByScene.group ? (
-                    <span className="gw-status-pill tertiary">
-                      <M3eIcon variant="rounded" name="alt_route" />
-                      全场景兜底：{fallbackByScene.c2c}
-                    </span>
-                  ) : (
-                    <>
-                      {fallbackByScene.c2c ? (
-                        <span className="gw-status-pill tertiary">
-                          <M3eIcon variant="rounded" name="alt_route" />
-                          私聊兜底：{fallbackByScene.c2c}
-                        </span>
-                      ) : null}
-                      {fallbackByScene.group ? (
-                        <span className="gw-status-pill tertiary">
-                          <M3eIcon variant="rounded" name="alt_route" />
-                          群聊兜底：{fallbackByScene.group}
-                        </span>
-                      ) : null}
-                    </>
-                  )
-                ) : fallbackByScene[routeScene] ? (
-                  <span className="gw-status-pill tertiary">
+                {(routeScene === "all" ? botScenes : [routeScene]).filter((scene) => fallbackByScene[scene]).map((scene) => (
+                  <span className="gw-status-pill tertiary" key={scene}>
                     <M3eIcon variant="rounded" name="alt_route" />
-                    {SCENE_LABELS[routeScene]}兜底：{fallbackByScene[routeScene]}
+                    {SCENE_LABELS[scene]}兜底：{fallbackByScene[scene]}
                   </span>
-                ) : null}
+                ))}
               </div>
             </div>
 

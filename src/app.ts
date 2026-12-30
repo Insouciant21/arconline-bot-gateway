@@ -15,13 +15,18 @@ import { openDatabase } from "./db/client.js";
 import { GatewayRepository } from "./db/repositories.js";
 import { RequestHistory } from "./db/request-history.js";
 import { MediaStore } from "./media/store.js";
+import { MarkdownImageHost } from "./media/markdown-images.js";
 import { ReplyTokenSigner } from "./protocol/signing.js";
 import { QqApiClient } from "./qq/client.js";
 import { QqTokenManager } from "./qq/token.js";
+import { connectQqWebSocket } from "./qq/websocket.js";
 import { createAdminRoutes } from "./routes/admin.js";
 import { createMediaRoutes } from "./routes/media.js";
 import { createV1Routes } from "./routes/v1.js";
-import { createWebhookRoutes } from "./routes/webhooks.js";
+import { acceptPlatformEvent, createWebhookRoutes } from "./routes/webhooks.js";
+import type { BotRecord } from "./db/repositories.js";
+import type { AdapterWebhookResult } from "./adapters/types.js";
+import type { QqCredentials } from "./protocol/types.js";
 
 interface GatewayAppOptions {
   config: GatewayConfig;
@@ -32,13 +37,16 @@ interface GatewayAppOptions {
   accessJwks?: JwksResolver;
   sseHeartbeatMs?: number;
   maxSseClients?: number;
+  openQqSocket?: (url: string) => WebSocket;
 }
 
 export function createGatewayApp(options: GatewayAppOptions) {
   const db = options.db ?? openDatabase(options.config.dbPath);
   let adminEvents: AdminEventHub | undefined;
+  let syncQqSockets: (() => void) | undefined;
   const repo = new GatewayRepository(db, options.config.masterKey, (reason) => {
     adminEvents?.notify(reason);
+    if (reason === "bots") syncQqSockets?.();
   });
   adminEvents = new AdminEventHub(
     () => ({
@@ -59,8 +67,10 @@ export function createGatewayApp(options: GatewayAppOptions) {
   const tokenManager = new QqTokenManager(options.fetchImpl);
   const qqClient = new QqApiClient(tokenManager, options.fetchImpl);
   const requestMonitor = new RequestMonitor(new RequestHistory(db));
-  const adapters = new AdapterRegistry(requestMonitor);
-  adapters.register(new QqAdapter(qqClient));
+  const adapters = new AdapterRegistry(requestMonitor, repo);
+  const imageHost = options.config.markdownImageHost;
+  const qqAdapter = new QqAdapter(qqClient, imageHost && new MarkdownImageHost(imageHost.baseUrl, imageHost.token, options.fetchImpl));
+  adapters.register(qqAdapter);
   adapters.register(new TelegramAdapter(options.fetchImpl));
 
   const replySigner = new ReplyTokenSigner(options.config.mediaSigningKey);
@@ -113,6 +123,51 @@ export function createGatewayApp(options: GatewayAppOptions) {
     }
   };
 
+  const acceptEvent = (bot: BotRecord, result: AdapterWebhookResult) => {
+    acceptPlatformEvent({ repo, router: gatewayRouter, requestMonitor, schedule: trackAndSchedule }, bot, result);
+  };
+  const qqSockets = new Map<string, { credentials: QqCredentials; stop: () => void }>();
+  const stopQqSockets = () => {
+    for (const connection of qqSockets.values()) connection.stop();
+    qqSockets.clear();
+  };
+  syncQqSockets = () => {
+    if (shuttingDown) return;
+    const enabledIds = new Set(repo.listBots().filter((bot) => bot.enabled && bot.platform === "qq" && bot.meta.useWebSocket).map((bot) => bot.id));
+    for (const [id, connection] of qqSockets) {
+      if (enabledIds.has(id)) continue;
+      connection.stop();
+      qqSockets.delete(id);
+    }
+    for (const id of enabledIds) {
+      const { credentials } = repo.getBot(id)! as BotRecord & { credentials: QqCredentials };
+      const previous = qqSockets.get(id);
+      if (previous && previous.credentials.appId === credentials.appId && previous.credentials.clientSecret === credentials.clientSecret &&
+        previous.credentials.webSocketIntents === credentials.webSocketIntents) continue;
+      if (previous) {
+        previous.stop();
+        if (previous.credentials.clientSecret !== credentials.clientSecret) tokenManager.invalidate(previous.credentials.appId);
+      }
+      const stop = connectQqWebSocket({ credentials, client: qqClient, tokens: tokenManager, openSocket: options.openQqSocket,
+        onDispatch: (payload, userId) => {
+          const bot = repo.getBot(id);
+          if (shuttingDown || !bot?.enabled) return;
+          trackAndSchedule(requestMonitor.observe({ kind: "incoming", operation: "QQ WebSocket event", botId: id, platform: "qq" }, async () => {
+            acceptEvent(bot, qqAdapter.handleDispatch(bot, payload, userId));
+          }));
+        },
+        onState: (code, failed) => {
+          trackAndSchedule(requestMonitor.observe({ kind: "incoming", operation: "QQ WebSocket connection", botId: id, platform: "qq" }, async (record) => {
+            record.code = code;
+            if (failed) record.outcome = "error";
+          }));
+        },
+      });
+      qqSockets.set(id, { credentials, stop });
+    }
+  };
+  syncQqSockets();
+
   // Keep an explicit loop in drainAndDispose: tracked webhook handlers finish -> new background tasks
   // they scheduled are also drained before dispose runs.
   const drainInflight = async (deadlineMs: number) => {
@@ -140,9 +195,8 @@ export function createGatewayApp(options: GatewayAppOptions) {
   app.route("/", createWebhookRoutes({
     repo,
     adapters,
-    router: gatewayRouter,
+    acceptEvent,
     requestMonitor,
-    scheduleBackground: trackAndSchedule,
     trackWebhookTask: (task) => {
       trackTask(task);
     },
@@ -176,6 +230,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
 
   const dispose = () => {
     shuttingDown = true;
+    stopQqSockets();
     adminEvents.dispose();
     replyCoordinator.dispose();
     mediaStore.dispose();
@@ -188,6 +243,7 @@ export function createGatewayApp(options: GatewayAppOptions) {
    */
   const beginDrain = () => {
     shuttingDown = true;
+    stopQqSockets();
   };
 
   /** Wait for tracked in-flight background tasks up to `timeoutMs`, then dispose internal resources. */

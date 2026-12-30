@@ -31,6 +31,9 @@ export interface BotPublicView {
   meta: {
     appId?: string;
     botUsername?: string;
+    extendedReplyGroups?: string[];
+    useWebSocket?: boolean;
+    webSocketIntents?: number;
   };
   enabled: boolean;
   createdAt: string;
@@ -70,6 +73,7 @@ export interface GrantRecord {
   exposeAliases: boolean;
   allowedScenes: Scene[];
   allowProactive: boolean;
+  allowManage: boolean;
   proactiveScenes: Scene[];
   priority: number;
   createdAt: string;
@@ -91,7 +95,11 @@ export function generateSigningSecret(): string {
 export function toBotPublicView(bot: BotRecord): BotPublicView {
   const meta: BotPublicView["meta"] = {};
   if (bot.platform === "qq") {
-    meta.appId = (bot.credentials as QqCredentials).appId;
+    const credentials = bot.credentials as QqCredentials;
+    meta.appId = credentials.appId;
+    if (credentials.extendedReplyGroups?.length) meta.extendedReplyGroups = credentials.extendedReplyGroups;
+    if (credentials.useWebSocket) meta.useWebSocket = true;
+    if (credentials.webSocketIntents) meta.webSocketIntents = credentials.webSocketIntents;
   } else if (bot.platform === "telegram") {
     const username = (bot.credentials as TelegramCredentials).botUsername;
     if (username) meta.botUsername = username;
@@ -152,6 +160,7 @@ interface RawGrantRow {
   expose_aliases: number;
   allowed_scenes_json: string;
   allow_proactive: number;
+  allow_manage: number;
   proactive_scenes_json: string;
   priority: number;
   created_at: string;
@@ -167,6 +176,14 @@ function parseJsonScenes(raw: string, fallback: Scene[]): Scene[] {
 }
 
 export type RepositoryChangeReason = "bots" | "workers" | "grants";
+
+export interface ReplyStreamState {
+  seq: number;
+  nextIndex: number;
+  format: "plain" | "markdown";
+  id?: string;
+  status: "sending" | "active" | "closed";
+}
 
 export class GatewayRepository {
   constructor(
@@ -221,6 +238,7 @@ export class GatewayRepository {
       exposeAliases: row.expose_aliases === 1,
       allowedScenes: parseJsonScenes(row.allowed_scenes_json, ["c2c"]),
       allowProactive: row.allow_proactive === 1,
+      allowManage: row.allow_manage === 1,
       proactiveScenes: parseJsonScenes(row.proactive_scenes_json, ["c2c"]),
       priority: row.priority,
       createdAt: row.created_at,
@@ -429,6 +447,7 @@ export class GatewayRepository {
     exposeAliases?: boolean;
     allowedScenes?: Scene[];
     allowProactive?: boolean;
+    allowManage?: boolean;
     proactiveScenes?: Scene[];
     priority?: number;
   }): GrantRecord {
@@ -441,9 +460,9 @@ export class GatewayRepository {
     this.db.prepare(`
       INSERT INTO grants(
         bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
-        allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+        allowed_scenes_json, allow_proactive, allow_manage, proactive_scenes_json, priority, created_at, updated_at
       )
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(bot_id, worker_id) DO UPDATE SET
         enabled = excluded.enabled,
         inbound_mode = excluded.inbound_mode,
@@ -451,6 +470,7 @@ export class GatewayRepository {
         expose_aliases = excluded.expose_aliases,
         allowed_scenes_json = excluded.allowed_scenes_json,
         allow_proactive = excluded.allow_proactive,
+        allow_manage = excluded.allow_manage,
         proactive_scenes_json = excluded.proactive_scenes_json,
         priority = excluded.priority,
         updated_at = excluded.updated_at
@@ -463,6 +483,7 @@ export class GatewayRepository {
       (input.exposeAliases ?? true) ? 1 : 0,
       JSON.stringify(allowedScenes),
       (input.allowProactive ?? false) ? 1 : 0,
+      (input.allowManage ?? false) ? 1 : 0,
       JSON.stringify(proactiveScenes),
       priority,
       now,
@@ -476,7 +497,7 @@ export class GatewayRepository {
   getGrant(botId: string, workerId: string): GrantRecord | null {
     const row = this.db.prepare(`
       SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
-             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+             allowed_scenes_json, allow_proactive, allow_manage, proactive_scenes_json, priority, created_at, updated_at
       FROM grants WHERE bot_id = ? AND worker_id = ?
     `).get(botId, workerId) as RawGrantRow | undefined;
     return row ? this.mapGrant(row) : null;
@@ -485,7 +506,7 @@ export class GatewayRepository {
   listGrants(): GrantRecord[] {
     const rows = this.db.prepare(`
       SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
-             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+             allowed_scenes_json, allow_proactive, allow_manage, proactive_scenes_json, priority, created_at, updated_at
       FROM grants ORDER BY bot_id ASC, priority ASC, worker_id ASC
     `).all() as unknown as RawGrantRow[];
     return rows.map((row) => this.mapGrant(row));
@@ -494,7 +515,7 @@ export class GatewayRepository {
   listGrantsForBot(botId: string): GrantRecord[] {
     const rows = this.db.prepare(`
       SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
-             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+             allowed_scenes_json, allow_proactive, allow_manage, proactive_scenes_json, priority, created_at, updated_at
       FROM grants WHERE bot_id = ? ORDER BY priority ASC, worker_id ASC
     `).all(botId) as unknown as RawGrantRow[];
     return rows.map((row) => this.mapGrant(row));
@@ -503,7 +524,7 @@ export class GatewayRepository {
   listGrantsForWorker(workerId: string): GrantRecord[] {
     const rows = this.db.prepare(`
       SELECT bot_id, worker_id, enabled, inbound_mode, command_prefix, expose_aliases,
-             allowed_scenes_json, allow_proactive, proactive_scenes_json, priority, created_at, updated_at
+             allowed_scenes_json, allow_proactive, allow_manage, proactive_scenes_json, priority, created_at, updated_at
       FROM grants WHERE worker_id = ? ORDER BY priority ASC, bot_id ASC
     `).all(workerId) as unknown as RawGrantRow[];
     return rows.map((row) => this.mapGrant(row));
@@ -519,6 +540,24 @@ export class GatewayRepository {
   }
 
   // --- Idempotency & Sessions ---
+
+  createCallbackRoute(input: { botId: string; workerId: string; scene: Scene; conversationId: string; data: string; threadId?: number; messageId?: string }): string {
+    const now = Date.now();
+    this.db.prepare("DELETE FROM callback_routes WHERE expires_at <= ?").run(now);
+    const token = `gwcb_${randomBytes(18).toString("base64url")}`;
+    this.db.prepare("INSERT INTO callback_routes(token, bot_id, worker_id, scene, conversation_id, thread_id, message_id, data, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(token, input.botId, input.workerId, input.scene, input.conversationId, input.threadId ?? null,
+        input.messageId ?? null, input.data, now + 7 * 86_400_000);
+    return token;
+  }
+
+  getCallbackRoute(input: { botId: string; scene: Scene; conversationId: string; token: string; threadId?: number; messageId: string }) {
+    return this.db.prepare(`SELECT worker_id AS workerId, data FROM callback_routes
+      WHERE token = ? AND bot_id = ? AND scene = ? AND conversation_id = ? AND expires_at > ?
+        AND (message_id = ? OR (message_id IS NULL AND thread_id IS ?))`)
+      .get(input.token, input.botId, input.scene, input.conversationId, Date.now(), input.messageId,
+        input.threadId === 1 ? null : input.threadId ?? null) as { workerId: string; data: string } | undefined;
+  }
 
   recordWebhookEvent(botId: string, eventId: string, now = Date.now()): boolean {
     const cutoff = now - 24 * 60 * 60 * 1000;
@@ -570,27 +609,29 @@ export class GatewayRepository {
 
   // --- Reply session seq tracking (survives process restart so msg_seq never collides) ---
 
-  getReplySessionState(sessionId: string, now = Date.now()): { sentCount: number; maxMessages: number; hasDelivered: boolean; expiresAt: number } | null {
+  getReplySessionState(sessionId: string, now = Date.now()) {
     this.db.prepare("DELETE FROM reply_sessions WHERE expires_at <= ?").run(now);
     const row = this.db.prepare(
-      "SELECT sent_count, max_messages, has_delivered, expires_at FROM reply_sessions WHERE session_id = ?",
-    ).get(sessionId) as { sent_count: number; max_messages: number; has_delivered: number; expires_at: number } | undefined;
+      "SELECT sent_count, max_messages, has_delivered, expires_at, stream_json FROM reply_sessions WHERE session_id = ?",
+    ).get(sessionId) as { sent_count: number; max_messages: number; has_delivered: number; expires_at: number; stream_json: string | null } | undefined;
     return row
-      ? { sentCount: row.sent_count, maxMessages: row.max_messages, hasDelivered: row.has_delivered === 1, expiresAt: row.expires_at }
+      ? { sentCount: row.sent_count, maxMessages: row.max_messages, hasDelivered: row.has_delivered === 1,
+          expiresAt: row.expires_at, stream: row.stream_json ? JSON.parse(row.stream_json) as ReplyStreamState | null : null }
       : null;
   }
 
-  recordReplySessionSent(sessionId: string, seq: number, maxMessages: number, expiresAt: number, hasDelivered = false): void {
+  recordReplySessionSent(sessionId: string, seq: number, maxMessages: number, expiresAt: number, hasDelivered = false, stream?: ReplyStreamState | null): void {
     const now = Date.now();
     this.db.prepare(`
-      INSERT INTO reply_sessions(session_id, sent_count, max_messages, has_delivered, expires_at, updated_at)
-      VALUES(?, ?, ?, ?, ?, ?)
+      INSERT INTO reply_sessions(session_id, sent_count, max_messages, has_delivered, expires_at, updated_at, stream_json)
+      VALUES(?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         sent_count = MAX(reply_sessions.sent_count, excluded.sent_count),
         max_messages = MAX(reply_sessions.max_messages, excluded.max_messages),
         has_delivered = MAX(reply_sessions.has_delivered, excluded.has_delivered),
         expires_at = MAX(reply_sessions.expires_at, excluded.expires_at),
+        stream_json = COALESCE(excluded.stream_json, reply_sessions.stream_json),
         updated_at = excluded.updated_at
-    `).run(sessionId, seq, maxMessages, hasDelivered ? 1 : 0, expiresAt, now);
+    `).run(sessionId, seq, maxMessages, hasDelivered ? 1 : 0, expiresAt, now, stream === undefined ? null : JSON.stringify(stream));
   }
 }

@@ -27,6 +27,7 @@ import {
 import {
   normalizePrefix,
   parseScenes,
+  supportsScene,
   VALID_INBOUND_MODES,
   VALID_PLATFORMS,
   validateManifest,
@@ -944,7 +945,8 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
   api.put("/grants/:botId/:workerId", async (c) => {
     const botId = c.req.param("botId");
     const workerId = c.req.param("workerId");
-    if (!deps.repo.getBot(botId)) return c.json({ error: "Bot not found" }, 404);
+    const bot = deps.repo.getBot(botId);
+    if (!bot) return c.json({ error: "Bot not found" }, 404);
     if (!deps.repo.getWorker(workerId)) return c.json({ error: "Worker not found" }, 404);
 
     let body: {
@@ -954,6 +956,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       exposeAliases?: unknown;
       allowedScenes?: unknown;
       allowProactive?: unknown;
+      allowManage?: unknown;
       proactiveScenes?: unknown;
       priority?: unknown;
     };
@@ -973,15 +976,15 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
     }
 
     const allowedScenes = parseScenes(body.allowedScenes, ["c2c"]);
-    if (allowedScenes.length === 0) {
-      return c.json({ error: "allowedScenes must include at least one of c2c, group" }, 400);
+    if (allowedScenes.length === 0 || !allowedScenes.every((scene) => supportsScene(bot.platform, scene))) {
+      return c.json({ error: "allowedScenes must include a supported scene" }, 400);
     }
     const allowProactive = typeof body.allowProactive === "boolean" ? body.allowProactive : false;
     let proactiveScenes = body.proactiveScenes === undefined
-      ? (["c2c"] as Array<"c2c" | "group">)
+      ? parseScenes(undefined)
       : parseScenes(body.proactiveScenes, []);
-    if (allowProactive && proactiveScenes.length === 0) {
-      return c.json({ error: "proactiveScenes must include at least one of c2c, group when allowProactive is enabled" }, 400);
+    if ((allowProactive && proactiveScenes.length === 0) || !proactiveScenes.every((scene) => supportsScene(bot.platform, scene))) {
+      return c.json({ error: "proactiveScenes must include a supported scene when allowProactive is enabled" }, 400);
     }
     if (!allowProactive && proactiveScenes.length === 0) {
       proactiveScenes = ["c2c"];
@@ -1000,6 +1003,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
       exposeAliases: typeof body.exposeAliases === "boolean" ? body.exposeAliases : true,
       allowedScenes,
       allowProactive,
+      allowManage: typeof body.allowManage === "boolean" ? body.allowManage : deps.repo.getGrant(botId, workerId)?.allowManage ?? false,
       proactiveScenes,
       priority: priorityRaw,
     });

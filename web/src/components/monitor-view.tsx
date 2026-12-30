@@ -1,7 +1,7 @@
 import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
 import { M3eCard } from "@m3e/react/card";
-import { apiFetch, copyToClipboard, PLATFORM_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
+import { apiFetch, copyToClipboard, PLATFORM_LABELS, SCENE_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
 import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "../../../src/core/request-monitor.js";
 
 const KIND_LABELS: Record<RequestKind, string> = {
@@ -23,6 +23,7 @@ const REASONS: Record<string, string> = {
   ROUTE_BOT_HELP: "网关直接回复指令列表",
   ROUTE_WORKER_HELP: "网关直接回复 Worker 指令帮助",
   ROUTE_NO_WORKER: "当前场景没有可接收的 Worker",
+  ROUTE_EVENT: "命中事件接收方",
   ROUTE_SCENE_BLOCKED: "指令在当前场景禁用",
   ROUTE_ALIAS_DISABLED: "该别名只支持通过指令前缀调用",
   ROUTE_START_LINK: "命中 Telegram 深链接",
@@ -51,6 +52,11 @@ const REASONS: Record<string, string> = {
   IDEMPOTENCY_CONFLICT: "幂等键对应的请求内容不同",
   INVALID_JSON: "请求不是有效 JSON",
   INVALID_MESSAGE: "消息字段无效",
+  INVALID_ACTION: "平台操作字段无效",
+  STREAM_CONFLICT: "流式回复分片或状态不匹配",
+  QQ_WS_READY: "QQ WebSocket 已连接",
+  QQ_WS_RESUMED: "QQ WebSocket 已恢复会话",
+  QQ_WS_CONNECT_FAILED: "QQ WebSocket 连接失败",
   INVALID_PAYLOAD: "请求字段无效",
   DELIVERY_REJECTED: "投递已被拒绝",
   DELIVERY_RETRYABLE: "投递被拒绝，可以重试",
@@ -87,7 +93,7 @@ function RecordTarget({ record }: { record: RequestRecord }) {
   return <>
     {record.botId && <span>{record.platform ? PLATFORM_LABELS[record.platform] : "Bot"} · {record.botId}</span>}
     {record.workerId && <span>Worker · {record.workerId}</span>}
-    {record.scene && <span>{record.scene === "group" ? "群聊" : "私聊"}</span>}
+    {record.scene && <span>{SCENE_LABELS[record.scene]}</span>}
     {!record.botId && !record.workerId && !record.scene && "—"}
   </>;
 }

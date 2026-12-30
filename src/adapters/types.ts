@@ -1,9 +1,18 @@
 import type { BotRecord } from "../db/repositories.js";
 import type { MediaStore } from "../media/store.js";
-import type { BotCredentials, OutboundMessage, Platform, Scene } from "../protocol/types.js";
+import type { ActionTarget, PlatformAction } from "../protocol/actions.js";
+import type { BotCredentials, InboundEventType, OutboundMessage, Platform, Scene } from "../protocol/types.js";
 
 export interface NormalizedInboundMessage {
   eventId: string;
+  type?: InboundEventType;
+  platformEvent?: string;
+  interaction?: { id: string; data: string; buttonId?: string };
+  platformEventId?: string;
+  privateReplyUserId?: string;
+  replyTtlMs?: number;
+  replyExpiresAt?: number;
+  canReply?: false;
   scene: Scene;
   messageId: string;
   sender: {
@@ -20,6 +29,7 @@ export interface NormalizedInboundMessage {
   attachments: Array<{
     type: string;
     url?: string;
+    fileId?: string;
     mimeType?: string;
     fileName?: string;
     size?: number;
@@ -47,13 +57,16 @@ export interface NormalizedInboundMessage {
 export interface AdapterWebhookResult {
   response: Response;
   inbound?: NormalizedInboundMessage;
+  acknowledge?: () => Promise<unknown>;
 }
 
 export interface DeliveryTarget {
   scene: Scene;
   conversationId: string;
   replyToMessageId?: string;
+  platformEventId?: string;
   msgSeq?: number;
+  streamMessageId?: string;
   /** Forum topic ID (Telegram `message_thread_id` for forum supergroups / topic-mode chats). */
   threadId?: number;
 }
@@ -67,6 +80,7 @@ export interface AdapterSendContext {
 export interface AdapterSendResult {
   messageId?: string;
   messageIds?: string[];
+  referenceId?: string;
   fallbackUsed?: boolean;
   partial?: boolean;
   /** Internal flag set by ReplyCoordinator when a queued notice decides not to send at execution time. */
@@ -92,6 +106,10 @@ export interface ChannelAdapter {
     message: OutboundMessage,
     ctx: AdapterSendContext,
   ): Promise<AdapterSendResult>;
+
+  resolveTargetId?(bot: BotRecord, target: ActionTarget): Promise<string>;
+  downloadFile?(bot: BotRecord, fileId: string, signal: AbortSignal): Promise<Response>;
+  performAction?(bot: BotRecord, action: PlatformAction, ctx: AdapterSendContext): Promise<unknown>;
 
   syncPlatformConfig?(
     bot: BotRecord,
