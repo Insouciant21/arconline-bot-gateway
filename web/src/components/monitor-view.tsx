@@ -193,7 +193,7 @@ function RequestTimeline({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
               {!!record.attachmentCount && <span>{record.attachmentCount} 个附件</span>}
               {record.mediaType && <span>{record.mediaType}</span>}
               {record.mediaBytes !== undefined && record.mediaBytes > 0 && <span>{formatBytes(record.mediaBytes)}</span>}
-              {record.mediaPath && <span>投递方式 {record.mediaPath}</span>}
+              {record.mediaPath && <span>投递方式 {{ cache: "缓存命中", cache_refresh: "缓存过期后重传", chunked: "分片上传", gateway_url: "网关 URL 拉取", base64: "base64 直传", direct_url: "外链直拉" }[record.mediaPath] ?? record.mediaPath}</span>}
               {record.uploadParts !== undefined && <span>{record.uploadParts} 分片 / 并发 {record.uploadConcurrency}</span>}
               {record.retries !== undefined && record.retries > 0 && <span>重试 {record.retries} 次</span>}
               {record.platformTraceId && <span title={record.platformTraceId}>平台 Trace <code>{record.platformTraceId}</code></span>}

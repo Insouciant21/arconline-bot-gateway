@@ -40,6 +40,7 @@ type gateway struct {
 	platforms              map[string]platformAdapter
 	imageHost              markdownImageHost
 	transfers              chan struct{}
+	mediaInFlight          mediaInFlight
 	keys                   deliveryKeys
 	replies                sessionGates
 	publicBase, signingKey string

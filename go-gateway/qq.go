@@ -43,6 +43,7 @@ type qqResponse struct {
 	TraceID    string          `json:"trace_id"`
 	ID         string          `json:"id"`
 	FileInfo   string          `json:"file_info"`
+	TTL        json.RawMessage `json:"ttl"`
 	UploadID   string          `json:"upload_id"`
 	BlockSize  json.RawMessage `json:"block_size"`
 	Parts      []qqPart        `json:"parts"`
@@ -245,4 +246,8 @@ func positiveQQInt(raw json.RawMessage, fallback int64) int64 {
 		return n
 	}
 	return fallback
+}
+
+func (p qqResponse) TTLSeconds() int64 {
+	return positiveQQInt(p.TTL, 86400)
 }
