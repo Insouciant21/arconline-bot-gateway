@@ -126,8 +126,9 @@ func (g *gateway) authorizeDelivery(ctx context.Context, worker workerIdentity, 
 
 func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRecord, target deliveryTarget, message wireObject, allowed func(workerGrant) bool) (result apiResponse) {
 	kind := message.text("type")
-	if bot.platform == "telegram" && target.textParts == nil {
-		target.textParts = planTelegramText(message)
+	adapter := g.platforms[bot.platform]
+	if adapter.planText != nil && target.textParts == nil {
+		target.textParts = adapter.planText(message)
 	}
 	attachments := 0
 	if kind == "mediaGroup" {
@@ -153,12 +154,8 @@ func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRec
 		message = append(wireObject(nil), message...)
 		message.set("extraBody", bound)
 	}
-	switch bot.platform {
-	case "qq":
-		return g.sendQQ(ctx, worker, bot, target, message, authorize)
-	case "telegram":
-		return g.sendTelegram(ctx, worker, bot, target, message, authorize)
-	default:
+	if adapter.send == nil {
 		return rejected("Unsupported delivery platform", false).response(bot.platform)
 	}
+	return adapter.send(ctx, worker, bot, target, message, authorize)
 }

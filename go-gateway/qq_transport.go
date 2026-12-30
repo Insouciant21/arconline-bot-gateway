@@ -109,35 +109,45 @@ func newQQClient() *qqClient {
 	}
 }
 
-func (q *qqClient) download(ctx context.Context, u *url.URL, dir string) (fileSource, *deliveryError) {
+func (q *qqClient) fetchPublicMedia(ctx context.Context, u *url.URL) (*http.Response, *deliveryError) {
 	if !publicURL(u) {
-		return fileSource{}, rejected(errPublicMediaURL.Error(), false)
+		return nil, rejected(errPublicMediaURL.Error(), false)
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return fileSource{}, rejected("Invalid media URL", false)
+		return nil, rejected("Invalid media URL", false)
 	}
 	res, err := q.public.Do(req)
 	if err != nil {
 		switch {
 		case errors.Is(err, errPublicMediaURL):
-			return fileSource{}, rejected(errPublicMediaURL.Error(), false)
+			return nil, rejected(errPublicMediaURL.Error(), false)
 		case errors.Is(err, errMediaRedirect):
-			return fileSource{}, rejected(errMediaRedirect.Error(), false)
+			return nil, rejected(errMediaRedirect.Error(), false)
 		default:
-			return fileSource{}, rejected("Could not download media URL", true)
+			return nil, rejected("Could not download media URL", true)
 		}
 	}
-	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Range") != "" {
+		res.Body.Close()
 		retryable := res.StatusCode >= 500 || res.StatusCode == 429 || res.StatusCode == 408
-		return fileSource{}, rejected(fmt.Sprintf("Expected a complete media download (HTTP %d)", res.StatusCode), retryable)
+		return nil, &deliveryError{message: fmt.Sprintf("Expected a complete media download (HTTP %d)", res.StatusCode), retryable: retryable, upstreamStatus: res.StatusCode}
 	}
 	if encoding := strings.TrimSpace(res.Header.Get("Content-Encoding")); encoding != "" && !strings.EqualFold(encoding, "identity") {
-		return fileSource{}, rejected("Unsupported media response encoding", false)
+		res.Body.Close()
+		return nil, rejected("Unsupported media response encoding", false)
 	}
+	return res, nil
+}
+
+func (q *qqClient) download(ctx context.Context, u *url.URL, dir string) (fileSource, *deliveryError) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	res, failure := q.fetchPublicMedia(ctx, u)
+	if failure != nil {
+		return fileSource{}, failure
+	}
+	defer res.Body.Close()
 	if res.ContentLength > maxExternalMedia {
 		return fileSource{}, rejected("Media exceeds 100 MiB size limit", false)
 	}

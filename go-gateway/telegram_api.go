@@ -208,10 +208,7 @@ func (t *telegramClient) rememberScene(id int64, scene string) {
 	t.scenes[id] = scene
 }
 
-func (g *gateway) resolveTarget(ctx context.Context, bot botRecord, scene, target string) (string, apiResponse) {
-	if bot.platform != "telegram" {
-		return target, apiResponse{}
-	}
+func (g *gateway) resolveTelegramTarget(ctx context.Context, bot botRecord, scene, target string) (string, apiResponse) {
 	invalid := func() (string, apiResponse) {
 		return "", rejected("Telegram chat does not match the requested scene", false).response("telegram")
 	}

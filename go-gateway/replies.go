@@ -228,8 +228,8 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 		}
 	}
 	count := messageCount(message)
-	if bot.platform == "telegram" {
-		target.textParts = planTelegramText(message)
+	if plan := g.platforms[bot.platform].planText; plan != nil {
+		target.textParts = plan(message)
 		count = max(count, len(target.textParts))
 	}
 	if kind == "typing" && bot.platform == "telegram" {

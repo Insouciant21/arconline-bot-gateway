@@ -11,23 +11,24 @@ import (
 )
 
 type replyToken struct {
-	Version          int      `json:"v"`
-	SessionID        string   `json:"sessionId"`
-	BotID            string   `json:"botId"`
-	Platform         string   `json:"platform"`
-	WorkerID         string   `json:"workerId"`
-	Scene            string   `json:"scene"`
-	ConversationID   string   `json:"conversationId"`
-	SenderID         string   `json:"senderId"`
-	ReplyTo          string   `json:"replyToMessageId"`
-	EventID          string   `json:"platformEventId,omitempty"`
-	PrivateReplyUser string   `json:"privateReplyUserId,omitempty"`
-	FileIDs          []string `json:"fileIds,omitempty"`
-	CanReply         *bool    `json:"canReply,omitempty"`
-	ExpiresAt        int64    `json:"exp"`
-	MaxMessages      int      `json:"maxMessages"`
-	TraceID          string   `json:"traceId,omitempty"`
-	ThreadID         int64    `json:"threadId,omitempty"`
+	Version          int               `json:"v"`
+	SessionID        string            `json:"sessionId"`
+	BotID            string            `json:"botId"`
+	Platform         string            `json:"platform"`
+	WorkerID         string            `json:"workerId"`
+	Scene            string            `json:"scene"`
+	ConversationID   string            `json:"conversationId"`
+	SenderID         string            `json:"senderId"`
+	ReplyTo          string            `json:"replyToMessageId"`
+	EventID          string            `json:"platformEventId,omitempty"`
+	PrivateReplyUser string            `json:"privateReplyUserId,omitempty"`
+	FileIDs          []string          `json:"fileIds,omitempty"`
+	AttachmentURLs   map[string]string `json:"attachmentUrls,omitempty"`
+	CanReply         *bool             `json:"canReply,omitempty"`
+	ExpiresAt        int64             `json:"exp"`
+	MaxMessages      int               `json:"maxMessages"`
+	TraceID          string            `json:"traceId,omitempty"`
+	ThreadID         int64             `json:"threadId,omitempty"`
 }
 
 type mediaToken struct {

@@ -2,11 +2,31 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"io"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+func (g *gateway) readTelegramWebhook(w http.ResponseWriter, r *http.Request, bot botRecord) (int, any, *inboundEvent) {
+	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+	cred, valid := g.repo.telegramCredentials(bot)
+	if !valid || secret == "" || !hmac.Equal([]byte(secret), []byte(cred.WebhookSecret)) {
+		return 401, map[string]string{"error": "Invalid webhook secret"}, nil
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, webhookBodyMax))
+	if err != nil {
+		return 400, map[string]string{"error": "Could not read webhook body"}, nil
+	}
+	frame, err := decodeWire(raw)
+	if err != nil {
+		return 400, map[string]string{"error": "Invalid JSON"}, nil
+	}
+	return 200, map[string]bool{"ok": true}, g.telegramInbound(cred, wireRecord(frame))
+}
 
 const telegramCallbackWait = 2 * time.Second
 

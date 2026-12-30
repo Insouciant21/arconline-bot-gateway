@@ -328,10 +328,10 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request, worker workerId
 			}
 			return denied
 		}
-		if bot.platform == "qq" {
-			return g.qqAction(ctx, worker, bot, action)
+		if execute := g.platforms[bot.platform].action; execute != nil {
+			return execute(ctx, worker, bot, action)
 		}
-		return g.telegramAction(ctx, worker, bot, action)
+		return actionFailed("Unsupported action platform")
 	}).write(w)
 }
 

@@ -17,61 +17,13 @@ var (
 )
 
 func (g *gateway) botCredentials(platform string, body wireObject, existing botRecord) (string, error) {
-	var cred any
-	if platform == "qq" {
-		current, _ := g.repo.credentials(existing.credentials)
-		current.AppID = firstText(jsTrim(body.text("appId")), current.AppID)
-		current.ClientSecret = firstText(jsTrim(body.text("clientSecret")), current.ClientSecret)
-		if current.AppID == "" || current.ClientSecret == "" {
-			return "", errors.New("QQ bot requires non-empty appId and clientSecret")
-		}
-		if body.has("extendedReplyGroups") {
-			raw, ok := body.get("extendedReplyGroups").([]any)
-			ids := stringArray(raw)
-			if !ok || len(ids) > 1000 || len(ids) != len(raw) {
-				return "", errors.New("Invalid extendedReplyGroups")
-			}
-			current.ExtendedReplyGroups = nil
-			for _, id := range ids {
-				if !qqGroupID.MatchString(id) {
-					return "", errors.New("Invalid extendedReplyGroups")
-				}
-				if !oneOf(id, current.ExtendedReplyGroups...) {
-					current.ExtendedReplyGroups = append(current.ExtendedReplyGroups, id)
-				}
-			}
-		}
-		current.UseWebSocket = boolOr(body, "useWebSocket", current.UseWebSocket)
-		if body.get("webSocketIntents") != nil {
-			n, valid := safeInteger(body.get("webSocketIntents"))
-			if !valid || n < 1 || n > 0x7fffffff {
-				return "", errors.New("QQ WebSocket intents must be a positive 31-bit integer")
-			}
-			current.WebSocketIntents = n
-		}
-		cred = current
-	} else {
-		current, _ := g.repo.telegramCredentials(existing)
-		token := firstText(jsTrim(body.text("botToken")), current.BotToken)
-		current.WebhookSecret = firstText(jsTrim(body.text("webhookSecret")), current.WebhookSecret)
-		if !telegramTokenPattern.MatchString(token) {
-			return "", errors.New("Telegram bot requires a valid botToken")
-		}
-		if !telegramSecretPattern.MatchString(current.WebhookSecret) {
-			return "", errors.New("Telegram bot requires a webhookSecret (8-256 characters of A-Za-z0-9_-)")
-		}
-		username, submitted := body.get("botUsername").(string)
-		username = strings.TrimPrefix(jsTrim(username), "@")
-		if current.BotToken != "" && current.BotToken != token {
-			if !submitted || strings.EqualFold(username, current.BotUsername) {
-				username = ""
-			}
-			current.BotUsername, current.BotUsernames = username, nil
-		} else if submitted {
-			current.BotUsername = username
-		}
-		current.BotToken = token
-		cred = current
+	adapter, ok := g.platforms[platform]
+	if !ok {
+		return "", errors.New("Unsupported bot platform")
+	}
+	cred, err := adapter.credentials(body, existing)
+	if err != nil {
+		return "", err
 	}
 	data, err := json.Marshal(cred)
 	if err != nil {
@@ -80,13 +32,71 @@ func (g *gateway) botCredentials(platform string, body wireObject, existing botR
 	return g.repo.encrypt(data), nil
 }
 
+func (g *gateway) qqBotCredentials(body wireObject, existing botRecord) (any, error) {
+	current, _ := g.repo.credentials(existing.credentials)
+	current.AppID = firstText(jsTrim(body.text("appId")), current.AppID)
+	current.ClientSecret = firstText(jsTrim(body.text("clientSecret")), current.ClientSecret)
+	if current.AppID == "" || current.ClientSecret == "" {
+		return nil, errors.New("QQ bot requires non-empty appId and clientSecret")
+	}
+	if body.has("extendedReplyGroups") {
+		raw, ok := body.get("extendedReplyGroups").([]any)
+		ids := stringArray(raw)
+		if !ok || len(ids) > 1000 || len(ids) != len(raw) {
+			return nil, errors.New("Invalid extendedReplyGroups")
+		}
+		current.ExtendedReplyGroups = nil
+		for _, id := range ids {
+			if !qqGroupID.MatchString(id) {
+				return nil, errors.New("Invalid extendedReplyGroups")
+			}
+			if !oneOf(id, current.ExtendedReplyGroups...) {
+				current.ExtendedReplyGroups = append(current.ExtendedReplyGroups, id)
+			}
+		}
+	}
+	current.UseWebSocket = boolOr(body, "useWebSocket", current.UseWebSocket)
+	if body.get("webSocketIntents") != nil {
+		n, valid := safeInteger(body.get("webSocketIntents"))
+		if !valid || n < 1 || n > 0x7fffffff {
+			return nil, errors.New("QQ WebSocket intents must be a positive 31-bit integer")
+		}
+		current.WebSocketIntents = n
+	}
+	return current, nil
+}
+
+func (g *gateway) telegramBotCredentials(body wireObject, existing botRecord) (any, error) {
+	current, _ := g.repo.telegramCredentials(existing)
+	token := firstText(jsTrim(body.text("botToken")), current.BotToken)
+	current.WebhookSecret = firstText(jsTrim(body.text("webhookSecret")), current.WebhookSecret)
+	if !telegramTokenPattern.MatchString(token) {
+		return nil, errors.New("Telegram bot requires a valid botToken")
+	}
+	if !telegramSecretPattern.MatchString(current.WebhookSecret) {
+		return nil, errors.New("Telegram bot requires a webhookSecret (8-256 characters of A-Za-z0-9_-)")
+	}
+	username, submitted := body.get("botUsername").(string)
+	username = strings.TrimPrefix(jsTrim(username), "@")
+	if current.BotToken != "" && current.BotToken != token {
+		if !submitted || strings.EqualFold(username, current.BotUsername) {
+			username = ""
+		}
+		current.BotUsername, current.BotUsernames = username, nil
+	} else if submitted {
+		current.BotUsername = username
+	}
+	current.BotToken = token
+	return current, nil
+}
+
 func (g *gateway) adminCreateBot(w http.ResponseWriter, r *http.Request) {
 	body, ok := adminReadBody(w, r)
 	if !ok {
 		return
 	}
 	id, platform := jsTrim(body.text("id")), strings.ToLower(jsTrim(body.text("platform")))
-	if !recordID.MatchString(id) || !oneOf(platform, "qq", "telegram") {
+	if !recordID.MatchString(id) || g.platforms[platform].credentials == nil {
 		adminError(w, 400, "Invalid bot id or unsupported platform")
 		return
 	}
@@ -174,10 +184,16 @@ func (g *gateway) adminSyncBot(w http.ResponseWriter, r *http.Request) {
 		adminDBError(w, err, "Bot not found")
 		return
 	}
-	if bot.platform != "telegram" {
+	sync := g.platforms[bot.platform].sync
+	if sync == nil {
 		adminError(w, 400, "平台 "+bot.platform+" 不支持远程 Webhook/菜单同步，请在对应开发者后台手动配置回调地址。")
 		return
 	}
+	sync(w, r, bot)
+}
+
+func (g *gateway) syncTelegramBot(w http.ResponseWriter, r *http.Request, bot botRecord) {
+	ctx := r.Context()
 	cred, valid := g.repo.telegramCredentials(bot)
 	if !valid {
 		adminError(w, 400, "Invalid Telegram bot credentials")

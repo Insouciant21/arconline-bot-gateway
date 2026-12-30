@@ -11,6 +11,7 @@ import { M3eShape } from "@m3e/react/shape";
 import { M3eSplitButton } from "@m3e/react/split-button";
 import { M3eSwitch } from "@m3e/react/switch";
 import { M3eTooltip } from "@m3e/react/tooltip";
+import { BotDebugDialog, type BotDebugMode } from "@/components/bot-debug-dialog";
 import {
   copyToClipboard,
   PLATFORM_LABELS,
@@ -48,6 +49,8 @@ export const BotsView = React.memo(function BotsView({
 }: BotsViewProps) {
   const [platformFilter, setPlatformFilter] = React.useState<"all" | Platform>("all");
   const [query, setQuery] = React.useState("");
+  const [debug, setDebug] = React.useState<{ botId: string; mode: BotDebugMode } | null>(null);
+  const debugBot = debug && bots.find((bot) => bot.id === debug.botId);
 
   const webhookUrlFor = (bot: BotItem) => {
     const base = publicBaseUrl || window.location.origin;
@@ -254,6 +257,14 @@ export const BotsView = React.memo(function BotsView({
                     </M3eSplitButton>
 
                     <M3eMenu id={menuId} positionX="before">
+                      <M3eMenuItem disabled={!bot.enabled} onClick={() => setDebug({ botId: bot.id, mode: "simulate-route" })}>
+                        <M3eIcon slot="icon" variant="rounded" name="alt_route" />
+                        路由模拟
+                      </M3eMenuItem>
+                      <M3eMenuItem disabled={!bot.enabled} onClick={() => setDebug({ botId: bot.id, mode: "test-send" })}>
+                        <M3eIcon slot="icon" variant="rounded" name="send" />
+                        测试发送
+                      </M3eMenuItem>
                       <M3eMenuItem onClick={() => onEditBot(bot)}>
                         <M3eIcon slot="icon" variant="rounded" name="edit" />
                         编辑 Bot 凭据与信息
@@ -302,6 +313,7 @@ export const BotsView = React.memo(function BotsView({
           })}
         </div>
       )}
+      {debugBot && debug ? <BotDebugDialog key={`${debugBot.id}:${debug.mode}`} bot={debugBot} mode={debug.mode} onClose={() => setDebug(null)} /> : null}
     </>
   );
 });
