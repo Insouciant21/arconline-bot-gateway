@@ -482,6 +482,7 @@ export function AdminApp() {
             allowedScenes: grant.allowedScenes,
             allowProactive: grant.allowProactive,
             proactiveScenes: grant.proactiveScenes,
+            alertTarget: grant.alertTarget,
             priority: grant.priority,
           }),
         },

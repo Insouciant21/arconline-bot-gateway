@@ -26,6 +26,7 @@ import {
   type Platform,
   type RoutingPreview,
   type Scene,
+  type WorkerAlertTarget,
   type WorkerItem,
 } from "@/lib/api";
 
@@ -545,9 +546,12 @@ export function GrantEditorDialog({
   const [proactiveScenes, setProactiveScenes] = React.useState<Scene[]>(initialMatched?.proactiveScenes ?? ["c2c"]);
   const [grantPriority, setGrantPriority] = React.useState<number | null>(initialMatched?.priority ?? 100);
   const [grantEnabled, setGrantEnabled] = React.useState(initialMatched?.enabled ?? true);
+  const [alertTarget, setAlertTarget] = React.useState<WorkerAlertTarget>(initialMatched?.alertTarget ?? { scene: "c2c", targetId: "" });
   const [saving, setSaving] = React.useState(false);
   const [errorText, setErrorText] = React.useState("");
-  const scenes = scenesForPlatform(bots.find((bot) => bot.id === grantBotId)?.platform ?? "telegram");
+  const platform = bots.find((bot) => bot.id === grantBotId)?.platform ?? "telegram";
+  const scenes = scenesForPlatform(platform);
+  const isAlert = workers.some((worker) => worker.id === grantWorkerId && worker.builtIn);
 
   function sceneChips(values: Scene[], setValues: (value: Scene[]) => void, label: string) {
     return <M3eFilterChipSet multi aria-label={label}>
@@ -571,6 +575,7 @@ export function GrantEditorDialog({
     setProactiveScenes(matched?.proactiveScenes ?? ["c2c"]);
     setGrantPriority(matched?.priority ?? 100);
     setGrantEnabled(matched?.enabled ?? true);
+    setAlertTarget(matched?.alertTarget ?? { scene: "c2c", targetId: "" });
     setErrorText("");
   }
 
@@ -582,16 +587,20 @@ export function GrantEditorDialog({
       setErrorText("请先选择 Bot 与 Worker");
       return;
     }
-    if (allowedScenes.length === 0) {
+    if (isAlert && !alertTarget.targetId.trim()) {
+      setErrorText("请填写接收告警的会话 ID");
+      return;
+    }
+    if (!isAlert && allowedScenes.length === 0) {
       setErrorText("至少选择一个入站或管理场景");
       return;
     }
-    if (grantProactive && proactiveScenes.length === 0) {
+    if (!isAlert && grantProactive && proactiveScenes.length === 0) {
       setErrorText("启用主动推送时，至少选择一个场景");
       return;
     }
     const resolvedPriority = grantPriority === null ? 100 : grantPriority;
-    if (!Number.isSafeInteger(resolvedPriority) || resolvedPriority < 0 || resolvedPriority > 10000) {
+    if (!isAlert && (!Number.isSafeInteger(resolvedPriority) || resolvedPriority < 0 || resolvedPriority > 10000)) {
       setErrorText("优先级必须是 0 到 10000 之间的整数");
       return;
     }
@@ -602,7 +611,11 @@ export function GrantEditorDialog({
         `/admin/grants/${encodeURIComponent(grantBotId)}/${encodeURIComponent(grantWorkerId)}`,
         {
           method: "PUT",
-          body: JSON.stringify({
+          body: JSON.stringify(isAlert ? {
+            enabled: grantEnabled,
+            allowProactive: grantProactive,
+            alertTarget: { ...alertTarget, targetId: alertTarget.targetId.trim() },
+          } : {
             enabled: grantEnabled,
             inboundMode: grantMode,
             commandPrefix: grantPrefix.trim() || null,
@@ -675,85 +688,106 @@ export function GrantEditorDialog({
             </M3eDropdown>
           </div>
 
-          <div className="gw-field-group">
-            <span className="gw-field-label">入站路由模式</span>
-            <div className="gw-mode-grid" role="radiogroup" aria-label="入站路由模式">
-              {ALL_MODES.map((m) => {
-                const selected = grantMode === m;
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={`gw-mode-option${selected ? " selected" : ""}`}
-                    onClick={() => setGrantMode(m)}
-                  >
-                    <span className="gw-mode-option-head">
-                      <M3eIcon variant="rounded" name={MODE_ICONS[m]} filled={selected} />
-                      {MODE_LABELS[m]}
-                    </span>
-                    <small>{MODE_DESCRIPTIONS[m]}</small>
-                  </button>
-                );
-              })}
+          {isAlert ? (
+            <div className="gw-form-row-2">
+              <M3eDropdown label="接收场景" value={alertTarget.scene} onChange={(e) => {
+                const scene = (e.currentTarget as unknown as { value: string }).value;
+                if (scene === "c2c" || scene === "group") setAlertTarget({ ...alertTarget, scene });
+              }}>
+                <M3eOption value="c2c">私聊</M3eOption>
+                <M3eOption value="group">群聊</M3eOption>
+              </M3eDropdown>
+              <M3eTextField
+                label={platform === "qq" ? (alertTarget.scene === "c2c" ? "用户 OpenID" : "群 OpenID") : "Telegram Chat ID"}
+                hintText={platform === "qq" ? "填写此 Bot 收到的会话 OpenID" : "私聊为正数，群聊为负数"}
+                hideSubscript="never"
+                value={alertTarget.targetId}
+                onInput={(e) => setAlertTarget({ ...alertTarget, targetId: (e.currentTarget as unknown as { value: string }).value })}
+              />
             </div>
-          </div>
+          ) : (
+            <>
+              <div className="gw-field-group">
+                <span className="gw-field-label">入站路由模式</span>
+                <div className="gw-mode-grid" role="radiogroup" aria-label="入站路由模式">
+                  {ALL_MODES.map((m) => {
+                    const selected = grantMode === m;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`gw-mode-option${selected ? " selected" : ""}`}
+                        onClick={() => setGrantMode(m)}
+                      >
+                        <span className="gw-mode-option-head">
+                          <M3eIcon variant="rounded" name={MODE_ICONS[m]} filled={selected} />
+                          {MODE_LABELS[m]}
+                        </span>
+                        <small>{MODE_DESCRIPTIONS[m]}</small>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-          <div className="gw-form-row-2">
-            <M3eTextField
-              label="命令前缀覆盖（可选）"
-              placeholder="/arc"
-              hintText="留空沿用 Manifest namespace"
-              hideSubscript="never"
-              value={grantPrefix}
-              onInput={(e) => setGrantPrefix((e.currentTarget as unknown as { value: string }).value)}
-            />
+              <div className="gw-form-row-2">
+                <M3eTextField
+                  label="命令前缀覆盖（可选）"
+                  placeholder="/arc"
+                  hintText="留空沿用 Manifest namespace"
+                  hideSubscript="never"
+                  value={grantPrefix}
+                  onInput={(e) => setGrantPrefix((e.currentTarget as unknown as { value: string }).value)}
+                />
 
-            <M3eNumberField
-              label="优先级（越小越优先）"
-              hintText="0–10000，留空默认 100"
-              hideSubscript="never"
-              min={0}
-              max={10000}
-              step={1}
-              value={grantPriority}
-              onInput={(e) => {
-                const val = (e.currentTarget as unknown as { value: number | null }).value;
-                if (val === null) setGrantPriority(null);
-                else if (typeof val === "number" && !Number.isNaN(val)) setGrantPriority(val);
-              }}
-              onChange={(e) => {
-                const val = (e.currentTarget as unknown as { value: number | null }).value;
-                if (val === null) setGrantPriority(null);
-                else if (typeof val === "number" && !Number.isNaN(val)) setGrantPriority(val);
-              }}
-            />
-          </div>
+                <M3eNumberField
+                  label="优先级（越小越优先）"
+                  hintText="0–10000，留空默认 100"
+                  hideSubscript="never"
+                  min={0}
+                  max={10000}
+                  step={1}
+                  value={grantPriority}
+                  onInput={(e) => {
+                    const val = (e.currentTarget as unknown as { value: number | null }).value;
+                    if (val === null) setGrantPriority(null);
+                    else if (typeof val === "number" && !Number.isNaN(val)) setGrantPriority(val);
+                  }}
+                  onChange={(e) => {
+                    const val = (e.currentTarget as unknown as { value: number | null }).value;
+                    if (val === null) setGrantPriority(null);
+                    else if (typeof val === "number" && !Number.isNaN(val)) setGrantPriority(val);
+                  }}
+                />
+              </div>
 
-          <div className="gw-field-group">
-            <span className="gw-field-label">入站与管理场景</span>
-            {sceneChips(allowedScenes, setAllowedScenes, "入站与管理场景")}
-          </div>
+              <div className="gw-field-group">
+                <span className="gw-field-label">入站与管理场景</span>
+                {sceneChips(allowedScenes, setAllowedScenes, "入站与管理场景")}
+              </div>
 
-          <div className="gw-switch-row">
-            <div className="gw-switch-text">
-              <strong>暴露顶层命令别名</strong>
-              <small>关闭后仅允许前缀调用</small>
-            </div>
-            <M3eSwitch
-              icons="both"
-              checked={grantExposeAliases}
-              onChange={(e) =>
-                setGrantExposeAliases((e.currentTarget as unknown as { checked: boolean }).checked)
-              }
-            />
-          </div>
+              <div className="gw-switch-row">
+                <div className="gw-switch-text">
+                  <strong>暴露顶层命令别名</strong>
+                  <small>关闭后仅允许前缀调用</small>
+                </div>
+                <M3eSwitch
+                  icons="both"
+                  checked={grantExposeAliases}
+                  onChange={(e) =>
+                    setGrantExposeAliases((e.currentTarget as unknown as { checked: boolean }).checked)
+                  }
+                />
+              </div>
+            </>
+          )}
 
           <div className="gw-switch-row">
             <div className="gw-switch-text">
               <strong>允许主动推送</strong>
-              <small>允许调用 /v1/bots/:botId/messages</small>
+              <small>{isAlert ? "向上面配置的会话推送巡检告警" : "允许调用 /v1/bots/:botId/messages"}</small>
             </div>
             <M3eSwitch
               icons="both"
@@ -764,18 +798,20 @@ export function GrantEditorDialog({
             />
           </div>
 
-          {grantProactive ? (
+          {!isAlert && grantProactive ? (
             <div className="gw-field-group">
               <span className="gw-field-label">主动推送允许场景</span>
               {sceneChips(proactiveScenes, setProactiveScenes, "主动推送允许场景")}
             </div>
           ) : null}
 
-          <div className="gw-switch-row">
-            <div className="gw-switch-text"><strong>允许平台管理操作</strong><small>包括消息管理、群管理和 QQ 图片素材</small></div>
-            <M3eSwitch checked={grantManage}
-              onChange={(e) => setGrantManage((e.currentTarget as unknown as { checked: boolean }).checked)} />
-          </div>
+          {!isAlert && (
+            <div className="gw-switch-row">
+              <div className="gw-switch-text"><strong>允许平台管理操作</strong><small>包括消息管理、群管理和 QQ 图片素材</small></div>
+              <M3eSwitch checked={grantManage}
+                onChange={(e) => setGrantManage((e.currentTarget as unknown as { checked: boolean }).checked)} />
+            </div>
+          )}
 
           <div className="gw-switch-row">
             <div className="gw-switch-text">

@@ -177,22 +177,24 @@ export const WorkersView = React.memo(function WorkersView({
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span className={`gw-status-pill ${worker.enabled ? "on" : "off"}`}>
-                      <span className="gw-dot" />
-                      {worker.enabled ? "启用" : "停用"}
-                    </span>
-                    <M3eSwitch
-                      icons="both"
-                      checked={worker.enabled}
-                      disabled={toggling}
-                      aria-label={`切换 Worker ${worker.id} 启用状态`}
-                      onChange={(e) => {
-                        const checked = (e.currentTarget as unknown as { checked: boolean }).checked;
-                        onToggleWorker(worker, checked);
-                      }}
-                    />
-                  </div>
+                  {!worker.builtIn && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span className={`gw-status-pill ${worker.enabled ? "on" : "off"}`}>
+                        <span className="gw-dot" />
+                        {worker.enabled ? "启用" : "停用"}
+                      </span>
+                      <M3eSwitch
+                        icons="both"
+                        checked={worker.enabled}
+                        disabled={toggling}
+                        aria-label={`切换 Worker ${worker.id} 启用状态`}
+                        onChange={(e) => {
+                          const checked = (e.currentTarget as unknown as { checked: boolean }).checked;
+                          onToggleWorker(worker, checked);
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="gw-entity-body">
@@ -300,52 +302,54 @@ export const WorkersView = React.memo(function WorkersView({
                   ) : null}
                 </div>
 
-                <div className="gw-entity-actions">
-                  <div className="gw-action-row">
-                    {worker.endpointUrl ? (
+                {!worker.builtIn && (
+                  <div className="gw-entity-actions">
+                    <div className="gw-action-row">
+                      {worker.endpointUrl ? (
+                        <M3eButton
+                          variant="tonal"
+                          size="small"
+                          loading={pinging}
+                          disabled={pinging}
+                          onClick={() => onPingWorker(worker)}
+                        >
+                          <M3eIcon slot="icon" variant="rounded" name="speed" />
+                          探测 / 同步
+                        </M3eButton>
+                      ) : null}
                       <M3eButton
-                        variant="tonal"
+                        variant="outlined"
                         size="small"
-                        loading={pinging}
-                        disabled={pinging}
-                        onClick={() => onPingWorker(worker)}
+                        loading={rotating}
+                        disabled={rotating}
+                        onClick={() => onRotateToken(worker)}
                       >
-                        <M3eIcon slot="icon" variant="rounded" name="speed" />
-                        探测 / 同步
+                        <M3eIcon slot="icon" variant="rounded" name="vpn_key" />
+                        轮换 Token
                       </M3eButton>
-                    ) : null}
-                    <M3eButton
-                      variant="outlined"
-                      size="small"
-                      loading={rotating}
-                      disabled={rotating}
-                      onClick={() => onRotateToken(worker)}
-                    >
-                      <M3eIcon slot="icon" variant="rounded" name="vpn_key" />
-                      轮换 Token
-                    </M3eButton>
-                  </div>
+                    </div>
 
-                  <div className="gw-action-row">
-                    <M3eIconButton
-                      id={`gw-edit-worker-${worker.id}`}
-                      aria-label="编辑 Worker"
-                      onClick={() => onEditWorker(worker)}
-                    >
-                      <M3eIcon variant="rounded" name="edit" />
-                    </M3eIconButton>
-                    <M3eTooltip htmlFor={`gw-edit-worker-${worker.id}`}>编辑</M3eTooltip>
+                    <div className="gw-action-row">
+                      <M3eIconButton
+                        id={`gw-edit-worker-${worker.id}`}
+                        aria-label="编辑 Worker"
+                        onClick={() => onEditWorker(worker)}
+                      >
+                        <M3eIcon variant="rounded" name="edit" />
+                      </M3eIconButton>
+                      <M3eTooltip htmlFor={`gw-edit-worker-${worker.id}`}>编辑</M3eTooltip>
 
-                    <M3eIconButton
-                      id={`gw-del-worker-${worker.id}`}
-                      aria-label="删除 Worker"
-                      onClick={() => onDeleteWorker(worker)}
-                    >
-                      <M3eIcon variant="rounded" name="delete" />
-                    </M3eIconButton>
-                    <M3eTooltip htmlFor={`gw-del-worker-${worker.id}`}>删除</M3eTooltip>
+                      <M3eIconButton
+                        id={`gw-del-worker-${worker.id}`}
+                        aria-label="删除 Worker"
+                        onClick={() => onDeleteWorker(worker)}
+                      >
+                        <M3eIcon variant="rounded" name="delete" />
+                      </M3eIconButton>
+                      <M3eTooltip htmlFor={`gw-del-worker-${worker.id}`}>删除</M3eTooltip>
+                    </div>
                   </div>
-                </div>
+                )}
               </M3eCard>
             );
           })}
