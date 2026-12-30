@@ -199,7 +199,7 @@ func (g *gateway) syncTelegramBot(w http.ResponseWriter, r *http.Request, bot bo
 		adminError(w, 400, "Invalid Telegram bot credentials")
 		return
 	}
-	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "syncPlatformConfig", BotID: bot.id, Platform: "telegram"})
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "syncPlatformConfig", alertInstance: bot.createdAt, BotID: bot.id, Platform: "telegram"})
 	observed := apiResponse{status: http.StatusOK}
 	defer func() { span.finishPlatform(observed) }()
 	table, err := g.routingTable(ctx, bot.id)

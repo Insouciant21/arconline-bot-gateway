@@ -118,8 +118,12 @@ func (g *gateway) adminSnapshot(ctx context.Context, version int64, reason strin
 	if err != nil {
 		return nil, err
 	}
+	// Runtime views take the health lock. Release the SQLite connection first.
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return json.Marshal(map[string]any{"type": "snapshot", "version": version, "reason": reason,
-		"bots": publicRecords(bots, g.repo.publicBot), "workers": publicRecords(workers, publicWorker), "grants": publicRecords(grants, publicGrant)})
+		"bots": publicRecords(bots, g.adminBotView), "workers": publicRecords(workers, g.adminWorkerView), "grants": publicRecords(grants, publicGrant)})
 }
 
 func (g *gateway) adminStillAuthorized(ctx context.Context, auth adminAuth) bool {

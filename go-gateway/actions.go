@@ -302,7 +302,7 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request, worker workerId
 	tagRequest(ctx, bot.id, worker.id, bot.platform, scene)
 	fp := wireObject{property("op", "action"), property("botId", bot.id), property("action", action)}
 	g.idempotent(r, worker, fp, func() (result apiResponse) {
-		ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: action.text("action"), BotID: bot.id, WorkerID: worker.id, Platform: bot.platform, Scene: scene})
+		ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: action.text("action"), alertInstance: bot.createdAt, BotID: bot.id, WorkerID: worker.id, Platform: bot.platform, Scene: scene})
 		defer func() { span.finishPlatform(result) }()
 		if scene != "" {
 			outgoing := append(wireObject(nil), action...)

@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS workers (
   description TEXT,
   endpoint_url TEXT,
   signing_secret_enc TEXT NOT NULL,
+  previous_signing_secret_enc TEXT,
+  previous_signing_until INTEGER NOT NULL DEFAULT 0,
   api_token_hash TEXT NOT NULL UNIQUE,
   manifest_json TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,

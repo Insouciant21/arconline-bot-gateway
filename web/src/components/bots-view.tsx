@@ -218,6 +218,13 @@ export const BotsView = React.memo(function BotsView({
                           @{bot.meta.botUsername}
                         </M3eChip>
                       ) : null}
+                      {bot.enabled && bot.meta.useWebSocket ? (
+                        <M3eChip title={bot.runtime?.code}>
+                          WebSocket {bot.runtime?.state === "connected" ? "已连接"
+                            : bot.runtime?.state === "stopped" ? "已停止"
+                            : bot.runtime?.state === "reconnecting" ? "重连中" : "连接中"}
+                        </M3eChip>
+                      ) : null}
                       <M3eChip>
                         <M3eIcon slot="icon" variant="rounded" name="hub" />
                         {activeGrantCount} / {botGrants.length} 授权

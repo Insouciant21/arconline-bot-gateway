@@ -64,6 +64,11 @@ func run(qq *qqClient) error {
 	defer repo.db.Close()
 	g := newGatewayService(repo, store, qq)
 	g.admin.access = access
+	g.alerts, err = newGatewayAlerts(qq.api, repo.db)
+	if err != nil {
+		return err
+	}
+	g.monitor.alerts = g.alerts
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithCancel(sigCtx)
@@ -81,6 +86,8 @@ func run(qq *qqClient) error {
 	maintenance.Go(func() { repo.pruneState(ctx) })
 	maintenance.Go(func() { g.monitor.run(ctx) })
 	maintenance.Go(func() { g.runQQSockets(ctx) })
+	maintenance.Go(func() { g.runWorkerHealth(ctx) })
+	maintenance.Go(func() { g.alerts.run(ctx) })
 	maintenance.Go(func() {
 		tick := time.NewTicker(time.Minute)
 		defer tick.Stop()

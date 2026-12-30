@@ -4,12 +4,20 @@ export type Platform = "qq" | "telegram";
 export type Scene = "c2c" | "group" | "channel" | "channelDm";
 export type InboundMode = "commands" | "default" | "exclusive" | "disabled";
 
+interface RuntimeStatus<T extends string> {
+  state: T;
+  checkedAt: string;
+  code?: string;
+  latencyMs?: number;
+}
+
 export interface BotItem {
   id: string;
   platform: Platform;
   label: string | null;
   meta: { appId?: string; botUsername?: string; extendedReplyGroups?: string[]; useWebSocket?: boolean; webSocketIntents?: number };
   enabled: boolean;
+  runtime?: RuntimeStatus<"connecting" | "connected" | "reconnecting" | "stopped">;
   createdAt: string;
   updatedAt: string;
 }
@@ -37,6 +45,8 @@ export interface WorkerItem {
   endpointUrl: string | null;
   manifest: WorkerManifest | null;
   enabled: boolean;
+  health?: RuntimeStatus<"healthy" | "degraded" | "unreachable">;
+  signingOverlapUntil?: string;
   createdAt: string;
   updatedAt: string;
 }

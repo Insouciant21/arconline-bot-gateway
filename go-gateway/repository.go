@@ -87,6 +87,8 @@ func migrateDatabase(db *sql.DB) error {
 		{"grants", "allow_manage", "INTEGER NOT NULL DEFAULT 0"},
 		{"callback_routes", "thread_id", "INTEGER"},
 		{"callback_routes", "message_id", "TEXT"},
+		{"workers", "previous_signing_secret_enc", "TEXT"},
+		{"workers", "previous_signing_until", "INTEGER NOT NULL DEFAULT 0"},
 		{"reply_sessions", "has_delivered", "INTEGER NOT NULL DEFAULT 0"},
 		{"reply_sessions", "stream_json", "TEXT"},
 	} {

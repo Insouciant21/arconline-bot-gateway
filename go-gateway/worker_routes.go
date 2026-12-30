@@ -137,7 +137,7 @@ func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRec
 		attachments = 1
 		kind = message.text("mediaType")
 	}
-	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (" + kind + ")", BotID: bot.id, WorkerID: worker.id,
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (" + kind + ")", alertInstance: bot.createdAt, BotID: bot.id, WorkerID: worker.id,
 		Platform: bot.platform, Scene: target.scene, MessageCount: max(messageCount(message), len(target.textParts)), AttachmentCount: attachments})
 	defer func() { span.finishPlatform(result) }()
 	authorize := func() apiResponse {

@@ -60,7 +60,8 @@ func (g *gateway) adminTestSend(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
 	tagRequest(ctx, bot.id, "", bot.platform, target.scene)
-	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "adminTestSend", MessageCount: 1})
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "adminTestSend", alertInstance: bot.createdAt,
+		BotID: bot.id, Platform: bot.platform, Scene: target.scene, MessageCount: 1})
 	conversation, failure := g.resolveTarget(ctx, bot, target.scene, target.conversation)
 	if failure.status != 0 {
 		span.finishPlatform(failure)

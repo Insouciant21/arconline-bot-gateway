@@ -54,7 +54,7 @@ func (g *gateway) downloadInbound(w http.ResponseWriter, r *http.Request, worker
 	}
 	tagRequest(ctx, bot.id, worker.id, bot.platform, token.Scene)
 	tagTrace(ctx, token.TraceID)
-	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "getFile"})
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "getFile", alertInstance: bot.createdAt})
 	observed := &observedResponse{ResponseWriter: w, span: span}
 	w = observed
 	upstreamStatus := 0

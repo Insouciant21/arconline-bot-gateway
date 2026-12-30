@@ -114,6 +114,11 @@ docker compose up -d --build
 
 ## 管理后台认证与反向代理
 
+Go 网关默认每 5 分钟对已启用且有 Endpoint 的 Worker 做一次签名探测，管理台显示最近状态。可用 `WORKER_HEALTH_INTERVAL_MS` 调整间隔（最短 30 秒，设为 `0` 停止定时探测）。自动探测只检查健康状态；「探测 / 同步」也会同步 Manifest。
+
+- 设置 `GATEWAY_METRICS_TOKEN` 开启 Prometheus `GET /metrics`，采集器用 `Authorization: Bearer <token>` 请求。指标包含请求阶段、耗时、SQLite 队列与写入失败量、QQ WebSocket 和 Worker 状态。请求阶段指标按类型、平台及结果聚合。
+- 设置 `GATEWAY_ALERT_WEBHOOK_URL` 通过公网 HTTPS 接收 JSON 故障与恢复通知，可配 `GATEWAY_ALERT_WEBHOOK_TOKEN`。通知覆盖 QQ WebSocket 断连、Worker 持续探测或投递失败、平台 HTTP 401 及 SQLite 监控写入失败。接收方应把 `kind`、`target`、`state`、`code` 用于告警关联，网关会对未确认的通知短暂退避重发。
+
 管理台「监控」默认查询最近 24 小时，可按时间、平台、Bot、Worker、方向和结果筛选。点击请求 ID 可查看 Webhook 验证、消息路由、Worker 响应和平台投递的时间线。使用已签发回复令牌的异步回调带有自己的 `X-Request-Id`，也会出现在原消息的时间线里。入口耗时计到响应就绪，各后台调用计到操作结束。
 
 监控记录批量写入 `DB_PATH` 指定的 SQLite 数据库。Compose 将其保存在挂载的 `./data` 目录，重启和重建容器后可以继续查询历史。最多保留 7 天和 50,000 条操作记录，每页返回最多 100 条。已写入的进行中记录会在重启后标为「已中断」。历史仅向通过后台认证的管理员开放，字段包括脱敏路由和操作、Bot/Worker ID、错误码、场景、耗时、消息或媒体计数及送达状态。

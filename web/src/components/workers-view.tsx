@@ -247,6 +247,21 @@ export const WorkersView = React.memo(function WorkersView({
                       {ping.text}
                     </span>
                   ) : null}
+                  {worker.enabled && worker.endpointUrl ? (
+                    <span className={`gw-status-pill ${worker.health?.state === "healthy" ? "on" : worker.health ? "error" : "off"}`}
+                      title={worker.health?.code}>
+                      {worker.health?.state === "healthy" ? "巡检正常"
+                        : worker.health?.state === "unreachable" ? "连续巡检失败"
+                        : worker.health?.state === "degraded" ? "巡检失败" : "暂无巡检结果"}
+                      {worker.health?.latencyMs != null && worker.health.state === "healthy"
+                        ? `（${worker.health.latencyMs} ms）` : null}
+                    </span>
+                  ) : null}
+                  {worker.signingOverlapUntil && Date.parse(worker.signingOverlapUntil) > Date.now() ? (
+                    <span className="gw-status-pill off">
+                      签名过渡至 {new Date(worker.signingOverlapUntil).toLocaleString()}
+                    </span>
+                  ) : null}
 
                   {worker.manifest?.commands.length ? (
                     <M3eExpansionPanel className="gw-manifest-panel">

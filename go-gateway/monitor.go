@@ -14,6 +14,7 @@ import (
 )
 
 type requestRecord struct {
+	alertInstance   string
 	ID              string   `json:"id"`
 	RequestID       string   `json:"requestId"`
 	TraceID         string   `json:"traceId"`
@@ -43,13 +44,16 @@ type requestRecord struct {
 const maxPendingRequests = 2000
 
 type requestMonitor struct {
-	db          *sql.DB
-	mu          sync.Mutex
-	flushMu     sync.Mutex
-	order       []string
-	pending     map[string]requestRecord
-	dropped     uint64
-	writeFailed bool
+	db            *sql.DB
+	mu            sync.Mutex
+	flushMu       sync.Mutex
+	order         []string
+	pending       map[string]requestRecord
+	dropped       uint64
+	writeFailed   bool
+	writeFailures uint64
+	metrics       *gatewayMetrics
+	alerts        *gatewayAlerts
 }
 
 func (m *requestMonitor) enqueue(record requestRecord) {
@@ -85,8 +89,12 @@ func (m *requestMonitor) flush(ctx context.Context) {
 			log.Print("could not write request history")
 		}
 		m.writeFailed = true
+		if ctx.Err() == nil {
+			m.alerts.observe("history_sqlite", "", "SQLITE_WRITE_FAILED", true, 3)
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		m.writeFailures++
 		for _, record := range batch {
 			if _, exists := m.pending[record.ID]; exists {
 				continue
@@ -101,6 +109,7 @@ func (m *requestMonitor) flush(ctx context.Context) {
 		return
 	}
 	m.writeFailed = false
+	m.alerts.observe("history_sqlite", "", "", false, 3)
 }
 
 func (m *requestMonitor) run(ctx context.Context) {
@@ -195,6 +204,9 @@ func (s *requestSpan) finishPlatform(result apiResponse) {
 
 func (s *requestSpan) finishWithStatus(status int, failed bool) {
 	s.update(func(r *requestRecord) {
+		if r.DurationMS != nil {
+			return
+		}
 		if status > 0 {
 			r.HTTPStatus = &status
 		}
@@ -210,6 +222,15 @@ func (s *requestSpan) finishWithStatus(status int, failed bool) {
 		}
 		duration := float64(time.Since(s.started).Microseconds()) / 1000
 		r.DurationMS = &duration
+		if s.monitor.metrics != nil {
+			s.monitor.metrics.record(*r)
+		}
+		if r.Kind == "worker" && r.Operation == "POST event" && r.alertInstance != "" {
+			s.monitor.alerts.observeKey(alertKey{kind: "worker_delivery", target: r.WorkerID, instance: r.alertInstance}, r.Code, failed || r.Outcome == "error", 3)
+		}
+		if r.Kind == "platform" && r.BotID != "" && r.alertInstance != "" && (status == 401 || !failed && r.Outcome == "ok") {
+			s.monitor.alerts.observeKey(alertKey{kind: "platform_auth", target: r.BotID, instance: r.alertInstance}, "PLATFORM_UNAUTHORIZED", status == 401, 1)
+		}
 	})
 }
 

@@ -49,6 +49,8 @@ type workerManifest struct {
 type workerRecord struct {
 	id, name, signing, hash, createdAt, updatedAt string
 	description, endpoint                         *string
+	previousSigning                               *string
+	previousSigningUntil                          int64
 	manifest                                      *workerManifest
 	enabled                                       bool
 }
@@ -158,12 +160,12 @@ func commandInScene(spec *commandSpec, scene string) bool {
 	return spec == nil || len(spec.Scenes) == 0 || oneOf(scene, spec.Scenes...)
 }
 
-const workerColumns = "id, name, description, endpoint_url, signing_secret_enc, api_token_hash, manifest_json, enabled, created_at, updated_at"
+const workerColumns = "id, name, description, endpoint_url, signing_secret_enc, api_token_hash, manifest_json, enabled, created_at, updated_at, previous_signing_secret_enc, previous_signing_until"
 
 func scanWorker(row rowScanner) (workerRecord, error) {
 	var w workerRecord
 	var manifest *string
-	err := row.Scan(&w.id, &w.name, &w.description, &w.endpoint, &w.signing, &w.hash, &manifest, &w.enabled, &w.createdAt, &w.updatedAt)
+	err := row.Scan(&w.id, &w.name, &w.description, &w.endpoint, &w.signing, &w.hash, &manifest, &w.enabled, &w.createdAt, &w.updatedAt, &w.previousSigning, &w.previousSigningUntil)
 	if err == nil && manifest != nil {
 		if value, err := decodeWire([]byte(*manifest)); err == nil {
 			w.manifest = normalizeManifest(wireRecord(value))
@@ -248,8 +250,15 @@ type workerHTTPError struct {
 
 func (e *workerHTTPError) Error() string { return e.message }
 
+func workerSignature(secret []byte, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	_, _ = io.WriteString(mac, timestamp+".")
+	_, _ = mac.Write(body)
+	return "v1=" + hex.EncodeToString(mac.Sum(nil))
+}
+
 func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, deliveryID string, envelope any, validate func(wireObject) bool) (value wireObject, httpStatus int, latencyMS int64, problem error) {
-	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "worker", Operation: "POST " + action, WorkerID: worker.id})
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "worker", Operation: "POST " + action, alertInstance: worker.createdAt, WorkerID: worker.id})
 	defer func() {
 		if problem != nil {
 			code := "WORKER_FAILED"
@@ -286,10 +295,9 @@ func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, d
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	ts := strconv.FormatInt(time.Now().Unix(), 10)
-	mac := hmac.New(sha256.New, secret)
-	_, _ = io.WriteString(mac, ts+".")
-	_, _ = mac.Write(raw)
+	now := time.Now()
+	ts := strconv.FormatInt(now.Unix(), 10)
+	signature := workerSignature(secret, ts, raw)
 	if deliveryID == "" {
 		deliveryID = "ping_" + ts
 	}
@@ -303,7 +311,15 @@ func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, d
 	req.Header.Set("X-Gateway-Action", action)
 	req.Header.Set("X-Gateway-Timestamp", ts)
 	req.Header.Set("X-Gateway-Delivery-Id", deliveryID)
-	req.Header.Set("X-Gateway-Signature", "v1="+hex.EncodeToString(mac.Sum(nil)))
+	req.Header.Set("X-Gateway-Signature", signature)
+	if worker.previousSigning != nil && now.UnixMilli() < worker.previousSigningUntil {
+		previous, err := g.repo.decrypt(*worker.previousSigning)
+		if err != nil {
+			return nil, 0, 0, &workerHTTPError{code: "WORKER_SIGNING_FAILED", message: "Previous Worker signing secret is unavailable"}
+		}
+		req.Header.Set("X-Gateway-Signature", workerSignature(previous, ts, raw))
+		req.Header.Set("X-Gateway-Signature-Next", signature)
+	}
 	started := time.Now()
 	resp, err := g.workerAPI.Do(req)
 	latency := time.Since(started).Milliseconds()

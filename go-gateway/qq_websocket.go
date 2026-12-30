@@ -52,6 +52,7 @@ func (g *gateway) runQQSockets(ctx context.Context) {
 					socket.stop()
 					<-socket.done
 					delete(running, id)
+					g.socketStatus(id, "", "")
 				}
 			}
 			for id, cred := range configured {
@@ -61,6 +62,7 @@ func (g *gateway) runQQSockets(ctx context.Context) {
 				socketCtx, stop := context.WithCancel(ctx)
 				socket := qqSocketService{cred: cred, stop: stop, done: make(chan struct{})}
 				running[id] = socket
+				g.socketStatus(id, "connecting", "")
 				group.Go(func() {
 					defer close(socket.done)
 					g.keepQQSocket(socketCtx, id, cred)
@@ -99,8 +101,10 @@ func (g *gateway) keepQQSocket(ctx context.Context, id string, cred qqCredential
 		}
 		g.recordSocketState(ctx, id, monitorCode, "error")
 		if code == 4914 || code == 4915 {
+			g.socketStatus(id, "stopped", monitorCode)
 			return
 		}
+		g.socketStatus(id, "reconnecting", monitorCode)
 		invalidToken = ""
 		if code == 4004 || code == 4006 || code == 4007 || code >= 4900 && code <= 4913 {
 			session = qqSocketSession{}
@@ -244,6 +248,7 @@ func (g *gateway) readQQSocket(ctx context.Context, conn *websocket.Conn, botID 
 					ready = true
 					hello.Stop()
 					g.recordSocketState(ctx, botID, "QQ_WS_"+frame.payload.text("t"), "ok")
+					g.socketStatus(botID, "connected", "")
 				default:
 					if session.id != "" {
 						if err := g.acceptQQSocketEvent(ctx, botID, cred, frame.payload, session.user); err != nil {

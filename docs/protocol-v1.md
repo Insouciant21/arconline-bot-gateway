@@ -40,6 +40,9 @@
 | `X-Gateway-Timestamp` | Unix 秒级时间戳（十进制整数字符串） |
 | `X-Gateway-Delivery-Id` | 投递幂等 ID（`event` 对应平台事件 ID，如 QQ `event_id` 或 `tg:<update_id>`） |
 | `X-Gateway-Signature` | `v1=<hex(HMAC-SHA256(signingSecret, "${timestamp}.${rawBody}"))>` |
+| `X-Gateway-Signature-Next` | 签名密钥过渡期间存在，格式相同，以新密钥计算 |
+
+Go 管理台编辑 Worker 时可选择保留旧签名 30 分钟，管理 API `PATCH /admin/workers/:id` 可用 `signingOverlapSeconds` 指定 0–86400 秒。过渡期间常规签名头沿用旧密钥，Worker 可用新密钥验证 `X-Gateway-Signature-Next`，过渡结束后新密钥接管常规签名头。两个签名使用同一时间戳及原始请求体，原有时间窗口及投递去重规则适用于两种签名。需立即撤销旧密钥时使用 0 秒。
 
 **Worker 侧必须执行的校验**：
 1. 校验 `X-Gateway-Timestamp` 为合法整数且 `|nowSec - ts| <= 300`（±5 分钟防重放）；
