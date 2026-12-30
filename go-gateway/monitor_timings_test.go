@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -132,7 +133,7 @@ func TestQQMediaTimingsRecordFallbackAndChunkedStages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		g := newGatewayService(repo, store, mockQQClient(t, mock.URL))
+		g := newGatewayService(repo, store, monitorMockQQClient(t, mock.URL))
 		g.publicBase = "https://gw.example.test"
 		t.Cleanup(store.close)
 
@@ -217,7 +218,7 @@ func TestQQMediaTimingsRecordFallbackAndChunkedStages(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(store.close)
-		g := newGatewayService(repo, store, mockQQClient(t, mock.URL))
+		g := newGatewayService(repo, store, monitorMockQQClient(t, mock.URL))
 		ctx, span := g.beginSpan(t.Context(), requestRecord{Kind: "platform", Operation: "sendMessage (file)"})
 		msg := wireObject{
 			property("type", "media"), property("mediaType", "file"),
@@ -253,6 +254,35 @@ func TestQQMediaTimingsRecordFallbackAndChunkedStages(t *testing.T) {
 	})
 }
 
+func monitorMockQQClient(t *testing.T, rawURL string) *qqClient {
+	t.Helper()
+	mock, err := url.Parse(rawURL)
+	if err != nil || mock.Scheme != "http" || mock.Hostname() != "127.0.0.1" {
+		t.Fatal("expected a local HTTP mock origin", err)
+	}
+	q := newQQClient()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	t.Cleanup(transport.CloseIdleConnections)
+	rewrite := roundTripFuncMonitor(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Hostname() {
+		case "api.bot.qq.com", "bots.qq.com", "cos.example.com", "cdn.example.com":
+			cloned := r.Clone(r.Context())
+			cloned.URL.Scheme, cloned.URL.Host, cloned.Host = mock.Scheme, mock.Host, mock.Host
+			return transport.RoundTrip(cloned)
+		default:
+			return nil, errors.New("unexpected mock request host")
+		}
+	})
+	q.api.Transport = rewrite
+	q.public.Transport = rewrite
+	return q
+}
+
+type roundTripFuncMonitor func(*http.Request) (*http.Response, error)
+
+func (f roundTripFuncMonitor) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 type staticReader struct {
 	data []byte
 	off  int
@@ -281,7 +311,7 @@ func TestConcurrentTimingsAndFlush(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer repo.db.Close()
-	g := newGatewayService(repo, nil, mockQQClient(t, "http://127.0.0.1:1"))
+	g := newGatewayService(repo, nil, monitorMockQQClient(t, "http://127.0.0.1:1"))
 	ctx, span := g.beginSpan(t.Context(), requestRecord{Kind: "platform", Operation: "sendMessage (image)"})
 
 	stop := make(chan struct{})
