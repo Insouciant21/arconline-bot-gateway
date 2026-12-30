@@ -1,6 +1,9 @@
 import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
 import { M3eCard } from "@m3e/react/card";
+import { M3eDropdown } from "@m3e/react/dropdown";
+import { M3eOption } from "@m3e/react/option";
+import { M3eTextField } from "@m3e/react/text-field";
 import { apiFetch, copyToClipboard, PLATFORM_LABELS, SCENE_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
 import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "../../../src/core/request-monitor.js";
 
@@ -73,6 +76,13 @@ const time = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
 const initialFilters = { hours: "24", kind: "", platform: "", botId: "", workerId: "", outcome: "" };
+// M3E treats an empty option value as an empty selection and hides its label, so "all" needs a sentinel.
+// Bot and Worker IDs only allow letters, digits, underscore and hyphen, so "*" cannot collide with an ID.
+const ALL_FILTER_VALUE = "*";
+
+function fieldValue(event: Event): string {
+  return (event.currentTarget as unknown as { value: string }).value;
+}
 
 function RecordTime({ value }: { value: number }) {
   const iso = new Date(value).toISOString();
@@ -179,6 +189,10 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
     setCursors([]);
   }
 
+  function selectFilter(key: keyof typeof initialFilters, value: string) {
+    filterBy(key, value === ALL_FILTER_VALUE ? "" : value);
+  }
+
   function showRequest(id: string) {
     setSearch(id);
     setRequestId(id);
@@ -200,40 +214,62 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
           <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(traceId)}>复制 ID</M3eButton>
           <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
         </div> : <>
-          <div className="gw-monitor-filters">
-            <label>时间 <select value={filters.hours} onChange={(e) => filterBy("hours", e.target.value)}>
-              <option value="0.25">最近 15 分钟</option>
-              <option value="1">最近 1 小时</option>
-              <option value="24">最近 24 小时</option>
-              <option value="168">最近 7 天</option>
-            </select></label>
-            <label>平台 <select value={filters.platform} onChange={(e) => filterBy("platform", e.target.value)}>
-              <option value="">全部</option>
-              {Object.entries(PLATFORM_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select></label>
-            <label>Bot <select value={filters.botId} onChange={(e) => filterBy("botId", e.target.value)}>
-              <option value="">全部</option>
+          <div className="gw-monitor-filters gw-monitor-filter-grid">
+            <M3eDropdown label="时间" hideSubscript="always" value={filters.hours}
+              onChange={(e) => filterBy("hours", fieldValue(e))}>
+              <M3eOption value="0.25">最近 15 分钟</M3eOption>
+              <M3eOption value="1">最近 1 小时</M3eOption>
+              <M3eOption value="24">最近 24 小时</M3eOption>
+              <M3eOption value="168">最近 7 天</M3eOption>
+            </M3eDropdown>
+            <M3eDropdown label="平台" hideSubscript="always" value={filters.platform || ALL_FILTER_VALUE}
+              onChange={(e) => selectFilter("platform", fieldValue(e))}>
+              <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
+              {Object.entries(PLATFORM_LABELS).map(([value, label]) => (
+                <M3eOption key={value} value={value}>{label}</M3eOption>
+              ))}
+            </M3eDropdown>
+            <M3eDropdown label="Bot" hideSubscript="always" value={filters.botId || ALL_FILTER_VALUE}
+              onChange={(e) => selectFilter("botId", fieldValue(e))}>
+              <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
               {bots.filter((bot) => !filters.platform || bot.platform === filters.platform)
-                .map((bot) => <option key={bot.id} value={bot.id}>{bot.label || bot.id}</option>)}
-            </select></label>
-            <label>Worker <select value={filters.workerId} onChange={(e) => filterBy("workerId", e.target.value)}>
-              <option value="">全部</option>
-              {workers.map((worker) => <option key={worker.id} value={worker.id}>{worker.name || worker.id}</option>)}
-            </select></label>
-            <label>方向 <select value={filters.kind} onChange={(e) => filterBy("kind", e.target.value)}>
-              <option value="">全部</option>
-              {Object.entries(KIND_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select></label>
-            <label>结果 <select value={filters.outcome} onChange={(e) => filterBy("outcome", e.target.value)}>
-              <option value="">全部</option>
-              {Object.entries(OUTCOMES).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}
-            </select></label>
+                .map((bot) => <M3eOption key={bot.id} value={bot.id}>{bot.label || bot.id}</M3eOption>)}
+            </M3eDropdown>
+            <M3eDropdown label="Worker" hideSubscript="always" value={filters.workerId || ALL_FILTER_VALUE}
+              onChange={(e) => selectFilter("workerId", fieldValue(e))}>
+              <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
+              {workers.map((worker) => (
+                <M3eOption key={worker.id} value={worker.id}>{worker.name || worker.id}</M3eOption>
+              ))}
+            </M3eDropdown>
+            <M3eDropdown label="方向" hideSubscript="always" value={filters.kind || ALL_FILTER_VALUE}
+              onChange={(e) => selectFilter("kind", fieldValue(e))}>
+              <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
+              {Object.entries(KIND_LABELS).map(([value, label]) => (
+                <M3eOption key={value} value={value}>{label}</M3eOption>
+              ))}
+            </M3eDropdown>
+            <M3eDropdown label="结果" hideSubscript="always" value={filters.outcome || ALL_FILTER_VALUE}
+              onChange={(e) => selectFilter("outcome", fieldValue(e))}>
+              <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
+              {Object.entries(OUTCOMES).map(([value, [label]]) => (
+                <M3eOption key={value} value={value}>{label}</M3eOption>
+              ))}
+            </M3eDropdown>
           </div>
           <div className="gw-monitor-filters">
             <form className="gw-monitor-search" onSubmit={(event) => { event.preventDefault(); showRequest(search.trim()); }}>
-              <input type="search" aria-label="完整请求 ID" placeholder="完整请求 ID" maxLength={36}
-                required value={search} onChange={(event) => setSearch(event.target.value)} />
-              <button className="gw-monitor-trace" type="submit">查找</button>
+              <M3eTextField
+                type="search"
+                label="完整请求 ID"
+                hideSubscript="always"
+                hideCounter
+                maxLength={36}
+                required
+                value={search}
+                onInput={(event) => setSearch(fieldValue(event))}
+              />
+              <M3eButton type="submit" variant="filled" size="small">查找</M3eButton>
             </form>
             <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
           </div>
