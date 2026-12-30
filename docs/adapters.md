@@ -1,6 +1,6 @@
 # 平台适配器与扩展开发指南
 
-Bot Gateway 通过 `ChannelAdapter` 接口屏蔽不同聊天平台的 Webhook 协议、鉴权方式与发信 API，让后端 Workers 完全无需感知聊天平台细节。
+Bot Gateway 将不同聊天平台的 Webhook 协议、鉴权和发信 API 统一为 Worker Protocol v1。
 
 ---
 
@@ -28,7 +28,9 @@ QQ 官方机器人公开接口可接收聊天记录，原生合并转发发送�
 
 ## 2. 新增平台适配器（如 Discord / 飞书）
 
-只需实现 `src/adapters/types.ts` 中定义的 `ChannelAdapter` 接口：
+Go 版在 [`gateway.go`](../go-gateway/gateway.go) 注册 HTTP 路由。新平台需要接入 [`inbound.go`](../go-gateway/inbound.go) 的 Webhook 验证和事件归一化、[`worker_routes.go`](../go-gateway/worker_routes.go) 的出站投递，以及管理台的凭据、场景和动作校验。可参照 `qq_inbound.go`、`qq_outbound.go`、`telegram_inbound.go` 和 `telegram_outbound.go`。
+
+保留用于回滚的 TypeScript 版通过 `src/adapters/types.ts` 的 `ChannelAdapter` 接口扩展平台。
 
 ```ts
 export interface ChannelAdapter {

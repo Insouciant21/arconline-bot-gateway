@@ -6,6 +6,7 @@ services:
     container_name: bot-gateway
     build:
       context: .
+      target: ${GATEWAY_RUNTIME:-go}
       network: host
     env_file:
       - .env
@@ -18,13 +19,4 @@ services:
     ports:
       - "127.0.0.1:${GATEWAY_HTTP_PORT:-8787}:8787"
     restart: unless-stopped
-    healthcheck:
-      test:
-        - CMD
-        - node
-        - -e
-        - "fetch('http://127.0.0.1:8787/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+    stop_grace_period: 7m

@@ -1,6 +1,6 @@
 # Bot Gateway
 
-轻量级、业务无关的多平台机器人网关（Node.js + Hono + `node:sqlite` + Astro / React）。
+轻量级、业务无关的多平台机器人网关（Go + SQLite + Astro / React）。
 
 它采用类似 **Magpie** 的星型枢纽模型，将前端的**聊天平台机器人（Bots）**与后端的**业务子站 / 服务（Workers）**彻底解耦，通过网关内部的 **N:M 可见性与路由策略矩阵（Grants）** 建立按需授权关系：
 
@@ -62,16 +62,14 @@
 
 ### 本地开发
 
-要求 Node.js 26+ 与 pnpm 12+（仓库提供 `mise.toml` 与 `.node-version`）：
+要求 Go 1.26+、Node.js 26+ 和 pnpm 12+。Node.js 用于构建 Astro 管理台。
 
 ```bash
 pnpm install
-cp .env.example .env
-# 编辑 .env 填写 MASTER_KEY、ADMIN_SECRET 等
-pnpm run typecheck
-pnpm test
-pnpm run build
-pnpm start
+pnpm run build:web
+go -C go-gateway build -o ../dist/bot-gateway .
+# 从仓库根目录运行，先在环境中设置 MASTER_KEY 和管理台认证配置。
+./dist/bot-gateway
 ```
 
 ### Docker Compose 部署
@@ -84,6 +82,8 @@ docker compose up -d --build
 ```
 
 默认将容器内 `8787` 映射到宿主机 `127.0.0.1:${GATEWAY_HTTP_PORT:-8787}`，数据持久化在 `./data/gateway.db`，临时媒体缓存位于 `./data/media-cache`（启动时自动清理异常退出的残留文件）。
+
+已有 TypeScript 部署可复用同一份 `.env` 和 SQLite 数据库。切换及回滚步骤见 [Go 网关运行说明](go-gateway/README.md#切换与回滚)。
 
 ---
 

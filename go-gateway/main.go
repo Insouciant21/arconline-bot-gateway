@@ -11,25 +11,48 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		client := http.Client{Timeout: 4 * time.Second}
+		res, err := client.Get("http://127.0.0.1:" + envOr("PORT", "8787") + "/health")
+		if err != nil {
+			os.Exit(1)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(newQQClient()); err != nil {
 		log.Fatal(err)
 	}
 }
 
 func run(qq *qqClient) error {
-	dbPath := strings.TrimSpace(os.Getenv("DB_PATH"))
-	masterKey := strings.TrimSpace(os.Getenv("MASTER_KEY"))
-	if dbPath == "" || masterKey == "" {
-		return errors.New("DB_PATH and MASTER_KEY are required")
+	dbPath := envOr("DB_PATH", "./data/gateway.db")
+	masterKey := envOr("MASTER_KEY", "")
+	if masterKey == "" {
+		return errors.New("MASTER_KEY is required")
 	}
-	mediaDir := envOr("MEDIA_DIR", filepath.Dir(dbPath))
+	access, err := loadAccessAuth(qq.api)
+	if err != nil {
+		return err
+	}
+	if access == nil && envOr("ADMIN_SECRET", "") == "" {
+		return errors.New("ADMIN_SECRET is required unless Cloudflare Access is configured")
+	}
+	if _, err := loadMarkdownImageHost(); err != nil {
+		return err
+	}
+	mediaDir := envOr("MEDIA_DIR", filepath.Join(filepath.Dir(dbPath), "media-cache"))
 	store, err := newMediaStore(mediaDir, positiveEnv("MEDIA_MAX_BYTES", 50<<20),
-		positiveEnv("MEDIA_MAX_TOTAL_BYTES", 512<<20), time.Duration(positiveEnv("MEDIA_TTL_MS", 300000))*time.Millisecond)
+		positiveEnv("MEDIA_MAX_TOTAL_BYTES", 512<<20), durationEnv("MEDIA_TTL_MS", 5*time.Minute))
 	if err != nil {
 		return err
 	}
@@ -39,33 +62,80 @@ func run(qq *qqClient) error {
 		return err
 	}
 	defer repo.db.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	g := newGatewayService(repo, store, qq)
+	g.admin.access = access
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go store.prunePeriodically(ctx)
-	listener, err := net.Listen("tcp", net.JoinHostPort(envOr("HOST", "127.0.0.1"), envOr("PORT", "8789")))
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
+	listener, err := net.Listen("tcp", net.JoinHostPort(envOr("HOST", "0.0.0.0"), envOr("PORT", "8787")))
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Handler: newGateway(repo, store, qq), ReadHeaderTimeout: 5 * time.Second,
+	defer listener.Close()
+	if err := store.reclaimOrphans(); err != nil {
+		return err
+	}
+	var maintenance sync.WaitGroup
+	maintenance.Go(func() { store.prunePeriodically(ctx) })
+	maintenance.Go(func() { repo.pruneState(ctx) })
+	maintenance.Go(func() { g.monitor.run(ctx) })
+	maintenance.Go(func() { g.runQQSockets(ctx) })
+	maintenance.Go(func() {
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-tick.C:
+				g.replies.pruneNoticeState(now)
+				retryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				_ = g.flushReplyStates(retryCtx)
+				_ = g.flushDeliveryResults(retryCtx)
+				cancel()
+			}
+		}
+	})
+	server := &http.Server{Handler: g.routes(), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 2 * time.Minute, IdleTimeout: time.Minute}
-	log.Printf("Go QQ file gateway listening on %s", listener.Addr())
-	return serveUntilCanceled(ctx, server, listener)
+	log.Printf("Go bot gateway listening on %s", listener.Addr())
+	err = g.serveUntilCanceled(ctx, server, listener)
+	cancel()
+	maintenance.Wait()
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	deliveryErr := errors.Join(g.flushReplyStates(flushCtx), g.flushDeliveryResults(flushCtx))
+	g.monitor.flush(flushCtx)
+	return errors.Join(err, deliveryErr)
 }
 
-func serveUntilCanceled(ctx context.Context, server *http.Server, listener net.Listener) error {
+func (g *gateway) serveUntilCanceled(ctx context.Context, server *http.Server, listener net.Listener) error {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
+	var err error
 	select {
-	case err := <-done:
-		return err
+	case err = <-done:
 	case <-ctx.Done():
-		deadline, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if err := server.Shutdown(deadline); err != nil {
-			server.Close()
-			return err
-		}
-		return nil
+	}
+	g.tasks.startDrain()
+	close(g.stopNotices)
+	deadline, cancel := context.WithTimeout(context.Background(), 6*time.Minute+30*time.Second)
+	defer cancel()
+	if shutdownErr := server.Shutdown(deadline); shutdownErr != nil {
+		_ = server.Close()
+		return shutdownErr
+	}
+	idle := make(chan struct{})
+	go func() {
+		g.tasks.workers.Wait()
+		close(idle)
+	}()
+	select {
+	case <-idle:
+		return err
+	case <-deadline.Done():
+		return errors.New("gateway background tasks did not drain before shutdown")
 	}
 }
 
@@ -81,4 +151,12 @@ func positiveEnv(name string, fallback int64) int64 {
 		return value
 	}
 	return fallback
+}
+
+func durationEnv(name string, fallback time.Duration) time.Duration {
+	value := positiveEnv(name, fallback.Milliseconds())
+	if value > int64((1<<63-1)/time.Millisecond) {
+		return fallback
+	}
+	return time.Duration(value) * time.Millisecond
 }

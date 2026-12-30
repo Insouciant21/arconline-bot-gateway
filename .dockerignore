@@ -8,3 +8,4 @@ data
 coverage
 *.tsbuildinfo
 *.log
+go-gateway/*_test.go

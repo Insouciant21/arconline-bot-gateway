@@ -61,4 +61,19 @@ for trial in 1 2 3 4 5; do node scripts/bench-telegram-media.mjs; done
 
 ext4 试验的尾延迟主要发生在下载写盘阶段。将临时目录移到 tmpfs 后，两版 cgroup 的 I/O 等待均为 0，TypeScript 发送 P95 为 600.7 ms，Go 为 286.1 ms。Go 在下载写盘时计算全量 MD5、SHA-1 和前缀 MD5，省掉上传前的一次整文件读取。改动前 Go 在同样的 tmpfs 试验中发送 P95 为 309.3 ms。
 
-Go 进程当前只承担文件投递，TypeScript 进程运行完整网关和请求监控。测试使用模拟上游，生产延迟及完整迁移后的内存需要在 VPS 上重测。
+上表测量的是 Go 文件投递原型和完整 TypeScript 网关。两版均使用模拟上游。
+
+## 完整 Go 网关复测
+
+把上面的 ext4 对照在完整 Go 后端上重跑。TypeScript 基线为 `b1ed40b`，两版都启用 SQLite 请求监控。每版独立启动 3 次并交替运行，每次并发两路、共发送 24 份 50 MiB 外链文件。上游为回环 HTTP 上的 QQ/COS 替身，cgroup 内存上限为 256 MiB。下表取三次运行的中位数。
+
+| 指标 | TypeScript | Go |
+| --- | ---: | ---: |
+| 空闲 RSS | 81.9 MiB | 19.4 MiB |
+| 进程峰值 RSS | 167.8 MiB | 25.5 MiB |
+| cgroup 内存峰值（含页缓存） | 220.4 MiB | 146.9 MiB |
+| 分片上传及合并 P95 | 275.0 ms | 192.8 ms |
+| 端到端发送 P95 | 2,602.5 ms | 2,438.3 ms |
+| OOM 次数 | 0 | 0 |
+
+完整 Go 网关的 cgroup 峰值降低 73.5 MiB（33.3%）。三次运行的端到端 P95 受磁盘 I/O 波动影响。该负载使用 QQ 模拟文件投递，生产网络延迟和真实平台流量需在 VPS 切换后测量。

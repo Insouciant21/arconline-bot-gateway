@@ -1,35 +1,30 @@
-# Go 版 QQ 文件投递
+# Go 网关
 
-这是 Go 迁移第一阶段。服务以只读模式打开 TypeScript 网关创建的 SQLite 数据库。Worker 使用现有 Bearer token，私聊和群聊的主动发送遵循各自的 Grant。
+Go 后端提供 QQ 和 Telegram 的出入站、[Worker Protocol v1](../docs/protocol-v1.md) 和 Astro 管理台。运行时通过 `net/http` 提供 API 与静态文件，使用 `modernc.org/sqlite` 读写现有 SQLite 数据库。
 
-| 路径 | 用途 |
-| --- | --- |
-| `GET /health` | 检查 HTTP 服务 |
-| `POST /v1/media` | 上传文件并取得仅当前 Worker 可用的 `mediaId` |
-| `POST /v1/bots/{botId}/messages` | 用 `mediaId` 或公开 HTTPS URL 发送 QQ 文件，支持 `text` 和 `fileName` |
+本地构建见 [快速开始](../README.md#快速开始)。从仓库根目录运行时，管理台默认读取 `dist/admin-ui`，可通过 `ADMIN_UI_DIR` 覆盖。默认监听 `0.0.0.0:8787`，本地调试可设 `HOST=127.0.0.1`。Docker 镜像已包含管理台产物。
 
-每个进程最多同时中转两份文件，单文件最多同时上传四个分片。外链文件最多 100 MiB，下载时边写磁盘边计算 QQ 所需的校验值。COS PUT 按分片读盘，失败后从原偏移重新读。合并只生成 `file_info`，网关重新检查 Worker、机器人凭据及 Grant 后再发消息。发送响应无法确认时返回 `502 DELIVERY_UNKNOWN`。
+## 切换与回滚
 
-支持 `message.type=media` 和 `mediaType=file`。带有效 `Idempotency-Key` 的请求返回 `501 IDEMPOTENCY_UNSUPPORTED`。幂等、被动回复、其他 QQ 消息类型、`fallbackText`、`extraBody`、Telegram、管理台和监控仍由 TypeScript 服务提供。
+每个网关实例独占自己的 SQLite 数据和临时媒体目录。切换时沿用原来的 `.env`、`./data` 和宿主机端口，保持 `MASTER_KEY` 和已配置的 `MEDIA_SIGNING_KEY` 一致。
 
-## 本地运行
-
-需要 Go 1.26 或更新版本。在环境中设置 `MASTER_KEY`，使用测试 SQLite 数据库和测试机器人凭据。
+1. 先构建 Go 镜像，再使用 `docker compose stop gateway` 停止 TypeScript 服务并等待在途投递结束。
+2. 备份 `./data/gateway.db`。可用 SQLite CLI 的 `.backup` 命令备份到只有管理员可读的位置。
+3. 启动 Go，检查 `/health`、登录管理台并确认已有 Bot、Worker、Grant 和请求历史可读。用授权的测试会话验证两个平台的收发。
 
 ```bash
-cd go-gateway
-DB_PATH=/path/to/gateway-fixture.db MEDIA_DIR=/path/to/media-scratch go run .
+GATEWAY_RUNTIME=go docker compose build gateway
+docker compose stop gateway
+# 在这里备份 SQLite 数据库。
+GATEWAY_RUNTIME=go docker compose up -d --no-build --wait gateway
 ```
 
-默认监听 `127.0.0.1:8789`，可用 `HOST` 和 `PORT` 覆盖。上传缓存默认 50 MiB 单文件、512 MiB 总量、5 分钟 TTL，对应环境变量为 `MEDIA_MAX_BYTES`、`MEDIA_MAX_TOTAL_BYTES`、`MEDIA_TTL_MS`。服务的媒体 ID 在本进程内有效。
-
-发送示例
+回滚前先构建 TypeScript 镜像并停止 Go，再用当前数据库启动 TypeScript，以保留切换后写入的投递状态和请求历史。
 
 ```bash
-curl -fsS http://127.0.0.1:8789/v1/bots/qq-bot/messages \
-  -H "Authorization: Bearer $WORKER_TOKEN" \
-  -H "Content-Type: application/json" \
-  --data '{"scene":"group","targetId":"group-openid","message":{"type":"media","mediaType":"file","media":{"url":"https://example.com/archive.zip"}}}'
+GATEWAY_RUNTIME=typescript docker compose build gateway
+docker compose stop gateway
+GATEWAY_RUNTIME=typescript docker compose up -d --no-build --wait gateway
 ```
 
-同机对照方法与结果见 [性能记录](../docs/performance.md#go-qq-文件投递验证)。
+如果需要让后续 Compose 部署继续使用 TypeScript，在 `.env` 中设 `GATEWAY_RUNTIME=typescript`。临时 `mediaId` 随进程重启失效，切换前已上传但还未发送的文件需要重新上传。

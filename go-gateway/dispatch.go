@@ -1,0 +1,297 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"time"
+)
+
+const unknownCommand = "未识别的指令。发送 /help 查看当前机器人可用的命令。"
+
+type inboundCommand struct {
+	Name         string   `json:"name"`
+	Args         []string `json:"args"`
+	RawArgs      string   `json:"rawArgs"`
+	MatchedRoute string   `json:"matchedRoute"`
+}
+
+func makeCommand(name, args, trigger string) *inboundCommand {
+	words := strings.Fields(args)
+	if words == nil {
+		words = []string{}
+	}
+	return &inboundCommand{Name: name, Args: words, RawArgs: args, MatchedRoute: trigger}
+}
+
+func (g *gateway) routeInbound(ctx context.Context, bot botRecord, event inboundEvent) {
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "routing", Operation: firstText(event.kind, "message.created"), BotID: bot.id, Platform: bot.platform, Scene: event.scene})
+	defer span.finish(0)
+	table, err := g.routingTable(ctx, bot.id)
+	if err != nil {
+		tagCode(ctx, "ROUTE_DATABASE_FAILURE", "error")
+		return
+	}
+	if event.kind != "" && event.kind != "message.created" {
+		worker := g.boundEventRecipient(ctx, table, bot, &event)
+		if worker.id != "" {
+			if bot.platform == "telegram" && event.kind == "message.edited" {
+				head, rest := splitToken(event.text)
+				if rest != "" && editedStartHead.MatchString(head) {
+					event.text = head
+					event.raw = redactTelegramText(redactTelegramText(event.raw, "text", "entities"), "caption", "caption_entities")
+				}
+			}
+			tagCode(ctx, "ROUTE_EVENT", "")
+			g.dispatchInbound(ctx, table, bot, worker, event, nil)
+		} else {
+			tagCode(ctx, "ROUTE_NO_WORKER", "skipped")
+		}
+		return
+	}
+	head, rest := splitToken(event.text)
+	head = strings.ToLower(head)
+	routes, fallback, _ := table.sceneRoutes(event.scene)
+	if bot.platform == "telegram" && startHead.MatchString(head) && rest != "" {
+		if worker := table.startOwner(event.scene, rest); worker.id != "" {
+			tagCode(ctx, "ROUTE_START_LINK", "")
+			g.dispatchInbound(ctx, table, bot, worker, event, makeCommand("start", rest, "/start"))
+			return
+		}
+	}
+	if oneOf(head, "/help", "help", "/start") || bot.platform == "telegram" && strings.HasPrefix(head, "/start@") {
+		tagCode(ctx, "ROUTE_BOT_HELP", "")
+		g.directReply(ctx, bot, event, table.botHelp(bot, event.scene, routes, fallback))
+		return
+	}
+	for _, route := range routes {
+		if route.Trigger != head {
+			continue
+		}
+		worker := table.workers[route.WorkerID]
+		if route.Kind == "alias" {
+			tagCode(ctx, "ROUTE_ALIAS", "")
+			g.dispatchInbound(ctx, table, bot, worker, event, makeCommand(*route.CommandName, rest, route.Trigger))
+			return
+		}
+		sub, args := splitToken(rest)
+		name := commandToken(sub)
+		if oneOf(name, "", "help") {
+			tagCode(ctx, "ROUTE_WORKER_HELP", "")
+			g.directReply(ctx, bot, event, workerHelp(worker, routes, event.scene))
+		} else if name, ok := g.checkCommand(ctx, bot, event, worker, name, route.Trigger+" "+name); ok {
+			tagCode(ctx, "ROUTE_PREFIX", "")
+			g.dispatchInbound(ctx, table, bot, worker, event, makeCommand(name, args, route.Trigger))
+		}
+		return
+	}
+	worker := table.workers[fallback]
+	if worker.id == "" {
+		tagCode(ctx, "ROUTE_NO_WORKER", "skipped")
+		if event.scene == "c2c" && head != "" {
+			g.directReply(ctx, bot, event, unknownCommand)
+		}
+		return
+	}
+	var command *inboundCommand
+	if name := commandToken(head); strings.HasPrefix(head, "/") && name != "" {
+		for _, grant := range table.grants {
+			if grant.workerID == worker.id && !grant.exposeAliases && findCommand(worker.manifest, name) != nil {
+				if event.scene == "c2c" {
+					g.directReply(ctx, bot, event, unknownCommand)
+				}
+				return
+			}
+		}
+		name, ok := g.checkCommand(ctx, bot, event, worker, name, "/"+name)
+		if !ok {
+			return
+		}
+		command = makeCommand(name, rest, "*")
+	}
+	tagCode(ctx, "ROUTE_DEFAULT", "")
+	g.dispatchInbound(ctx, table, bot, worker, event, command)
+}
+
+func (g *gateway) boundEventRecipient(ctx context.Context, table routeTable, bot botRecord, event *inboundEvent) workerRecord {
+	grants := table.eligible(event.scene)
+	if event.interaction != nil && isBoundCallback(event.interaction.Data) {
+		target := deliveryTarget{scene: event.scene, conversation: event.conversation, thread: event.thread, replyTo: event.messageID}
+		workerID, data, err := g.repo.callbackRoute(ctx, bot.id, target, event.interaction.Data)
+		if err != nil {
+			return workerRecord{}
+		}
+		for _, grant := range grants {
+			if grant.workerID == workerID {
+				// Avoid mutating the original event shared with the acknowledgement.
+				bound := *event.interaction
+				bound.Data = data
+				event.interaction = &bound
+				return table.workers[workerID]
+			}
+		}
+		return workerRecord{}
+	}
+	for _, grant := range grants {
+		worker := table.workers[grant.workerID]
+		if worker.manifest != nil && oneOf(event.kind, worker.manifest.Events...) {
+			return worker
+		}
+	}
+	return workerRecord{}
+}
+
+func (g *gateway) checkCommand(ctx context.Context, bot botRecord, event inboundEvent, worker workerRecord, name, display string) (string, bool) {
+	spec := findCommand(worker.manifest, name)
+	if !commandInScene(spec, event.scene) {
+		if event.scene == "c2c" {
+			g.directReply(ctx, bot, event, "指令 "+display+" 不支持在当前场景使用。")
+		}
+		return "", false
+	}
+	if spec != nil {
+		return spec.Name, true
+	}
+	return name, true
+}
+
+func (g *gateway) directReply(ctx context.Context, bot botRecord, event inboundEvent, text string) {
+	current, err := g.repo.bot(ctx, bot.id)
+	if err != nil || !current.enabled || current.credentials != bot.credentials || !event.expiresAt.IsZero() && !event.expiresAt.After(time.Now()) {
+		return
+	}
+	target := deliveryTarget{scene: event.scene, conversation: event.conversation, thread: event.thread, replyTo: event.messageID, seq: 1}
+	message := wireObject{property("type", "text"), property("text", text)}
+	authorize := func() apiResponse { return apiResponse{} }
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (text)", MessageCount: 1})
+	var result apiResponse
+	if bot.platform == "qq" {
+		result = g.sendQQ(ctx, workerIdentity{}, bot, target, message, authorize)
+	} else {
+		result = g.sendTelegram(ctx, workerIdentity{}, bot, target, message, authorize)
+	}
+	span.finishPlatform(result)
+}
+
+func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot botRecord, worker workerRecord, event inboundEvent, command *inboundCommand) {
+	tagRequest(ctx, bot.id, worker.id, bot.platform, event.scene)
+	if command != nil {
+		if spec := findCommand(worker.manifest, command.Name); spec != nil {
+			contextSpan(ctx).update(func(record *requestRecord) { record.Command = spec.Name })
+		}
+	}
+	grant, err := g.repo.grant(ctx, bot.id, worker.id)
+	if err != nil || !grant.enabled || grant.inboundMode == "disabled" || !oneOf(event.scene, grant.allowedScenes...) {
+		return
+	}
+	currentBot, err := g.repo.bot(ctx, bot.id)
+	if err != nil || !currentBot.enabled || currentBot.credentials != bot.credentials {
+		tagCode(ctx, "ROUTE_GRANT_CHANGED", "skipped")
+		return
+	}
+	current, err := g.repo.workerByID(ctx, worker.id)
+	if err != nil || !current.enabled || current.signing != worker.signing || optionalString(current.endpoint) != optionalString(worker.endpoint) {
+		return
+	}
+	identity := workerIdentity{id: worker.id, tokenHash: current.hash}
+	now := time.Now()
+	canReply := !event.noReply && (event.expiresAt.IsZero() || now.Before(event.expiresAt))
+	ttl := event.ttl
+	if ttl == 0 {
+		ttl = 5 * time.Minute
+	}
+	expiry := now.Add(ttl)
+	if canReply && !event.expiresAt.IsZero() {
+		expiry = event.expiresAt
+		if max := now.Add(time.Hour); expiry.After(max) {
+			expiry = max
+		}
+	}
+	contextID := event.messageID
+	if event.replyEvent != "" {
+		contextID = event.replyEvent
+	} else if event.interaction != nil || event.kind == "message.edited" {
+		contextID = event.id
+	}
+	p := replyToken{Version: 1, SessionID: strings.Join([]string{bot.id, event.scene, event.conversation, contextID}, ":"),
+		BotID: bot.id, Platform: bot.platform, WorkerID: worker.id, Scene: event.scene, ConversationID: event.conversation,
+		SenderID: event.sender.ID, ReplyTo: event.messageID, EventID: event.replyEvent, PrivateReplyUser: event.privateUser,
+		ExpiresAt: expiry.UnixMilli(), MaxMessages: event.maxMessages, TraceID: inboundTrace(ctx), ThreadID: event.thread}
+	for _, attachment := range event.attachments {
+		if id, ok := attachment["fileId"].(string); ok && id != "" && !oneOf(id, p.FileIDs...) {
+			p.FileIDs = append(p.FileIDs, id)
+		}
+	}
+	if event.attachments == nil {
+		event.attachments = []map[string]any{}
+	}
+	reply := map[string]any{"endpoint": g.publicBase + "/v1/replies", "expiresAt": expiry.UTC().Format(apiTimeLayout), "maxMessages": p.MaxMessages}
+	if !canReply {
+		p.CanReply = &canReply
+		reply["canReply"] = false
+	}
+	reply["token"] = "rpl_" + signToken(g.signingKey, "reply", p)
+	conversation := map[string]any{"id": event.conversation}
+	if event.thread > 0 {
+		conversation["threadId"] = event.thread
+	}
+	body := map[string]any{"type": firstText(event.kind, "message.created"), "scene": event.scene, "messageId": event.messageID,
+		"sender": event.sender, "conversation": conversation, "text": event.text, "command": command, "attachments": event.attachments}
+	if event.platformEvent != "" {
+		body["platformEvent"] = event.platformEvent
+	}
+	if event.interaction != nil {
+		body["interaction"] = event.interaction
+	}
+	if len(event.mentions) > 0 {
+		body["mentions"] = event.mentions
+	}
+	if len(event.reference) > 0 {
+		body["replyTo"] = event.reference
+	}
+	if event.raw != nil {
+		raw := event.raw
+		if bot.platform == "telegram" {
+			raw = table.redactTelegram(raw, event.scene, worker.id, 0)
+		}
+		body["raw"] = raw
+	}
+	envelope := map[string]any{"version": 1, "deliveryId": event.id, "timestamp": now.UTC().Format(apiTimeLayout),
+		"bot": map[string]string{"id": bot.id, "platform": bot.platform}, "event": body, "reply": reply}
+	var outcome workerOutcome
+	_, _, _, err = g.postWorker(ctx, worker, "event", event.id, envelope, func(payload wireObject) bool {
+		var valid bool
+		outcome, valid = parseWorkerOutcome(payload, event.maxMessages)
+		return valid
+	})
+	if err != nil {
+		tagCode(ctx, "ROUTE_DELIVERY_FAILED", "error")
+		if canReply && event.scene == "c2c" && oneOf(event.kind, "", "message.created") {
+			g.failureNotice(ctx, identity, p, worker.name)
+		}
+		return
+	}
+	if !canReply {
+		return
+	}
+	switch outcome.kind {
+	case "reply":
+		for _, message := range outcome.messages {
+			result := g.sendReply(ctx, identity, p, message, outcome.delivery, true)
+			if result.status != 200 {
+				tagCode(ctx, "ROUTE_DELIVERY_FAILED", "error")
+				if p.Scene == "c2c" && oneOf(event.kind, "", "message.created") {
+					g.failureNotice(ctx, identity, p, worker.name)
+				}
+				break
+			}
+		}
+	case "defer":
+		if outcome.notice != nil {
+			g.pendingNotice(ctx, identity, p, outcome.notice, outcome.delay)
+		}
+	}
+}
+
+func (g *gateway) failureNotice(ctx context.Context, worker workerIdentity, p replyToken, name string) {
+	g.sendReply(ctx, worker, p, wireObject{property("type", "text"), property("text", "服务「"+name+"」暂时不可用，请稍后重试。")}, "", false)
+}
