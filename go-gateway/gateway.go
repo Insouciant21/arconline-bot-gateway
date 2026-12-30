@@ -24,6 +24,9 @@ var (
 type gateway struct {
 	admin                  adminState
 	monitor                *requestMonitor
+	metrics                gatewayMetrics
+	health                 runtimeHealth
+	alerts                 *gatewayAlerts
 	tasks                  backgroundTasks
 	stopNotices            chan struct{}
 	socketsChanged         chan struct{}
@@ -51,7 +54,9 @@ func newGatewayService(repo *repository, media *mediaStore, qq *qqClient) *gatew
 		publicBase: strings.TrimRight(envOr("PUBLIC_BASE_URL", ""), "/"), signingKey: envOr("MEDIA_SIGNING_KEY", repo.replyKey)}
 	g.admin.secret = envOr("ADMIN_SECRET", "")
 	g.admin.staticDir = envOr("ADMIN_UI_DIR", "dist/admin-ui")
-	g.monitor = &requestMonitor{db: repo.db, pending: make(map[string]requestRecord)}
+	g.metrics = gatewayMetrics{token: envOr("GATEWAY_METRICS_TOKEN", ""), spans: make(map[spanMetricKey]spanMetric)}
+	g.health = runtimeHealth{sockets: make(map[string]runtimeStatus), workers: make(map[string]workerHealth)}
+	g.monitor = &requestMonitor{db: repo.db, pending: make(map[string]requestRecord), metrics: &g.metrics}
 	g.imageHost, _ = loadMarkdownImageHost()
 	g.privateWorkers = strings.EqualFold(envOr("ALLOW_PRIVATE_WORKER_URLS", ""), "true")
 	g.workerTimeout = durationEnv("WORKER_TIMEOUT_MS", 15*time.Second)
@@ -67,6 +72,7 @@ func (g *gateway) routes() http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "timestamp": time.Now().UTC().Format(apiTimeLayout)})
 	})
+	mux.HandleFunc("GET /metrics", g.exportMetrics)
 	mux.HandleFunc("GET /media/{token}", g.serveMedia)
 	mux.HandleFunc("POST /webhooks/{platform}/{botId}", g.webhook)
 	mux.HandleFunc("GET /v1/bots", g.requireWorker(g.visibleBots))

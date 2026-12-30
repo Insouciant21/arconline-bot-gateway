@@ -337,6 +337,7 @@ export function WorkerEditorDialog({
   const [workerDesc, setWorkerDesc] = React.useState(editingWorker?.description ?? "");
   const [workerUrl, setWorkerUrl] = React.useState(editingWorker?.endpointUrl ?? "");
   const [workerSignSecret, setWorkerSignSecret] = React.useState("");
+  const [keepPreviousSignature, setKeepPreviousSignature] = React.useState(false);
   const [workerEnabled, setWorkerEnabled] = React.useState(editingWorker?.enabled ?? true);
   const [saving, setSaving] = React.useState(false);
   const [errorText, setErrorText] = React.useState("");
@@ -355,7 +356,10 @@ export function WorkerEditorDialog({
             description: workerDesc.trim() || null,
             endpointUrl: workerUrl.trim() || null,
             enabled: workerEnabled,
-            ...(workerSignSecret.trim() ? { signingSecret: workerSignSecret.trim() } : {}),
+            ...(workerSignSecret.trim() ? {
+              signingSecret: workerSignSecret.trim(),
+              signingOverlapSeconds: keepPreviousSignature ? 1800 : 0,
+            } : {}),
           }),
         });
         notify(`已更新 Worker「${editingWorker.id}」`);
@@ -448,6 +452,19 @@ export function WorkerEditorDialog({
             value={workerSignSecret}
             onInput={(e) => setWorkerSignSecret((e.currentTarget as unknown as { value: string }).value)}
           />
+          {editingWorker && workerSignSecret.trim() ? (
+            <div className="gw-switch-row">
+              <div className="gw-switch-text">
+                <strong>保留旧签名 30 分钟</strong>
+                <span>过渡期间，新签名随 X-Gateway-Signature-Next 发送。</span>
+              </div>
+              <M3eSwitch
+                aria-label="保留旧签名 30 分钟"
+                checked={keepPreviousSignature}
+                onChange={(e) => setKeepPreviousSignature((e.currentTarget as unknown as { checked: boolean }).checked)}
+              />
+            </div>
+          ) : null}
 
           <div className="gw-switch-row">
             <div className="gw-switch-text">

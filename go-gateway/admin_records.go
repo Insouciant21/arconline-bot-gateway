@@ -71,8 +71,12 @@ func (r *repository) publicBot(bot botRecord) map[string]any {
 }
 
 func publicWorker(worker workerRecord) map[string]any {
-	return map[string]any{"id": worker.id, "name": worker.name, "description": worker.description, "endpointUrl": worker.endpoint,
+	view := map[string]any{"id": worker.id, "name": worker.name, "description": worker.description, "endpointUrl": worker.endpoint,
 		"enabled": worker.enabled, "manifest": worker.manifest, "createdAt": worker.createdAt, "updatedAt": worker.updatedAt}
+	if worker.previousSigningUntil > time.Now().UnixMilli() {
+		view["signingOverlapUntil"] = time.UnixMilli(worker.previousSigningUntil).UTC().Format(apiTimeLayout)
+	}
+	return view
 }
 
 func publicGrant(grant workerGrant) map[string]any {
@@ -128,7 +132,7 @@ func (g *gateway) adminListBots(w http.ResponseWriter, r *http.Request) {
 		adminDBError(w, err, "")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"bots": publicRecords(bots, g.repo.publicBot)})
+	writeJSON(w, 200, map[string]any{"bots": publicRecords(bots, g.adminBotView)})
 }
 
 func (g *gateway) adminListWorkers(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +141,7 @@ func (g *gateway) adminListWorkers(w http.ResponseWriter, r *http.Request) {
 		adminDBError(w, err, "")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"workers": publicRecords(workers, publicWorker)})
+	writeJSON(w, 200, map[string]any{"workers": publicRecords(workers, g.adminWorkerView)})
 }
 
 func (g *gateway) adminListGrants(w http.ResponseWriter, r *http.Request) {

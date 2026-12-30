@@ -94,17 +94,42 @@ func (g *gateway) adminEditWorker(w http.ResponseWriter, r *http.Request) {
 	if secret := jsTrim(body.text("signingSecret")); secret != "" {
 		signing = nullString(g.repo.encrypt([]byte(secret)))
 	}
+	var overlap int64
+	if body.has("signingOverlapSeconds") {
+		var valid bool
+		overlap, valid = safeInteger(body.get("signingOverlapSeconds"))
+		if !valid || overlap < 0 || overlap > 86400 || signing == nil {
+			adminError(w, 400, "signingOverlapSeconds requires a new signingSecret and must be between 0 and 86400")
+			return
+		}
+	}
+	now := time.Now().UTC()
+	var until int64
+	if overlap > 0 {
+		until = now.Add(time.Duration(overlap) * time.Second).UnixMilli()
+	}
 	var enabled any
 	if flag, ok := body.get("enabled").(bool); ok {
 		enabled = flag
 	}
 	worker, err := scanWorker(g.repo.db.QueryRowContext(r.Context(), `UPDATE workers SET
 		name = COALESCE(?, name), description = CASE WHEN ? THEN ? ELSE description END,
-		endpoint_url = CASE WHEN ? THEN ? ELSE endpoint_url END, signing_secret_enc = COALESCE(?, signing_secret_enc),
+		endpoint_url = CASE WHEN ? THEN ? ELSE endpoint_url END,
+		previous_signing_secret_enc = CASE WHEN ? IS NULL THEN previous_signing_secret_enc WHEN ? > 0 THEN signing_secret_enc ELSE NULL END,
+		previous_signing_until = CASE WHEN ? IS NULL THEN previous_signing_until ELSE ? END,
+		signing_secret_enc = COALESCE(?, signing_secret_enc),
 		manifest_json = CASE WHEN ? THEN ? ELSE manifest_json END, enabled = COALESCE(?, enabled), updated_at = ?
-		WHERE id = ? RETURNING `+workerColumns,
+		WHERE id = ? AND (? = 0 OR previous_signing_until <= ?) RETURNING `+workerColumns,
 		nullString(jsTrim(body.text("name"))), body.has("description"), nullString(jsTrim(body.text("description"))), body.has("endpointUrl"), endpoint,
-		signing, body.has("manifest"), manifest, enabled, time.Now().UTC().Format(apiTimeLayout), r.PathValue("id")))
+		signing, until, signing, until, signing, body.has("manifest"), manifest, enabled, now.Format(apiTimeLayout), r.PathValue("id"), until, now.UnixMilli()))
+	if errors.Is(err, sql.ErrNoRows) && until != 0 {
+		if _, lookupErr := g.repo.workerByID(r.Context(), r.PathValue("id")); lookupErr == nil {
+			adminError(w, 409, "A signing secret overlap is already active")
+			return
+		} else if !errors.Is(lookupErr, sql.ErrNoRows) {
+			err = lookupErr
+		}
+	}
 	if err != nil {
 		adminDBError(w, err, "Worker not found")
 		return
@@ -136,8 +161,8 @@ func (g *gateway) adminPingWorker(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"ok": false, "message": "该 Worker 未配置 endpointUrl（仅主动推送模式）。"})
 		return
 	}
-	payload, status, latency, err := g.postWorker(ctx, worker, "ping", "", map[string]any{"version": 1, "type": "ping", "workerId": worker.id,
-		"timestamp": time.Now().UTC().Format(apiTimeLayout)}, nil)
+	payload, status, latency, err := g.pingWorker(ctx, worker)
+	g.recordWorkerCheck(ctx, worker, latency, err)
 	if err != nil {
 		result := map[string]any{"ok": false, "message": err.Error()}
 		if status != 0 {
@@ -176,5 +201,5 @@ func (g *gateway) adminPingWorker(w http.ResponseWriter, r *http.Request) {
 		count = len(worker.manifest.Commands)
 	}
 	message := "连接成功（" + strconv.FormatInt(latency, 10) + "ms，" + note + strconv.Itoa(count) + " 条指令）"
-	writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": latency, "message": message, "worker": publicWorker(worker)})
+	writeJSON(w, 200, map[string]any{"ok": true, "latencyMs": latency, "message": message, "worker": g.adminWorkerView(worker)})
 }
