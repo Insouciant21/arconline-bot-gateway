@@ -9,7 +9,6 @@ import { M3eLoadingIndicator } from "@m3e/react/loading-indicator";
 import { M3eNumberField } from "@m3e/react/number-field";
 import { M3eOption } from "@m3e/react/option";
 import { M3eSecret, M3eSecretToggle } from "@m3e/react/secret";
-import { M3eButtonSegment, M3eSegmentedButton } from "@m3e/react/segmented-button";
 import { M3eSwitch } from "@m3e/react/switch";
 import { M3eTextField } from "@m3e/react/text-field";
 import {
@@ -1067,7 +1066,7 @@ export function RoutePreviewDialog({
 
   return (
     <M3eDialog
-      className="gw-dialog-wide"
+      className="gw-dialog-wide gw-route-preview"
       open={open}
       dismissible
       closeLabel="关闭指令表"
@@ -1085,17 +1084,20 @@ export function RoutePreviewDialog({
         ) : (
           <>
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <M3eSegmentedButton>
-                <M3eButtonSegment
-                  checked={routeScene === "all"}
-                  onClick={() => setRouteScene("all")}
-                >
-                  全部场景 ({preview.routes.length})
-                </M3eButtonSegment>
-                {botScenes.map((scene) => <M3eButtonSegment key={scene} checked={routeScene === scene} onClick={() => setRouteScene(scene)}>
-                  {SCENE_LABELS[scene]}
-                </M3eButtonSegment>)}
-              </M3eSegmentedButton>
+              <M3eFilterChipSet aria-label="按场景筛选指令">
+                {(["all", ...botScenes] as const).map((scene) => (
+                  <M3eFilterChip
+                    key={scene}
+                    selected={routeScene === scene}
+                    onBeforeInput={(event) => {
+                      if (routeScene === scene) event.preventDefault();
+                    }}
+                    onChange={() => setRouteScene(scene)}
+                  >
+                    {scene === "all" ? `全部场景 (${preview.routes.length})` : SCENE_LABELS[scene]}
+                  </M3eFilterChip>
+                ))}
+              </M3eFilterChipSet>
 
               <div className="gw-meta-chips">
                 {(routeScene === "all" ? botScenes : [routeScene]).filter((scene) => fallbackByScene[scene]).map((scene) => (
@@ -1186,20 +1188,18 @@ export function RoutePreviewDialog({
         )}
       </div>
 
-      <div slot="actions" style={{ display: "flex", justifyContent: "space-between", width: "100%", gap: 8 }}>
-        <div>
-          {bot.platform === "telegram" ? (
-            <M3eButton
-              variant="tonal"
-              loading={busyKey === `sync:${bot.id}`}
-              disabled={busyKey === `sync:${bot.id}`}
-              onClick={() => onSyncBot(bot)}
-            >
-              <M3eIcon slot="icon" variant="rounded" name="sync" />
-              同步到 Telegram
-            </M3eButton>
-          ) : null}
-        </div>
+      <div slot="actions" className="gw-route-preview-actions">
+        {bot.platform === "telegram" ? (
+          <M3eButton
+            variant="tonal"
+            loading={busyKey === `sync:${bot.id}`}
+            disabled={busyKey === `sync:${bot.id}`}
+            onClick={() => onSyncBot(bot)}
+          >
+            <M3eIcon slot="icon" variant="rounded" name="sync" />
+            同步到 Telegram
+          </M3eButton>
+        ) : null}
         <M3eButton variant="filled" onClick={requestClose}>
           关闭
         </M3eButton>
