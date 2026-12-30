@@ -30,27 +30,28 @@ const fontsHref =
   </head>
   <body>
     <m3e-theme id="gw-m3e-theme" color="#5B52D6" scheme="auto" variant="tonal-spot" motion="expressive">
+      <script is:inline>
+        (() => {
+          try {
+            const raw = localStorage.getItem("gw_m3e_theme_v1");
+            if (!raw) return;
+            const cfg = JSON.parse(raw);
+            const el = document.getElementById("gw-m3e-theme");
+            if (!el) return;
+            if (typeof cfg.color === "string" && /^#[0-9a-fA-F]{6}$/.test(cfg.color)) {
+              el.setAttribute("color", cfg.color);
+            }
+            if (cfg.scheme === "light" || cfg.scheme === "dark" || cfg.scheme === "auto") {
+              document.documentElement.style.colorScheme = cfg.scheme === "auto" ? "" : cfg.scheme;
+              el.setAttribute("scheme", cfg.scheme);
+            }
+            if (typeof cfg.variant === "string" && cfg.variant) {
+              el.setAttribute("variant", cfg.variant);
+            }
+          } catch {}
+        })();
+      </script>
       <slot />
     </m3e-theme>
-    <script is:inline>
-      (() => {
-        try {
-          const raw = localStorage.getItem("gw_m3e_theme_v1");
-          if (!raw) return;
-          const cfg = JSON.parse(raw);
-          const el = document.getElementById("gw-m3e-theme");
-          if (!el) return;
-          if (typeof cfg.color === "string" && /^#[0-9a-fA-F]{6}$/.test(cfg.color)) {
-            el.setAttribute("color", cfg.color);
-          }
-          if (cfg.scheme === "light" || cfg.scheme === "dark" || cfg.scheme === "auto") {
-            el.setAttribute("scheme", cfg.scheme);
-          }
-          if (typeof cfg.variant === "string" && cfg.variant) {
-            el.setAttribute("variant", cfg.variant);
-          }
-        } catch {}
-      })();
-    </script>
   </body>
 </html>
