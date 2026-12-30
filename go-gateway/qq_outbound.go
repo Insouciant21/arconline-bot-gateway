@@ -186,11 +186,12 @@ func (g *gateway) sendQQ(ctx context.Context, worker workerIdentity, bot botReco
 			body["image"] = image
 			break
 		}
-		fileInfo, failure := g.qqMedia(ctx, worker, creds, base, message)
-		if failure.status != 0 {
+		sendFallback := func(failure apiResponse) apiResponse {
 			if fallback := message.text("fallbackText"); fallback != "" {
+				origMsgType, origBody := msgType, body
 				msgType, body = 0, map[string]any{"content": fallback}
 				response := send()
+				msgType, body = origMsgType, origBody
 				if response.status == http.StatusOK {
 					response.body.(map[string]any)["fallbackUsed"] = true
 				}
@@ -198,8 +199,26 @@ func (g *gateway) sendQQ(ctx context.Context, worker workerIdentity, bot botReco
 			}
 			return failure
 		}
+		handle, cacheKey, fromCache, failure := g.resolveQQMedia(ctx, worker, creds, base, message, target.scene, false)
+		if failure.status != 0 {
+			return sendFallback(failure)
+		}
 		msgType = 7
-		body["media"] = map[string]string{"file_info": fileInfo}
+		body["media"] = map[string]string{"file_info": handle.info}
+		response := send()
+		// Only an expired handle on a cached entry may trigger one re-upload and resend with the same msg_seq.
+		// Never resend on timeouts/5xx (delivery unknown) to avoid duplicate messages.
+		if fromCache && cacheKey != nil && response.status >= 400 && platformCodeFromResult(response) == qqFileInfoExpiredCode {
+			g.evictQQFileInfo(*cacheKey)
+			contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "cache_refresh" })
+			freshHandle, _, _, refreshFailure := g.resolveQQMedia(ctx, worker, creds, base, message, target.scene, true)
+			if refreshFailure.status != 0 {
+				return sendFallback(refreshFailure)
+			}
+			body["media"] = map[string]string{"file_info": freshHandle.info}
+			return send()
+		}
+		return response
 	default:
 		return deliveryFailed("Invalid outbound message payload")
 	}
@@ -219,64 +238,107 @@ func qqMediaKind(mediaType string) int {
 	}
 }
 
-func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCredentials, base string, message wireObject) (string, apiResponse) {
+type qqFileHandle struct {
+	info string
+	ttl  int64 // seconds; 0 means long-lived on QQ
+}
+
+// resolveQQMedia resolves a media message to a cached or fresh file_info handle.
+// When forceFresh is true, it bypasses the cache read (used after QQ reports 304080 handle expiry).
+func (g *gateway) resolveQQMedia(ctx context.Context, worker workerIdentity, creds qqCredentials, base string, message wireObject, scene string, forceFresh bool) (qqFileHandle, *qqMediaCacheKey, bool, apiResponse) {
 	media := message.object("media")
-	name, fileType := message.text("fileName"), qqMediaKind(message.text("mediaType"))
-	external, mediaID := media.text("url"), media.text("mediaId")
-	noteFallback := func(stage string, failure *deliveryError) {
-		reason := ""
-		if failure.upstreamStatus > 0 {
-			reason = fmt.Sprintf("HTTP %d", failure.upstreamStatus)
-		} else if failure.platformCode != 0 {
-			reason = strconv.FormatInt(failure.platformCode, 10)
-		} else {
-			reason = failure.message
-		}
-		contextSpan(ctx).update(func(r *requestRecord) { r.MediaFallback = stage + ": " + truncateUTF16(reason, 120) })
-	}
-	if external != "" && fileType == 1 {
-		stop := timeStage(ctx, "direct_url")
-		info, failure := g.qqDirectMedia(ctx, creds, base, fileType, name, "url", external)
-		stop()
-		if failure == nil {
-			contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "direct_url" })
-			return info, apiResponse{}
-		}
-		noteFallback("direct_url", failure)
-		if failure.retryable || failure.upstreamStatus < 400 || failure.upstreamStatus >= 500 ||
-			failure.upstreamStatus == http.StatusUnauthorized || failure.platformCode == qqTokenInvalid || failure.platformCode == 40093002 {
-			return "", failure.response("qq")
-		}
+	if media.text("mediaId") == "" || media.text("url") != "" || (scene != "c2c" && scene != "group") {
+		handle, failure := g.qqMediaUncached(ctx, worker, creds, base, message)
+		return handle, nil, false, failure
 	}
 
-	var source fileSource
-	if external == "" {
-		stop := timeStage(ctx, "open_media")
-		var err error
-		source, err = g.media.open(worker.id, mediaID)
-		stop()
-		if errors.Is(err, errMissingMedia) {
-			return "", deliveryFailed("Media not found or expired")
-		}
-		if err != nil {
-			return "", rejected("Could not open stored media", true).response("qq")
-		}
-		// Keep the authorized file readable if the cache expires or evicts it while queued.
-		defer source.close()
-		tagMediaInfo(ctx, source.size, source.contentType)
+	fileType := qqMediaKind(message.text("mediaType"))
+	name := message.text("fileName")
+	mediaID := media.text("mediaId")
+	stop := timeStage(ctx, "open_media")
+	source, err := g.media.open(worker.id, mediaID)
+	stop()
+	if errors.Is(err, errMissingMedia) {
+		return qqFileHandle{}, nil, false, deliveryFailed("Media not found or expired")
 	}
-	if external == "" && fileType != qqFileType && source.size <= 5<<20 {
+	if err != nil {
+		return qqFileHandle{}, nil, false, rejected("Could not open stored media", true).response("qq")
+	}
+	defer source.close()
+	tagMediaInfo(ctx, source.size, source.contentType)
+
+	if (fileType == 1 || fileType == 3) && source.size > 20<<20 || fileType == 2 && source.size > 30<<20 {
+		fileType = qqFileType
+	}
+	key := qqMediaCacheKey{appID: creds.AppID, scene: scene, fileType: fileType, size: source.size}
+	stopHash := timeStage(ctx, "hash_media")
+	digest, hashErr := mediaMD5(source)
+	stopHash()
+	if hashErr != nil {
+		return qqFileHandle{}, nil, false, rejected("Could not hash complete media file", true).response("qq")
+	}
+	key.md5 = digest
+	cacheKey := key
+
+	result := g.mediaInFlight.getOrUpload(ctx, key.string(), func() mediaUploadResult {
+		if !forceFresh {
+			if cached, ok := g.cachedQQFileInfo(key); ok {
+				return mediaUploadResult{handle: qqFileHandle{info: cached, ttl: 86400}, fromCache: true}
+			}
+		}
+		handle, failure := g.qqMediaLocalUncached(ctx, creds, base, message, source, fileType, name, mediaID)
+		if failure.status != 0 {
+			return mediaUploadResult{failure: failure}
+		}
+		g.storeQQFileInfo(key, handle.info, handle.ttl)
+		return mediaUploadResult{handle: handle}
+	})
+	if result.failure.status != 0 {
+		return qqFileHandle{}, nil, false, result.failure
+	}
+	if result.fromCache {
+		contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "cache" })
+	}
+	return result.handle, &cacheKey, result.fromCache, apiResponse{}
+}
+
+func noteMediaFallback(ctx context.Context, stage string, failure *deliveryError) {
+	reason := ""
+	if failure.upstreamStatus > 0 {
+		reason = fmt.Sprintf("HTTP %d", failure.upstreamStatus)
+	} else if failure.platformCode != 0 {
+		reason = strconv.FormatInt(failure.platformCode, 10)
+	} else {
+		reason = failure.message
+	}
+	contextSpan(ctx).update(func(r *requestRecord) { r.MediaFallback = stage + ": " + truncateUTF16(reason, 120) })
+}
+
+func (g *gateway) acquireTransfer(ctx context.Context) (func(), bool) {
+	stopWait := timeStage(ctx, "transfer_wait")
+	select {
+	case g.transfers <- struct{}{}:
+		stopWait()
+		return func() { <-g.transfers }, true
+	case <-ctx.Done():
+		stopWait()
+		return nil, false
+	}
+}
+
+func (g *gateway) qqMediaLocalUncached(ctx context.Context, creds qqCredentials, base string, message wireObject, source fileSource, fileType int, name, mediaID string) (qqFileHandle, apiResponse) {
+	if fileType != qqFileType && source.size <= 5<<20 {
 		if g.publicBase != "" {
 			stop := timeStage(ctx, "gateway_url")
-			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, firstText(name, source.name), "url", g.mediaURL(mediaID))
+			handle, failure := g.qqDirectMedia(ctx, creds, base, fileType, firstText(name, source.name), "url", g.mediaURL(mediaID))
 			stop()
 			if failure == nil {
 				contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "gateway_url" })
-				return info, apiResponse{}
+				return handle, apiResponse{}
 			}
-			noteFallback("gateway_url", failure)
+			noteMediaFallback(ctx, "gateway_url", failure)
 			if !failure.retryable && !oneOfQQTransportError(failure.platformCode) {
-				return "", failure.response("qq")
+				return qqFileHandle{}, failure.response("qq")
 			}
 		}
 		if source.size <= 1<<20 {
@@ -284,57 +346,89 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 			data, err := io.ReadAll(io.NewSectionReader(source.file, 0, source.size))
 			if err != nil || int64(len(data)) != source.size {
 				stop()
-				return "", rejected("Could not read complete media file", true).response("qq")
+				return qqFileHandle{}, rejected("Could not read complete media file", true).response("qq")
 			}
-			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, qqFileName(name, source, false), "file_data", base64.StdEncoding.EncodeToString(data))
+			handle, failure := g.qqDirectMedia(ctx, creds, base, fileType, qqFileName(name, source, false), "file_data", base64.StdEncoding.EncodeToString(data))
 			stop()
 			if failure == nil {
 				contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "base64" })
-				return info, apiResponse{}
+				return handle, apiResponse{}
 			}
-			noteFallback("base64", failure)
+			noteMediaFallback(ctx, "base64", failure)
 			if failure.platformCode != 850012 {
-				return "", failure.response("qq")
+				return qqFileHandle{}, failure.response("qq")
 			}
 		}
 	}
 
-	stopWait := timeStage(ctx, "transfer_wait")
-	select {
-	case g.transfers <- struct{}{}:
-		stopWait()
-		defer func() { <-g.transfers }()
-	case <-ctx.Done():
-		stopWait()
-		return "", rejected("QQ transfer did not start before its deadline", true).response("qq")
+	release, ok := g.acquireTransfer(ctx)
+	if !ok {
+		return qqFileHandle{}, rejected("QQ transfer did not start before its deadline", true).response("qq")
 	}
+	defer release()
+	chunkedName := qqFileName(name, source, false)
+	stopUpload := timeStage(ctx, "chunked_upload")
+	info, ttl, failure := g.qq.uploadWithTTL(ctx, creds, base, chunkedName, source, fileType)
+	stopUpload()
+	if failure != nil {
+		return qqFileHandle{}, failure.response("qq")
+	}
+	contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "chunked" })
+	return qqFileHandle{info: info, ttl: ttl}, apiResponse{}
+}
+
+func (g *gateway) qqMediaUncached(ctx context.Context, worker workerIdentity, creds qqCredentials, base string, message wireObject) (qqFileHandle, apiResponse) {
+	media := message.object("media")
+	name, fileType := message.text("fileName"), qqMediaKind(message.text("mediaType"))
+	external := media.text("url")
+	if external != "" && fileType == 1 {
+		stop := timeStage(ctx, "direct_url")
+		handle, failure := g.qqDirectMedia(ctx, creds, base, fileType, name, "url", external)
+		stop()
+		if failure == nil {
+			contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "direct_url" })
+			return handle, apiResponse{}
+		}
+		noteMediaFallback(ctx, "direct_url", failure)
+		if failure.retryable || failure.upstreamStatus < 400 || failure.upstreamStatus >= 500 ||
+			failure.upstreamStatus == http.StatusUnauthorized || failure.platformCode == qqTokenInvalid || failure.platformCode == 40093002 {
+			return qqFileHandle{}, failure.response("qq")
+		}
+	}
+
+	release, ok := g.acquireTransfer(ctx)
+	if !ok {
+		return qqFileHandle{}, rejected("QQ transfer did not start before its deadline", true).response("qq")
+	}
+	defer release()
 	if external != "" {
 		parsed, err := url.Parse(external)
 		if err != nil {
-			return "", deliveryFailed("Invalid media URL")
+			return qqFileHandle{}, deliveryFailed("Invalid media URL")
 		}
 		stopDownload := timeStage(ctx, "download_external")
-		var failure *deliveryError
-		source, failure = g.qq.download(ctx, parsed, g.media.dir)
+		source, failure := g.qq.download(ctx, parsed, g.media.dir)
 		stopDownload()
 		if failure != nil {
-			return "", failure.response("qq")
+			return qqFileHandle{}, failure.response("qq")
 		}
 		defer source.close()
 		tagMediaInfo(ctx, source.size, source.contentType)
+		if (fileType == 1 || fileType == 3) && source.size > 20<<20 || fileType == 2 && source.size > 30<<20 {
+			fileType = qqFileType
+		}
+		chunkedName := qqFileName(name, source, true)
+		stopUpload := timeStage(ctx, "chunked_upload")
+		info, ttl, upFailure := g.qq.uploadWithTTL(ctx, creds, base, chunkedName, source, fileType)
+		stopUpload()
+		if upFailure != nil {
+			return qqFileHandle{}, upFailure.response("qq")
+		}
+		contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "chunked" })
+		return qqFileHandle{info: info, ttl: ttl}, apiResponse{}
 	}
-	if (fileType == 1 || fileType == 3) && source.size > 20<<20 || fileType == 2 && source.size > 30<<20 {
-		fileType = qqFileType
-	}
-	chunkedName := qqFileName(name, source, external != "")
-	stopUpload := timeStage(ctx, "chunked_upload")
-	info, failure := g.qq.upload(ctx, creds, base, chunkedName, source, fileType)
-	stopUpload()
-	if failure != nil {
-		return "", failure.response("qq")
-	}
-	contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "chunked" })
-	return info, apiResponse{}
+	// Unreachable for external URLs (all return above), kept for completeness.
+	return qqFileHandle{}, deliveryFailed("Invalid media URL")
 }
 
 func oneOfQQTransportError(code int64) bool {
@@ -346,7 +440,7 @@ func oneOfQQTransportError(code int64) bool {
 	}
 }
 
-func (g *gateway) qqDirectMedia(ctx context.Context, creds qqCredentials, base string, fileType int, name, field, value string) (string, *deliveryError) {
+func (g *gateway) qqDirectMedia(ctx context.Context, creds qqCredentials, base string, fileType int, name, field, value string) (qqFileHandle, *deliveryError) {
 	body := map[string]any{"file_type": fileType, field: value, "srv_send_msg": false}
 	if name != "" {
 		body["file_name"] = name
@@ -355,5 +449,19 @@ func (g *gateway) qqDirectMedia(ctx context.Context, creds qqCredentials, base s
 	if failure == nil && payload.FileInfo == "" {
 		failure = &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: payload.TraceID, upstreamStatus: payload.HTTPStatus}
 	}
-	return payload.FileInfo, failure
+	return qqFileHandle{info: payload.FileInfo, ttl: payload.TTLSeconds()}, failure
+}
+
+func platformCodeFromResult(result apiResponse) int64 {
+	if data, ok := result.body.(map[string]any); ok {
+		switch code := data["platformCode"].(type) {
+		case int64:
+			return code
+		case int:
+			return int64(code)
+		case float64:
+			return int64(code)
+		}
+	}
+	return 0
 }

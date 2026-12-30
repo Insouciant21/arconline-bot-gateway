@@ -162,6 +162,11 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 	var done func(apiResponse)
 	if realReply {
 		done = g.replies.startRealReply(p, message.text("type") != "typing")
+		// Upload local QQ media to QQ (srv_send_msg=false) outside the session lock so multiple
+		// media replies for the same conversation can upload in parallel; only /messages is serialized.
+		if message.text("type") == "media" {
+			g.preuploadReplyMedia(ctx, worker, p, message, delivery)
+		}
 	}
 	stopLock := timeStage(ctx, "session_lock")
 	release, ok := g.replies.acquire(ctx, p.SessionID)
@@ -307,4 +312,64 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 		}
 	}
 	return result
+}
+
+// preuploadReplyMedia prepares a cached file_info handle for a local QQ media reply before acquiring the
+// session lock. It never sends a message, never reserves msg_seq, and any failure is deferred to the normal
+// in-lock delivery path so fallbackText and error semantics stay unchanged.
+func (g *gateway) preuploadReplyMedia(ctx context.Context, worker workerIdentity, p replyToken, message wireObject, delivery string) {
+	media := message.object("media")
+	bot, err := g.repo.bot(ctx, p.BotID)
+	if err != nil || !bot.enabled || bot.platform != "qq" ||
+		media.text("mediaId") == "" || media.text("url") != "" || !oneOf(p.Scene, "c2c", "group") ||
+		p.ExpiresAt <= time.Now().UnixMilli() || p.CanReply != nil {
+		return
+	}
+	target := deliveryTarget{scene: p.Scene, conversation: p.ConversationID}
+	if delivery == "private" {
+		if p.PrivateReplyUser == "" {
+			return
+		}
+		target.scene, target.conversation = "c2c", p.PrivateReplyUser
+	}
+	allowed := func(grant workerGrant) bool {
+		return grant.inboundMode != "disabled" && oneOf(p.Scene, grant.allowedScenes...) && oneOf(target.scene, grant.allowedScenes...)
+	}
+	// Cheap pre-checks on read-only snapshots; authoritative checks still run inside the lock.
+	if g.authorizeDelivery(ctx, worker, bot, allowed).status != 0 {
+		return
+	}
+	grant, grantErr := g.repo.grant(ctx, bot.id, worker.id)
+	if grantErr != nil || !grant.enabled {
+		return
+	}
+	// Best-effort quota pre-check (ignoring concurrent in-flight replies which are serialized by the lock).
+	state, err := g.repo.loadReplyState(ctx, p.SessionID)
+	if err == nil && state.sent+1 > max(state.maximum, p.MaxMessages) {
+		return
+	}
+
+	creds, err := g.repo.credentials(bot.credentials)
+	if err != nil {
+		return
+	}
+	kind := message.text("mediaType")
+	spanCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	spanCtx, span := g.beginSpan(spanCtx, requestRecord{
+		Kind: "platform", Operation: "prepareMedia (" + kind + ")", alertInstance: bot.createdAt,
+		BotID: bot.id, WorkerID: worker.id, Platform: "qq", Scene: target.scene,
+		MessageCount: 1, AttachmentCount: 1,
+	})
+	defer cancel()
+	handle, _, _, failure := g.resolveQQMedia(spanCtx, worker, creds, qqTargetBase(target), message, target.scene, false)
+	if failure.status != 0 {
+		// Preupload failure is advisory only: finish its own span and let the in-lock send retry/report normally.
+		span.finishPlatform(failure)
+		return
+	}
+	if handle.info == "" {
+		span.finish(0)
+		return
+	}
+	span.finish(200)
 }

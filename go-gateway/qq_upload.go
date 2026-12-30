@@ -101,8 +101,13 @@ func (h *qqFileHasher) sum() fileDigests {
 }
 
 func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name string, source fileSource, fileType int) (string, *deliveryError) {
+	info, _, failure := q.uploadWithTTL(ctx, creds, base, name, source, fileType)
+	return info, failure
+}
+
+func (q *qqClient) uploadWithTTL(ctx context.Context, creds qqCredentials, base, name string, source fileSource, fileType int) (string, int64, *deliveryError) {
 	if source.size <= 0 || source.size > 200<<20 {
-		return "", rejected("QQ requires a nonempty file of at most 200 MiB", false)
+		return "", 0, rejected("QQ requires a nonempty file of at most 200 MiB", false)
 	}
 	digests := source.digests
 	stopHash := timeStage(ctx, "hash_media")
@@ -110,7 +115,7 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 		hashes := newQQFileHasher()
 		n, err := io.Copy(hashes, io.NewSectionReader(source.file, 0, source.size))
 		if err != nil || n != source.size {
-			return "", rejected("Could not read complete media file", true)
+			return "", 0, rejected("Could not read complete media file", true)
 		}
 		digests = hashes.sum()
 	}
@@ -122,11 +127,11 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 	}, true, qqTimeout)
 	stopPrepare()
 	if failure != nil {
-		return "", failure
+		return "", 0, failure
 	}
 	parts, failure := planParts(prepare, source.size)
 	if failure != nil {
-		return "", failure
+		return "", 0, failure
 	}
 	conf := prepare.UploadConf
 	delay := time.Duration(min(positiveQQInt(conf.Delay, 1), 6)) * 500 * time.Millisecond
@@ -169,11 +174,12 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 	wg.Wait()
 	stopPartsUpload()
 	if partError != nil {
-		return "", partError
+		return "", 0, partError
 	}
 	stopMerge := timeStage(ctx, "upload_merge")
 	defer stopMerge()
 	var fileInfo string
+	var lastMergeTTL int64
 	failure = retryUpload(ctx, delay, func() *deliveryError {
 		merged, failure := q.post(ctx, creds, base+"/files", map[string]any{
 			"file_type": fileType, "file_name": name, "upload_id": prepare.UploadID, "srv_send_msg": false,
@@ -182,9 +188,13 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 			return &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: merged.TraceID, upstreamStatus: merged.HTTPStatus}
 		}
 		fileInfo = merged.FileInfo
+		lastMergeTTL = merged.TTLSeconds()
 		return failure
 	})
-	return fileInfo, failure
+	if failure != nil {
+		return "", 0, failure
+	}
+	return fileInfo, lastMergeTTL, nil
 }
 
 func (q *qqClient) uploadPart(ctx context.Context, creds qqCredentials, base, uploadID string, source fileSource, part uploadPart, delay time.Duration) *deliveryError {
@@ -218,13 +228,17 @@ func retryUpload(ctx context.Context, delay time.Duration, step func() *delivery
 			return failure
 		}
 		if attempt > 0 {
+			contextSpan(ctx).update(func(r *requestRecord) { r.Retries++ })
 			wait := delay * time.Duration(attempt)
 			wait = max(wait, time.Duration(min(failure.retryAfter, 240))*time.Second)
 			timer := time.NewTimer(wait)
+			started := time.Now()
 			select {
 			case <-timer.C:
+				addTiming(ctx, "retry_wait", time.Since(started))
 			case <-ctx.Done():
 				timer.Stop()
+				addTiming(ctx, "retry_wait", time.Since(started))
 				return failure
 			}
 		}

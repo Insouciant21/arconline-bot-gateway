@@ -120,6 +120,13 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
 
 CREATE INDEX IF NOT EXISTS admin_sessions_expires_idx ON admin_sessions(expires_at);
 
+CREATE TABLE IF NOT EXISTS qq_media_files (
+  cache_key TEXT PRIMARY KEY,
+  file_info TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS request_history (
   seq INTEGER PRIMARY KEY,
   id TEXT NOT NULL UNIQUE,
