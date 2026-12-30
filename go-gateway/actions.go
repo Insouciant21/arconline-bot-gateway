@@ -260,7 +260,7 @@ func (g *gateway) action(w http.ResponseWriter, r *http.Request, worker workerId
 	fp := wireObject{property("op", "action"), property("botId", bot.id), property("action", action)}
 	g.idempotent(r, worker, fp, func() (result apiResponse) {
 		ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: action.text("action"), BotID: bot.id, WorkerID: worker.id, Platform: bot.platform, Scene: scene})
-		defer func() { span.delivery(result.body); span.finish(result.status) }()
+		defer func() { span.finishPlatform(result) }()
 		if scene != "" {
 			outgoing := append(wireObject(nil), action...)
 			target, failure := g.resolveTarget(ctx, bot, scene, action.text("targetId"))

@@ -1,10 +1,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 var (
@@ -61,6 +66,16 @@ func (g *gateway) routingTable(ctx context.Context, botID string) (routeTable, e
 	grants, err := g.repo.botGrants(ctx, botID)
 	if err != nil {
 		return routeTable{}, err
+	}
+	if len(grants) > 1 {
+		// The TypeScript container uses Node's en-US localeCompare to break priority ties.
+		collator := collate.New(language.AmericanEnglish)
+		slices.SortStableFunc(grants, func(a, b workerGrant) int {
+			if order := cmp.Compare(a.priority, b.priority); order != 0 {
+				return order
+			}
+			return collator.CompareString(a.workerID, b.workerID)
+		})
 	}
 	workers, err := g.repo.routingWorkers(ctx, botID)
 	return routeTable{grants: grants, workers: workers}, err

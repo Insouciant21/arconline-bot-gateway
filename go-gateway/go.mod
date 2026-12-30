@@ -5,13 +5,13 @@ go 1.26.0
 require (
 	github.com/coder/websocket v1.8.17
 	github.com/go-jose/go-jose/v4 v4.1.9
+	golang.org/x/text v0.21.0
 	modernc.org/sqlite v1.64.0
 )
 
 require (
 	github.com/bits-and-blooms/bitset v1.20.0 // indirect
 	golang.org/x/net v0.34.0 // indirect
-	golang.org/x/text v0.21.0 // indirect
 )
 
 require (

@@ -147,7 +147,7 @@ func (g *gateway) sendQQ(ctx context.Context, worker workerIdentity, bot botReco
 			return failure.response("qq")
 		}
 		if target.streamID != "" && target.streamID != result.ID {
-			return (&deliveryError{message: "QQ did not confirm the stream message ID", unknown: true}).response("qq")
+			return (&deliveryError{message: "QQ did not confirm the stream message ID", unknown: true, upstreamStatus: result.HTTPStatus}).response("qq")
 		}
 		return qqResult(result)
 	case "mediaGroup":
@@ -224,30 +224,14 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 		if failure == nil {
 			return info, apiResponse{}
 		}
-		if failure.retryable || failure.upstreamStatus < 400 || failure.upstreamStatus >= 500 || failure.platformCode == 40093002 {
+		if failure.retryable || failure.upstreamStatus < 400 || failure.upstreamStatus >= 500 ||
+			failure.upstreamStatus == http.StatusUnauthorized || failure.platformCode == qqTokenInvalid || failure.platformCode == 40093002 {
 			return "", failure.response("qq")
 		}
-	}
-
-	select {
-	case g.transfers <- struct{}{}:
-		defer func() { <-g.transfers }()
-	case <-ctx.Done():
-		return "", rejected("QQ transfer did not start before its deadline", true).response("qq")
 	}
 
 	var source fileSource
-	if external != "" {
-		parsed, err := url.Parse(external)
-		if err != nil {
-			return "", deliveryFailed("Invalid media URL")
-		}
-		var failure *deliveryError
-		source, failure = g.qq.download(ctx, parsed, g.media.dir)
-		if failure != nil {
-			return "", failure.response("qq")
-		}
-	} else {
+	if external == "" {
 		var err error
 		source, err = g.media.open(worker.id, mediaID)
 		if errors.Is(err, errMissingMedia) {
@@ -256,15 +240,12 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 		if err != nil {
 			return "", rejected("Could not open stored media", true).response("qq")
 		}
+		// Keep the authorized file readable if the cache expires or evicts it while queued.
+		defer source.close()
 	}
-	defer source.close()
-	if (fileType == 1 || fileType == 3) && source.size > 20<<20 || fileType == 2 && source.size > 30<<20 {
-		fileType = qqFileType
-	}
-	chunkedName := qqFileName(name, source, external != "")
 	if external == "" && fileType != qqFileType && source.size <= 5<<20 {
 		if g.publicBase != "" {
-			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, name, "url", g.mediaURL(mediaID))
+			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, firstText(name, source.name), "url", g.mediaURL(mediaID))
 			if failure == nil {
 				return info, apiResponse{}
 			}
@@ -277,7 +258,7 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 			if err != nil || int64(len(data)) != source.size {
 				return "", rejected("Could not read complete media file", true).response("qq")
 			}
-			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, chunkedName, "file_data", base64.StdEncoding.EncodeToString(data))
+			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, qqFileName(name, source, false), "file_data", base64.StdEncoding.EncodeToString(data))
 			if failure == nil {
 				return info, apiResponse{}
 			}
@@ -287,6 +268,28 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 		}
 	}
 
+	select {
+	case g.transfers <- struct{}{}:
+		defer func() { <-g.transfers }()
+	case <-ctx.Done():
+		return "", rejected("QQ transfer did not start before its deadline", true).response("qq")
+	}
+	if external != "" {
+		parsed, err := url.Parse(external)
+		if err != nil {
+			return "", deliveryFailed("Invalid media URL")
+		}
+		var failure *deliveryError
+		source, failure = g.qq.download(ctx, parsed, g.media.dir)
+		if failure != nil {
+			return "", failure.response("qq")
+		}
+		defer source.close()
+	}
+	if (fileType == 1 || fileType == 3) && source.size > 20<<20 || fileType == 2 && source.size > 30<<20 {
+		fileType = qqFileType
+	}
+	chunkedName := qqFileName(name, source, external != "")
 	info, failure := g.qq.upload(ctx, creds, base, chunkedName, source, fileType)
 	if failure != nil {
 		return "", failure.response("qq")
@@ -310,7 +313,7 @@ func (g *gateway) qqDirectMedia(ctx context.Context, creds qqCredentials, base s
 	}
 	payload, failure := g.qq.post(ctx, creds, base+"/files", body, true, 30*time.Second)
 	if failure == nil && payload.FileInfo == "" {
-		failure = &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: payload.TraceID}
+		failure = &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: payload.TraceID, upstreamStatus: payload.HTTPStatus}
 	}
 	return payload.FileInfo, failure
 }

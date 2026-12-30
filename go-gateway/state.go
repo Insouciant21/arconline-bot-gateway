@@ -137,14 +137,15 @@ type savedReplyState struct {
 	sent, maximum int
 	delivered     bool
 	stream        *replyStreamState
+	expiresAt     int64
 }
 
 func (r *repository) loadReplyState(ctx context.Context, session string) (savedReplyState, error) {
 	var state savedReplyState
 	var stream sql.NullString
-	err := r.db.QueryRowContext(ctx, `SELECT sent_count, max_messages, has_delivered, stream_json
+	err := r.db.QueryRowContext(ctx, `SELECT sent_count, max_messages, has_delivered, stream_json, expires_at
 		FROM reply_sessions WHERE session_id = ? AND expires_at > ?`, session, time.Now().UnixMilli()).
-		Scan(&state.sent, &state.maximum, &state.delivered, &stream)
+		Scan(&state.sent, &state.maximum, &state.delivered, &stream, &state.expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, nil
 	}
@@ -154,7 +155,7 @@ func (r *repository) loadReplyState(ctx context.Context, session string) (savedR
 	return state, err
 }
 
-func (r *repository) saveReplyState(ctx context.Context, session string, expires int64, state savedReplyState) error {
+func (r *repository) saveReplyState(ctx context.Context, session string, state savedReplyState) error {
 	stream, err := json.Marshal(state.stream)
 	if err != nil {
 		return err
@@ -169,7 +170,7 @@ func (r *repository) saveReplyState(ctx context.Context, session string, expires
 			stream_json = excluded.stream_json,
 			expires_at = MAX(reply_sessions.expires_at, excluded.expires_at),
 			updated_at = excluded.updated_at`,
-		session, state.sent, state.maximum, state.delivered, string(stream), expires, time.Now().UnixMilli())
+		session, state.sent, state.maximum, state.delivered, string(stream), state.expiresAt, time.Now().UnixMilli())
 	return err
 }
 

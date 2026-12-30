@@ -16,9 +16,49 @@ type sessionGate struct {
 }
 
 type sessionGates struct {
-	mu       sync.Mutex
-	gates    map[string]*sessionGate
-	activity map[string]*replyAttempts
+	mu          sync.Mutex
+	gates       map[string]*sessionGate
+	activity    map[string]*replyAttempts
+	unpersisted map[string]savedReplyState
+}
+
+// The caller holds the session gate, so a reply cannot overtake a failed save.
+func (g *gateway) flushReplyState(ctx context.Context, session string) error {
+	g.replies.mu.Lock()
+	state, pending := g.replies.unpersisted[session]
+	g.replies.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	if state.expiresAt > time.Now().UnixMilli() {
+		if err := g.repo.saveReplyState(ctx, session, state); err != nil {
+			return err
+		}
+	}
+	g.replies.mu.Lock()
+	delete(g.replies.unpersisted, session)
+	g.replies.mu.Unlock()
+	return nil
+}
+
+func (g *gateway) flushReplyStates(ctx context.Context) error {
+	g.replies.mu.Lock()
+	sessions := make([]string, 0, len(g.replies.unpersisted))
+	for session := range g.replies.unpersisted {
+		sessions = append(sessions, session)
+	}
+	g.replies.mu.Unlock()
+	var failures error
+	for _, session := range sessions {
+		release, ok := g.replies.acquire(ctx, session)
+		if !ok {
+			return errors.Join(failures, ctx.Err())
+		}
+		err := g.flushReplyState(ctx, session)
+		release()
+		failures = errors.Join(failures, err)
+	}
+	return failures
 }
 
 func (s *sessionGates) acquire(ctx context.Context, id string) (release func(), ok bool) {
@@ -165,11 +205,15 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 	if bot.platform == "qq" && kind == "mediaGroup" {
 		return rejected("Photo albums require a Telegram bot", false).response("qq")
 	}
+	if err := g.flushReplyState(ctx, p.SessionID); err != nil {
+		return rejected("Could not persist the previous reply state", true).response(bot.platform)
+	}
 	state, err := g.repo.loadReplyState(ctx, p.SessionID)
 	if err != nil {
 		return rejected("Could not read reply session", true).response(bot.platform)
 	}
 	state.maximum = max(state.maximum, p.MaxMessages)
+	state.expiresAt = max(state.expiresAt, p.ExpiresAt)
 	previous := state.stream
 	if previous != nil && previous.Status == "sending" {
 		state.sent = max(state.sent, previous.Seq)
@@ -207,7 +251,7 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 			target.seq, target.streamID = previous.Seq, previous.ID
 		}
 		state.stream = &replyStreamState{Seq: target.seq, Format: format, NextIndex: index + 1, Status: "sending"}
-		if err := g.repo.saveReplyState(ctx, p.SessionID, p.ExpiresAt, state); err != nil {
+		if err := g.repo.saveReplyState(ctx, p.SessionID, state); err != nil {
 			return rejected("Could not reserve the QQ stream frame", true).response(bot.platform)
 		}
 	}
@@ -236,9 +280,15 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 	}
 	if result.status == http.StatusOK || result.unknown || kind == "stream" {
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		err := g.repo.saveReplyState(saveCtx, p.SessionID, p.ExpiresAt, state)
+		err := g.repo.saveReplyState(saveCtx, p.SessionID, state)
 		cancel()
 		if err != nil {
+			g.replies.mu.Lock()
+			if g.replies.unpersisted == nil {
+				g.replies.unpersisted = make(map[string]savedReplyState)
+			}
+			g.replies.unpersisted[p.SessionID] = state
+			g.replies.mu.Unlock()
 			return (&deliveryError{message: "Could not persist reply delivery result", unknown: true}).response(bot.platform)
 		}
 	}

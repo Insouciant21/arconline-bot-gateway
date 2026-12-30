@@ -169,8 +169,7 @@ func (g *gateway) directReply(ctx context.Context, bot botRecord, event inboundE
 	} else {
 		result = g.sendTelegram(ctx, workerIdentity{}, bot, target, message, authorize)
 	}
-	span.delivery(result.body)
-	span.finish(result.status)
+	span.finishPlatform(result)
 }
 
 func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot botRecord, worker workerRecord, event inboundEvent, command *inboundCommand) {
@@ -258,16 +257,20 @@ func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot bot
 	}
 	envelope := map[string]any{"version": 1, "deliveryId": event.id, "timestamp": now.UTC().Format(apiTimeLayout),
 		"bot": map[string]string{"id": bot.id, "platform": bot.platform}, "event": body, "reply": reply}
-	payload, _, _, err := g.postWorker(ctx, worker, "event", event.id, envelope)
-	outcome, valid := parseWorkerOutcome(payload, event.maxMessages)
-	if err != nil || !valid {
+	var outcome workerOutcome
+	_, _, _, err = g.postWorker(ctx, worker, "event", event.id, envelope, func(payload wireObject) bool {
+		var valid bool
+		outcome, valid = parseWorkerOutcome(payload, event.maxMessages)
+		return valid
+	})
+	if err != nil {
 		tagCode(ctx, "ROUTE_DELIVERY_FAILED", "error")
-	}
-	if canReply && (err != nil || !valid) && event.scene == "c2c" && oneOf(event.kind, "", "message.created") {
-		g.failureNotice(ctx, identity, p, worker.name)
+		if canReply && event.scene == "c2c" && oneOf(event.kind, "", "message.created") {
+			g.failureNotice(ctx, identity, p, worker.name)
+		}
 		return
 	}
-	if err != nil || !valid || !canReply {
+	if !canReply {
 		return
 	}
 	switch outcome.kind {

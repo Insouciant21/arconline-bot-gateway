@@ -214,5 +214,5 @@ func (d *deliveryError) response(platform string) apiResponse {
 	if d.migrateTo != 0 {
 		result["migrateToChatId"] = d.migrateTo
 	}
-	return apiResponse{status: status, body: result, unknown: d.unknown, retryable: d.retryable && !d.unknown}
+	return apiResponse{status: status, upstreamStatus: d.upstreamStatus, body: result, unknown: d.unknown, retryable: d.retryable && !d.unknown}
 }

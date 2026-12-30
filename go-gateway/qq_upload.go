@@ -167,7 +167,7 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 			"file_type": fileType, "file_name": name, "upload_id": prepare.UploadID, "srv_send_msg": false,
 		}, true, time.Minute)
 		if failure == nil && merged.FileInfo == "" {
-			return &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: merged.TraceID}
+			return &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: merged.TraceID, upstreamStatus: merged.HTTPStatus}
 		}
 		fileInfo = merged.FileInfo
 		return failure
@@ -264,7 +264,7 @@ func (q *qqClient) putCOS(ctx context.Context, source fileSource, part uploadPar
 	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 	_ = res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return "", rejected(fmt.Sprintf("COS part upload failed (HTTP %d)", res.StatusCode), true)
+		return "", &deliveryError{message: fmt.Sprintf("COS part upload failed (HTTP %d)", res.StatusCode), retryable: true, upstreamStatus: res.StatusCode}
 	}
 	if body.read != part.size {
 		return "", rejected("COS responded before the full part was read", true)

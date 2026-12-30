@@ -142,7 +142,8 @@ func (g *gateway) telegramMedia(ctx context.Context, worker workerIdentity, toke
 	}
 	var sent telegramSent
 	if failure := g.tg.call(ctx, token, method, fields, uploads, &sent); failure != nil {
-		if fallback := message.text("fallbackText"); fallback != "" && !failure.unknown && !failure.retryable && failure.upstreamStatus != 403 {
+		if fallback := message.text("fallbackText"); fallback != "" && !failure.unknown && !failure.retryable &&
+			failure.upstreamStatus != http.StatusForbidden && failure.platformCode != http.StatusForbidden {
 			result := g.telegramText(ctx, token, target, fallback, nil, authorize)
 			if result.status == http.StatusOK {
 				result.body.(map[string]any)["fallbackUsed"] = true

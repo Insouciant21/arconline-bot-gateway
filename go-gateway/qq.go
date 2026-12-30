@@ -37,6 +37,7 @@ type qqTokenEntry struct {
 
 type qqResponse struct {
 	Raw        json.RawMessage `json:"-"`
+	HTTPStatus int             `json:"-"`
 	Code       json.RawMessage `json:"code"`
 	ErrCode    json.RawMessage `json:"err_code"`
 	TraceID    string          `json:"trace_id"`
@@ -141,6 +142,7 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 		deadline, cancel := context.WithTimeout(ctx, timeout)
 		status, headers, err := q.requestJSON(deadline, method, qqAPI+path, token, data, &payload, allowEmpty)
 		cancel()
+		payload.HTTPStatus = status
 		code := qqInt(payload.ErrCode)
 		if payload.ErrCode == nil {
 			code = qqInt(payload.Code)
@@ -155,12 +157,12 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 				invalidToken = token
 				continue
 			}
-			return payload, &deliveryError{message: "QQ authentication failed", platformCode: code, traceID: traceID}
+			return payload, &deliveryError{message: "QQ authentication failed", platformCode: code, traceID: traceID, upstreamStatus: status}
 		}
 		if status == http.StatusTooManyRequests {
 			return payload, &deliveryError{
 				message: "QQ rate limit exceeded", retryable: true, platformCode: code, traceID: traceID,
-				retryAfter: positiveQQInt(json.RawMessage(headers.Get("Retry-After")), 5),
+				upstreamStatus: status, retryAfter: positiveQQInt(json.RawMessage(headers.Get("Retry-After")), 5),
 			}
 		}
 		officialServerError := code >= 50_000_000 && code <= 59_999_999
@@ -214,7 +216,7 @@ func (q *qqClient) send(ctx context.Context, creds qqCredentials, base, fileInfo
 func (q *qqClient) sendPayload(ctx context.Context, creds qqCredentials, path string, body map[string]any, allowEmpty bool) (qqResponse, *deliveryError) {
 	result, failure := q.post(ctx, creds, path, body, false, qqTimeout, allowEmpty)
 	if failure == nil && result.ID == "" && !allowEmpty {
-		failure = &deliveryError{message: "QQ message response did not include a message ID", unknown: true, traceID: result.TraceID}
+		failure = &deliveryError{message: "QQ message response did not include a message ID", unknown: true, traceID: result.TraceID, upstreamStatus: result.HTTPStatus}
 	}
 	return result, failure
 }

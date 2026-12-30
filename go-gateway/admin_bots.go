@@ -184,11 +184,11 @@ func (g *gateway) adminSyncBot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "syncPlatformConfig", BotID: bot.id, Platform: "telegram"})
-	status := 200
-	defer func() { span.finish(status) }()
+	observed := apiResponse{status: http.StatusOK}
+	defer func() { span.finishPlatform(observed) }()
 	table, err := g.routingTable(ctx, bot.id)
 	if err != nil {
-		status = 503
+		observed.status = http.StatusServiceUnavailable
 		adminDBError(w, err, "")
 		return
 	}
@@ -234,8 +234,7 @@ func (g *gateway) adminSyncBot(w http.ResponseWriter, r *http.Request) {
 	}
 	call := func(method string, fields map[string]any) bool {
 		if failure := g.tg.call(ctx, cred.BotToken, method, fields, nil, nil); failure != nil {
-			status = 502
-			span.delivery(failure.response("telegram").body)
+			observed = failure.response("telegram")
 			writeJSON(w, 502, map[string]any{"ok": false, "error": failure.message})
 			return false
 		}
@@ -260,7 +259,7 @@ func (g *gateway) adminSyncBot(w http.ResponseWriter, r *http.Request) {
 		mutation, err := g.repo.db.ExecContext(ctx, "UPDATE bots SET credentials_enc = ?, updated_at = ? WHERE id = ? AND credentials_enc = ?",
 			g.repo.encrypt(raw), time.Now().UTC().Format(apiTimeLayout), bot.id, bot.credentials)
 		if err != nil {
-			status = 503
+			observed.status = http.StatusServiceUnavailable
 			adminDBError(w, err, "")
 			return
 		}

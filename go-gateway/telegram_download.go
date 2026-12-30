@@ -38,8 +38,10 @@ func (g *gateway) downloadTelegram(w http.ResponseWriter, r *http.Request, worke
 	tagRequest(r.Context(), bot.id, worker.id, bot.platform, token.Scene)
 	tagTrace(r.Context(), token.TraceID)
 	ctx, span := g.beginSpan(r.Context(), requestRecord{Kind: "platform", Operation: "getFile"})
-	w = &observedResponse{ResponseWriter: w, span: span}
-	defer func() { span.finish(w.(*observedResponse).status) }()
+	observed := &observedResponse{ResponseWriter: w, span: span}
+	w = observed
+	upstreamStatus := 0
+	defer func() { span.finishWithStatus(upstreamStatus, observed.status >= 400) }()
 	cred, valid := g.repo.telegramCredentials(bot)
 	if !valid {
 		rejected("Invalid Telegram bot credentials", false).response("telegram").write(w)
@@ -52,6 +54,7 @@ func (g *gateway) downloadTelegram(w http.ResponseWriter, r *http.Request, worke
 		Size int64  `json:"file_size"`
 	}
 	if problem := g.tg.call(ctx, cred.BotToken, "getFile", map[string]any{"file_id": fileID}, nil, &file); problem != nil {
+		upstreamStatus = problem.upstreamStatus
 		problem.response("telegram").write(w)
 		return
 	}
@@ -81,6 +84,7 @@ func (g *gateway) downloadTelegram(w http.ResponseWriter, r *http.Request, worke
 		return
 	}
 	defer resp.Body.Close()
+	upstreamStatus = resp.StatusCode
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Range") != "" {
 		unavailable()
 		return

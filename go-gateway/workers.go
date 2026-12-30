@@ -248,7 +248,7 @@ type workerHTTPError struct {
 
 func (e *workerHTTPError) Error() string { return e.message }
 
-func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, deliveryID string, envelope any) (value wireObject, httpStatus int, latencyMS int64, problem error) {
+func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, deliveryID string, envelope any, validate func(wireObject) bool) (value wireObject, httpStatus int, latencyMS int64, problem error) {
 	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "worker", Operation: "POST " + action, WorkerID: worker.id})
 	defer func() {
 		if problem != nil {
@@ -316,26 +316,30 @@ func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, d
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
-	if status == http.StatusNoContent && action == "event" {
-		return wireObject{property("action", "ignore")}, status, latency, nil
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return nil, status, latency, &workerHTTPError{code: "WORKER_TIMEOUT", message: "Worker response timed out", status: status}
-	}
 	var payload wireObject
-	if err == nil && len(data) <= 1<<20 {
-		result, err := decodeWire(data)
-		if err == nil {
-			payload = wireRecord(result)
+	if status == http.StatusNoContent && action == "event" {
+		payload = wireObject{property("action", "ignore")}
+	} else {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, status, latency, &workerHTTPError{code: "WORKER_TIMEOUT", message: "Worker response timed out", status: status}
+		}
+		if err == nil && len(data) <= 1<<20 {
+			result, err := decodeWire(data)
+			if err == nil {
+				payload = wireRecord(result)
+			}
 		}
 	}
 	if status < 200 || status >= 300 {
 		return nil, status, latency, &workerHTTPError{
 			code: "WORKER_HTTP_ERROR", message: firstText(payload.text("error"), fmt.Sprintf("Worker returned HTTP %d", status)), status: status}
 	}
-	if payload == nil || action == "ping" && payload.has("ok") && payload.get("ok") == false {
+	if payload == nil || action == "ping" && payload.get("ok") == false {
 		return nil, status, latency, &workerHTTPError{code: "WORKER_PROTOCOL_ERROR", message: "Worker returned an invalid JSON response", status: status}
+	}
+	if validate != nil && !validate(payload) {
+		return nil, status, latency, &workerHTTPError{code: "WORKER_PROTOCOL_ERROR", message: "Worker returned an invalid protocol response", status: status}
 	}
 	return payload, status, latency, nil
 }
@@ -358,6 +362,7 @@ func messageCount(message wireObject) int {
 }
 
 func parseWorkerOutcome(payload wireObject, maximum int) (workerOutcome, bool) {
+	maximum = max(1, maximum)
 	out := workerOutcome{kind: payload.text("action"), delivery: payload.text("delivery")}
 	switch out.kind {
 	case "ignore":

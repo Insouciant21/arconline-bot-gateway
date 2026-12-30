@@ -129,11 +129,9 @@ func (g *gateway) acceptInbound(ctx context.Context, bot botRecord, event *inbou
 			acknowledgements.Go(func() {
 				ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "acknowledgeInteraction", BotID: bot.id, Platform: bot.platform, Scene: event.scene})
 				if failure := event.ack(ctx); failure != nil {
-					result := failure.response(bot.platform)
-					span.delivery(result.body)
-					span.finish(result.status)
+					span.finishPlatform(failure.response(bot.platform))
 				} else {
-					span.finish(200)
+					span.finish(0)
 				}
 			})
 		}

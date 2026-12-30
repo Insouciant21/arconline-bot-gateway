@@ -146,7 +146,7 @@ func (t *telegramClient) call(ctx context.Context, token, method string, fields 
 		if result == nil || len(payload.Result) != 0 && json.Unmarshal(payload.Result, result) == nil {
 			return nil
 		}
-		return &deliveryError{message: "Telegram " + method + " returned an invalid result", unknown: true}
+		return &deliveryError{message: "Telegram " + method + " returned an invalid result", unknown: true, upstreamStatus: resp.StatusCode}
 	}
 	status := resp.StatusCode
 	if valid && payload.Code != 0 {
@@ -160,14 +160,14 @@ func (t *telegramClient) call(ctx context.Context, token, method string, fields 
 	description = truncateUTF16(strings.ReplaceAll(description, token, "[redacted]"), 500)
 	if status == 429 || resp.StatusCode == 429 {
 		return &deliveryError{message: "Telegram " + method + " rate limited (429): " + description,
-			upstreamStatus: 429, platformCode: 429, retryable: true, retryAfter: max(1, payload.Parameters.RetryAfter)}
+			upstreamStatus: resp.StatusCode, platformCode: 429, retryable: true, retryAfter: max(1, payload.Parameters.RetryAfter)}
 	}
 	if !valid || status >= 500 || resp.StatusCode >= 500 || (okStatus && (*payload.OK || status < 400)) || status < 400 {
 		return &deliveryError{message: fmt.Sprintf("Telegram %s failed (%d): %s", method, resp.StatusCode, description),
 			upstreamStatus: resp.StatusCode, platformCode: int64(status), unknown: true}
 	}
 	return &deliveryError{message: fmt.Sprintf("Telegram %s failed (%d): %s", method, status, description),
-		upstreamStatus: status, platformCode: int64(status), migrateTo: payload.Parameters.MigrateTo}
+		upstreamStatus: resp.StatusCode, platformCode: int64(status), migrateTo: payload.Parameters.MigrateTo}
 }
 
 type telegramChat struct {
@@ -242,7 +242,7 @@ func (g *gateway) resolveTarget(ctx context.Context, bot botRecord, scene, targe
 	var chat telegramChat
 	if failure := g.tg.call(ctx, cred.BotToken, "getChat", map[string]any{"chat_id": target}, nil, &chat); failure != nil {
 		if failure.unknown {
-			failure = rejected("Chat lookup failed before delivery", true)
+			failure = &deliveryError{message: "Chat lookup failed before delivery", retryable: true, upstreamStatus: failure.upstreamStatus}
 		}
 		return "", failure.response("telegram")
 	}

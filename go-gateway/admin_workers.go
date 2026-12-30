@@ -137,7 +137,7 @@ func (g *gateway) adminPingWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload, status, latency, err := g.postWorker(ctx, worker, "ping", "", map[string]any{"version": 1, "type": "ping", "workerId": worker.id,
-		"timestamp": time.Now().UTC().Format(apiTimeLayout)})
+		"timestamp": time.Now().UTC().Format(apiTimeLayout)}, nil)
 	if err != nil {
 		result := map[string]any{"ok": false, "message": err.Error()}
 		if status != 0 {

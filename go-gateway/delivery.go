@@ -13,11 +13,12 @@ import (
 )
 
 type apiResponse struct {
-	status     int
-	body       any
-	unknown    bool
-	retryable  bool
-	noticeWait <-chan struct{}
+	status         int
+	upstreamStatus int
+	body           any
+	unknown        bool
+	retryable      bool
+	noticeWait     <-chan struct{}
 }
 
 func errorResult(status int, code, message string) apiResponse {

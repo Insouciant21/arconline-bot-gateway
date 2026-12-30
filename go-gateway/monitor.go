@@ -185,12 +185,21 @@ func tagCode(ctx context.Context, code, outcome string) {
 }
 
 func (s *requestSpan) finish(status int) {
+	s.finishWithStatus(status, status >= 400)
+}
+
+func (s *requestSpan) finishPlatform(result apiResponse) {
+	s.delivery(result.body)
+	s.finishWithStatus(result.upstreamStatus, result.status >= 400)
+}
+
+func (s *requestSpan) finishWithStatus(status int, failed bool) {
 	s.update(func(r *requestRecord) {
 		if status > 0 {
 			r.HTTPStatus = &status
 		}
 		if r.Outcome == "running" {
-			if status >= 400 {
+			if failed {
 				r.Outcome = "error"
 			} else {
 				r.Outcome = "ok"
