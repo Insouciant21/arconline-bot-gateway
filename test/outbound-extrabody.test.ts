@@ -32,7 +32,9 @@ describe("Outbound extraBody pass-through and expanded media types", () => {
       type: "media", mediaType: "video", media: { url: "https://cdn.example.com/a.mp4" }, extraBody: { duration: 10 },
     });
     expect(validateOutboundMessage({ type: "media", mediaType: "voice", media: { url: "https://cdn.example.com/a.ogg" } })?.type).toBe("media");
-    expect(validateOutboundMessage({ type: "media", mediaType: "audio", media: { url: "https://cdn.example.com/a.ogg" } })).toBeNull();
+    expect(validateOutboundMessage({ type: "media", mediaType: "audio", media: { fileId: "AUDIO123" } })).toEqual({
+      type: "media", mediaType: "audio", media: { fileId: "AUDIO123" },
+    });
 
     // Reject invalid extraBody
     expect(validateOutboundMessage({ type: "text", text: "hi", extraBody: [] })).toBeNull();

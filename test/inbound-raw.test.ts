@@ -126,7 +126,7 @@ describe("Inbound raw passthrough (event.raw) and non-text content delivery", ()
       expect(h.tgEnvelopes).toHaveLength(3);
       expect(h.tgEnvelopes[2]!.event.text).toBe("");
       expect(h.tgEnvelopes[2]!.event.command).toBeNull();
-      expect(h.tgEnvelopes[2]!.event.attachments).toEqual([{ type: "video", mimeType: "video/mp4", size: 204800 }]);
+      expect(h.tgEnvelopes[2]!.event.attachments).toEqual([{ type: "video", fileId: "VID123", mimeType: "video/mp4", size: 204800 }]);
       expect((h.tgEnvelopes[2]!.event.raw!.video as { file_id: string }).file_id).toBe("VID123");
 
       // 4. Sticker & voice -> also delivered
@@ -344,14 +344,14 @@ describe("Inbound raw passthrough (event.raw) and non-text content delivery", ()
         document: { file_id: "ANIM1", mime_type: "video/mp4", file_name: "clip.mp4", file_size: 4096 },
       });
       expect(h.tgEnvelopes[0]!.event.attachments).toEqual([
-        { type: "animation", mimeType: "video/mp4", fileName: "clip.mp4", size: 4096 },
+        { type: "animation", fileId: "ANIM1", mimeType: "video/mp4", fileName: "clip.mp4", size: 4096 },
       ]);
 
       await h.postTg({ audio: { file_id: "AUD1", mime_type: "audio/mpeg", file_name: "a.mp3", file_size: 9999 } });
       expect(h.tgEnvelopes[1]!.event.attachments[0]!.size).toBe(9999);
 
       await h.postTg({ sticker: { file_id: "STK1", emoji: "🎉", file_size: 2048 } });
-      expect(h.tgEnvelopes[2]!.event.attachments).toEqual([{ type: "sticker", size: 2048 }]);
+      expect(h.tgEnvelopes[2]!.event.attachments).toEqual([{ type: "sticker", fileId: "STK1", size: 2048 }]);
     } finally {
       h.dispose();
       h.db.close();

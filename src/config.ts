@@ -13,6 +13,7 @@ export interface GatewayConfig {
   mediaTtlMs: number;
   mediaMaxBytes: number;
   mediaMaxTotalBytes?: number;
+  markdownImageHost?: { baseUrl: string; token: string };
   workerTimeoutMs: number;
   allowPrivateWorkerUrls: boolean;
   /** When set, /admin authenticates exclusively via Cloudflare Access (password login disabled). */
@@ -47,6 +48,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     : dbPath === ":memory:"
       ? null
       : resolve(dirname(dbPath), "media-cache");
+  const mediaHostToken = env.MARKDOWN_IMAGE_HOST_TOKEN?.trim();
+  let markdownImageHost: GatewayConfig["markdownImageHost"];
+  if (mediaHostToken) {
+    const url = URL.parse(env.MARKDOWN_IMAGE_HOST_URL?.trim() || "https://media.moeblue.top");
+    if (!url || url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+      throw new Error("MARKDOWN_IMAGE_HOST_URL must be an HTTPS origin");
+    }
+    markdownImageHost = { baseUrl: url.origin, token: mediaHostToken };
+  }
 
   return {
     port: positiveInt(env.PORT, 8787),
@@ -60,6 +70,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     mediaTtlMs: positiveInt(env.MEDIA_TTL_MS, 5 * 60 * 1000),
     mediaMaxBytes: positiveInt(env.MEDIA_MAX_BYTES, 50 * 1024 * 1024),
     mediaMaxTotalBytes: positiveInt(env.MEDIA_MAX_TOTAL_BYTES, 512 * 1024 * 1024),
+    ...(markdownImageHost ? { markdownImageHost } : {}),
     workerTimeoutMs: positiveInt(env.WORKER_TIMEOUT_MS, 15_000),
     allowPrivateWorkerUrls: env.ALLOW_PRIVATE_WORKER_URLS?.trim().toLowerCase() === "true",
     ...(access ? { access } : {}),

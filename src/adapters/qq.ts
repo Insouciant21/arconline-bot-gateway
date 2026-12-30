@@ -1,9 +1,11 @@
 import { extname } from "node:path";
-import { PlatformApiError, unsupportedMediaGroupError } from "./errors.js";
+import { PlatformApiError, unsupportedCapability, unsupportedMediaGroupError } from "./errors.js";
 import { signValidationChallenge, verifyWebhookSignature } from "../crypto/qq-ed25519.js";
 import type { BotRecord } from "../db/repositories.js";
-import type { BotCredentials, OutboundMediaMessage, OutboundMessage, QqCredentials } from "../protocol/types.js";
-import type { QqApiClient } from "../qq/client.js";
+import { loadMarkdownImage, type MarkdownImageHost } from "../media/markdown-images.js";
+import type { PlatformAction } from "../protocol/actions.js";
+import type { BotCredentials, OutboundMediaMessage, OutboundMessage, QqCredentials, Scene } from "../protocol/types.js";
+import { qqMessagePath, type QqApiClient, type QqSendMessageOptions } from "../qq/client.js";
 import type {
   AdapterSendContext,
   AdapterSendResult,
@@ -46,9 +48,10 @@ function defaultBinaryFileName(fileType: 1 | 2 | 3 | 4, contentType: string): st
   return `media.${ext}`;
 }
 
-interface QqWebhookPayload {
+export interface QqWebhookPayload {
   op: number;
   id?: string;
+  s?: number;
   t?: string;
   d?: Record<string, unknown>;
 }
@@ -57,6 +60,9 @@ interface QqMessageAuthor {
   id?: string;
   user_openid?: string;
   member_openid?: string;
+  username?: string;
+  member_nickname?: string;
+  bot?: boolean;
 }
 
 interface QqMessageData {
@@ -64,6 +70,8 @@ interface QqMessageData {
   content?: string;
   timestamp?: string;
   group_openid?: string;
+  guild_id?: string;
+  channel_id?: string;
   message_type?: number;
   message_scene?: { ext?: unknown };
   author?: QqMessageAuthor;
@@ -88,7 +96,7 @@ interface QqMessageData {
 }
 
 function cleanText(raw: string | undefined): string {
-  return (raw || "").trim();
+  return typeof raw === "string" ? raw.trim() : "";
 }
 
 /**
@@ -106,7 +114,7 @@ function stripLeadingGroupMention(raw: string | undefined, mentions?: QqMessageD
       if (m.member_openid) botIds.add(m.member_openid);
     }
   }
-  let text = raw || "";
+  let text = typeof raw === "string" ? raw : "";
   if (botIds.size === 0) return text.trim();
   while (true) {
     const match = text.match(/^\s*<@!?([A-Za-z0-9_-]+)>\s*/);
@@ -143,13 +151,23 @@ function parseSceneExt(raw: unknown): Record<string, string> {
   return out;
 }
 
+const QQ_CONVERSATION_EVENTS = new Set([
+  "FRIEND_ADD", "FRIEND_DEL", "C2C_MSG_RECEIVE", "C2C_MSG_REJECT",
+  "GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MSG_RECEIVE", "GROUP_MSG_REJECT",
+  "GROUP_BOT_RECV_SCOPE_CHANGE", "GROUP_BOT_PROACTIVE_MSG_CHANGE", "GROUP_MEMBER_ROLE_CHANGE",
+  "GROUP_BOT_PERMISSION_CHANGE", "GROUP_MEMBER_ADD", "GROUP_MEMBER_DEL", "GROUP_MEMBER_REMOVE", "GROUP_JOIN_REQUEST",
+]);
+const QQ_EVENT_REPLIES = new Set(["FRIEND_ADD", "C2C_MSG_RECEIVE", "GROUP_ADD_ROBOT", "INTERACTION_CREATE"]);
+const QQ_REPLY_WINDOW_MS = 60 * 60_000;
+const qqUnsupported = (message: string) => unsupportedCapability("qq", message);
+
 export class QqAdapter implements ChannelAdapter {
   readonly platform = "qq" as const;
   readonly maxReplyMessages = 5;
   /** QQ C2C passive replies allow at most 4 replies per msg_id; group default is 5. */
   static readonly c2cMaxReplyMessages = 4;
 
-  constructor(private readonly qqClient: QqApiClient) {}
+  constructor(private readonly qqClient: QqApiClient, private readonly imageHost?: MarkdownImageHost) {}
 
   validateCredentials(raw: unknown, existing?: BotCredentials): QqCredentials {
     const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
@@ -163,7 +181,18 @@ export class QqAdapter implements ChannelAdapter {
     if (!appId || !clientSecret) {
       throw new Error("QQ bot requires non-empty appId and clientSecret");
     }
-    return { appId, clientSecret };
+    if (obj.extendedReplyGroups !== undefined && (!Array.isArray(obj.extendedReplyGroups) || obj.extendedReplyGroups.length > 1000 ||
+      !obj.extendedReplyGroups.every((id) => typeof id === "string" && /^[\w-]{1,128}$/.test(id)))) throw new Error("Invalid extendedReplyGroups");
+    const extendedReplyGroups = Array.isArray(obj.extendedReplyGroups)
+      ? [...new Set(obj.extendedReplyGroups as string[])]
+      : prev?.extendedReplyGroups;
+    const useWebSocket = typeof obj.useWebSocket === "boolean" ? obj.useWebSocket : prev?.useWebSocket;
+    const intents = obj.webSocketIntents ?? prev?.webSocketIntents;
+    if (intents !== undefined && (typeof intents !== "number" || !Number.isSafeInteger(intents) || intents < 1 || intents > 0x7fffffff)) {
+      throw new Error("QQ WebSocket intents must be a positive 31-bit integer");
+    }
+    return { appId, clientSecret, ...(extendedReplyGroups?.length ? { extendedReplyGroups } : {}),
+      ...(useWebSocket ? { useWebSocket } : {}), ...(intents ? { webSocketIntents: intents } : {}) };
   }
 
   async handleWebhook(bot: BotRecord, req: Request, nowSeconds: () => number): Promise<AdapterWebhookResult> {
@@ -188,6 +217,7 @@ export class QqAdapter implements ChannelAdapter {
       return { response: Response.json({ error: "Invalid JSON" }, { status: 400 }) };
     }
 
+    if (!payload || typeof payload !== "object") return { response: Response.json({ error: "Invalid payload" }, { status: 400 }) };
     if (payload.op === 13) {
       const plainToken = payload.d?.plain_token;
       const eventTs = payload.d?.event_ts;
@@ -215,9 +245,17 @@ export class QqAdapter implements ChannelAdapter {
       return { response: Response.json({ error: "Missing, expired or invalid signature" }, { status: 401 }) };
     }
 
+    return this.handleDispatch(bot, payload);
+  }
+
+  handleDispatch(bot: BotRecord, payload: QqWebhookPayload, channelBotUserId?: string): AdapterWebhookResult {
     const ack = Response.json({ op: 12 });
-    if (payload.op !== 0 || !payload.d) {
+    if (payload?.op !== 0 || !payload.d || typeof payload.d !== "object") {
       return { response: ack };
+    }
+    const creds = bot.credentials as QqCredentials;
+    if (payload.t === "INTERACTION_CREATE" || QQ_CONVERSATION_EVENTS.has(payload.t ?? "")) {
+      return this.handleEvent(creds, payload.t!, payload.id, payload.d, ack);
     }
 
     const data = payload.d as unknown as QqMessageData;
@@ -227,6 +265,8 @@ export class QqAdapter implements ChannelAdapter {
     // QQ docs state the same message may be redelivered (even with a new delivery ID),
     // and replyTokens/msg_seq are scoped to d.id anyway.
     const eventId = messageId;
+    const timestamp = typeof data.timestamp === "string" ? Date.parse(data.timestamp) : NaN;
+    const expires = (windowMs: number) => Number.isFinite(timestamp) ? { replyExpiresAt: timestamp + windowMs } : { replyTtlMs: windowMs };
 
     const attachments = Array.isArray(data.attachments)
       ? data.attachments
@@ -242,15 +282,16 @@ export class QqAdapter implements ChannelAdapter {
         }))
       : [];
 
-    const mentions = Array.isArray(data.mentions)
-      ? data.mentions
+    const sourceMentions = Array.isArray(data.mentions) ? data.mentions : [];
+    const markedMentions = channelBotUserId ? sourceMentions.map((mention) =>
+      mention?.id === channelBotUserId ? { ...mention, is_you: true } : mention) : sourceMentions;
+    const mentions = markedMentions
         .filter((m) => m && (m.member_openid || m.id) && m.is_you !== true && m.scope !== "all")
         .map((m) => ({
           id: (m.member_openid || m.id)!,
           ...((m.member_nickname || m.username) ? { name: (m.member_nickname || m.username)! } : {}),
           ...(typeof m.bot === "boolean" ? { isBot: m.bot } : {}),
-        }))
-      : [];
+        }));
 
     const sceneExt = parseSceneExt(data.message_scene?.ext);
     const replyTo = sceneExt.msg_idx || sceneExt.ref_msg_idx
@@ -260,34 +301,40 @@ export class QqAdapter implements ChannelAdapter {
         }
       : undefined;
 
-    if (payload.t === "C2C_MESSAGE_CREATE" && data.author?.user_openid) {
+    const author = data.author;
+    if (author?.bot === true) return { response: ack };
+    const senderName = author?.member_nickname ?? author?.username;
+    if (payload.t === "C2C_MESSAGE_CREATE" && author?.user_openid) {
       return {
         response: ack,
         inbound: {
           eventId,
           scene: "c2c",
           messageId,
-          sender: { id: data.author.user_openid },
-          conversationId: data.author.user_openid,
+          sender: { id: author.user_openid, ...(senderName ? { name: senderName } : {}) },
+          conversationId: author.user_openid,
           text: cleanText(data.content),
           attachments,
           ...(mentions.length > 0 ? { mentions } : {}),
           ...(replyTo ? { replyTo } : {}),
           raw: buildRawMessagePayload(data),
           maxReplyMessages: QqAdapter.c2cMaxReplyMessages,
+          ...expires(QQ_REPLY_WINDOW_MS),
         },
       };
     }
 
-    if (payload.t === "GROUP_AT_MESSAGE_CREATE" && data.group_openid && (data.author?.member_openid || data.author?.id)) {
-      const senderId = data.author.member_openid || data.author.id!;
+    if ((payload.t === "GROUP_AT_MESSAGE_CREATE" || payload.t === "GROUP_MESSAGE_CREATE") && data.group_openid && (author?.member_openid || author?.id)) {
+      const senderId = author.member_openid || author.id!;
       return {
         response: ack,
         inbound: {
           eventId,
           scene: "group",
           messageId,
-          sender: { id: senderId },
+          sender: { id: senderId, ...(senderName ? { name: senderName } : {}) },
+          platformEvent: payload.t,
+          privateReplyUserId: author.user_openid ?? senderId,
           conversationId: data.group_openid,
           // Preserve body mentions (e.g. `@张三`); only strip leading mention tokens matching our bot identity.
           text: stripLeadingGroupMention(data.content, data.mentions),
@@ -295,12 +342,58 @@ export class QqAdapter implements ChannelAdapter {
           ...(mentions.length > 0 ? { mentions } : {}),
           ...(replyTo ? { replyTo } : {}),
           raw: buildRawMessagePayload(data),
-          maxReplyMessages: this.maxReplyMessages,
+          maxReplyMessages: creds.extendedReplyGroups?.includes(data.group_openid) ? 50 : this.maxReplyMessages,
+          ...expires(QQ_REPLY_WINDOW_MS),
         },
       };
     }
 
+    const channelDm = payload.t === "DIRECT_MESSAGE_CREATE";
+    const channelTarget = channelDm ? data.guild_id : data.channel_id;
+    if ((channelDm || payload.t === "AT_MESSAGE_CREATE" || payload.t === "MESSAGE_CREATE") && channelTarget && author?.id) {
+      return { response: ack, inbound: {
+        eventId, platformEvent: payload.t, scene: channelDm ? "channelDm" : "channel", messageId,
+        sender: { id: author.id, ...(senderName ? { name: senderName } : {}) },
+        conversationId: channelTarget, text: stripLeadingGroupMention(data.content, markedMentions),
+        attachments, ...(mentions.length ? { mentions } : {}),
+        raw: buildRawMessagePayload(data), maxReplyMessages: this.maxReplyMessages, ...expires(5 * 60_000),
+      } };
+    }
+
     return { response: ack };
+  }
+
+  private handleEvent(creds: QqCredentials, name: string, outerId: string | undefined, data: Record<string, unknown>, ack: Response): AdapterWebhookResult {
+    const id = typeof data.id === "string" && data.id ? data.id : outerId;
+    const stringField = (key: string) => typeof data[key] === "string" ? data[key] as string : undefined;
+    const group = stringField("group_openid");
+    const channel = stringField("channel_id");
+    const actor = stringField("group_member_openid") ?? stringField("member_openid") ?? stringField("user_openid") ?? stringField("openid") ?? stringField("op_member_openid");
+    const scene: Scene = group ? "group" : channel ? "channel" : "c2c";
+    const conversationId = group ?? channel ?? actor;
+    if (!id || !conversationId) return { response: ack };
+    const context = data.data as { type?: number; resolved?: { user_id?: string; button_id?: string; button_data?: string; feature_id?: string } } | undefined;
+    const resolved = context?.resolved;
+    const isInteraction = name === "INTERACTION_CREATE";
+    const platformEventId = scene !== "channel" && QQ_EVENT_REPLIES.has(name) ? outerId : undefined;
+    const buttonId = resolved?.button_id ?? resolved?.feature_id;
+    const interaction = isInteraction ? { id, data: typeof resolved?.button_data === "string" ? resolved.button_data : "",
+      ...(typeof buttonId === "string" && buttonId ? { buttonId } : {}) } : undefined;
+    const interactionType = data.type ?? context?.type;
+    return {
+      response: ack,
+      ...(isInteraction && (interactionType === 11 || interactionType === 12) ? {
+        acknowledge: () => this.qqClient.acknowledgeInteraction(creds, id.replace(/^INTERACTION_CREATE:/, "")),
+      } : {}),
+      inbound: {
+        eventId: `${name}:${id}`, platformEvent: name, type: isInteraction ? "interaction.created" : "conversation.updated",
+        scene, messageId: id, sender: { id: actor ?? resolved?.user_id ?? conversationId, ...(!actor && !resolved?.user_id ? { kind: "chat" as const } : {}) }, conversationId,
+        text: "", attachments: [], raw: buildRawMessagePayload(data as QqMessageData),
+        ...(interaction ? { interaction } : {}),
+        ...(platformEventId ? { platformEventId } : { canReply: false }),
+        maxReplyMessages: scene === "c2c" ? QqAdapter.c2cMaxReplyMessages : this.maxReplyMessages,
+      },
+    };
   }
 
   async sendMessage(
@@ -313,23 +406,70 @@ export class QqAdapter implements ChannelAdapter {
       throw unsupportedMediaGroupError("qq");
     }
     const creds = bot.credentials as QqCredentials;
+    const channel = target.scene === "channel" || target.scene === "channelDm";
+    const replyFields = {
+      ...(target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
+      ...(target.platformEventId ? { eventId: target.platformEventId } : {}),
+      ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
+    };
+    const send = async (options: QqSendMessageOptions): Promise<AdapterSendResult> => {
+      const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, { ...replyFields, ...options });
+      return { ...(res.id ? { messageId: res.id } : {}), ...(res.refIdx ? { referenceId: res.refIdx } : {}) };
+    };
+    if (message.type === "typing") {
+      if (target.scene !== "c2c") throw qqUnsupported("Typing is available in QQ direct chats");
+      return send({ msgType: 6, inputNotify: { input_type: 1, input_second: message.durationSeconds ?? 10 } });
+    }
+    if (message.type === "stream") {
+      if (target.scene !== "c2c" || !target.replyToMessageId || target.msgSeq === undefined) {
+        throw qqUnsupported("Streaming requires a QQ direct-chat message reply");
+      }
+      const result = await this.qqClient.sendStream(creds, target.conversationId, {
+        input_mode: "replace", input_state: message.final ? 10 : 1, index: message.index,
+        content_type: message.format === "plain" ? "text" : "markdown", content_raw: message.text,
+        msg_id: target.replyToMessageId, msg_seq: target.msgSeq,
+        ...(target.streamMessageId ? { stream_msg_id: target.streamMessageId } : {}),
+      });
+      return { messageId: result.id, ...(result.ext_info?.ref_idx ? { referenceId: result.ext_info.ref_idx } : {}) };
+    }
+    if (message.type === "card") {
+      if (channel) throw qqUnsupported("Graphic cards are available in QQ direct and group chats");
+      return send({ msgType: 8, card: { type: "tuwen", content: {
+        title: message.title, description: message.description, url: message.url, pic_url: message.imageUrl,
+      } } });
+    }
     if (message.type === "text") {
       const isMarkdown = message.format === "markdown";
       // `suggest_prompt` is documented for C2C messages only; `is_wakeup` recall is C2C proactive only.
       const suggestPrompt = target.scene === "c2c" && message.suggestPrompts?.length
         ? message.suggestPrompts.map((text) => ({ text }))
         : undefined;
-      const isWakeup = target.scene === "c2c" && !target.replyToMessageId && message.isWakeup === true;
-      const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
+      const isWakeup = target.scene === "c2c" && !target.replyToMessageId && !target.platformEventId && message.isWakeup === true;
+      return send({
         msgType: isMarkdown ? 2 : 0,
-        ...(!isMarkdown ? { content: message.text } : { markdown: { content: message.text } }),
+        ...(!isMarkdown ? { content: message.text } : { markdown: {
+          content: message.text, ...(message.verifyImageResources ? { force_verify_image_resource: true } : {}),
+        } }),
         ...(suggestPrompt ? { suggestPrompt } : {}),
         ...(isWakeup ? { isWakeup: true } : {}),
-        ...(!isWakeup && target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
-        ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
         ...(message.extraBody ? { extraBody: message.extraBody } : {}),
       });
-      return { messageId: res.id };
+    }
+
+    if ("fileId" in message.media || !["image", "video", "voice", "file"].includes(message.mediaType)) {
+      throw qqUnsupported("This media type or source is unavailable on QQ");
+    }
+    if (channel) {
+      if (message.mediaType !== "image") throw qqUnsupported("QQ OpenAPI channel uploads accept images");
+      if ("url" in message.media) return send({ msgType: 0, image: message.media.url, content: message.text, extraBody: message.extraBody });
+      if (!ctx.publicBaseUrl) throw qqUnsupported("A public gateway URL is required for QQ channel image uploads");
+      const photo = ctx.workerId && await ctx.mediaStore.openAttachment(message.media.mediaId, ctx.workerId, (meta) => {
+        if (!meta.contentType.startsWith("image/")) throw new Error("QQ channel media must be an image");
+      });
+      if (!photo) throw new Error("Media not found or expired");
+      await photo.release();
+      const token = ctx.mediaStore.signDownloadToken(message.media.mediaId);
+      return send({ msgType: 0, image: `${ctx.publicBaseUrl}/media/${token}`, content: message.text, extraBody: message.extraBody });
     }
 
     // Only fall back to text when media upload itself failed (nothing was sent to the user).
@@ -344,26 +484,58 @@ export class QqAdapter implements ChannelAdapter {
           "[gateway] QQ media upload failed, sending fallbackText:",
           error instanceof Error ? error.message : error,
         );
-        const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
-          msgType: 0,
-          content: message.fallbackText,
-          ...(target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
-          ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
-        });
-        return { messageId: res.id, fallbackUsed: true };
+        return { ...await send({ msgType: 0, content: message.fallbackText }), fallbackUsed: true };
       }
       throw error;
     }
 
-    const res = await this.qqClient.sendMessage(creds, target.scene, target.conversationId, {
+    return send({
       msgType: 7,
       media: { file_info: fileInfo },
       ...(message.text ? { content: message.text } : {}),
-      ...(target.replyToMessageId ? { msgId: target.replyToMessageId } : {}),
-      ...(target.msgSeq !== undefined ? { msgSeq: target.msgSeq } : {}),
       ...(message.extraBody ? { extraBody: message.extraBody } : {}),
     });
-    return { messageId: res.id };
+  }
+
+  async performAction(bot: BotRecord, action: PlatformAction, ctx: AdapterSendContext): Promise<unknown> {
+    const creds = bot.credentials as QqCredentials;
+    if (action.action === "uploadMarkdownImage") {
+      if (!ctx.workerId) throw new Error("Image uploads require a worker");
+      if (action.destination === "imageHost") {
+        if (!this.imageHost) throw qqUnsupported("The Markdown image host is not configured");
+        return this.imageHost.upload(await loadMarkdownImage(ctx.mediaStore, ctx.workerId, action.mediaId, 50 * 1024 * 1024));
+      }
+      return this.qqClient.uploadMarkdownImage(creds, await loadMarkdownImage(ctx.mediaStore, ctx.workerId, action.mediaId, 10 * 1024 * 1024));
+    }
+    const query = new URLSearchParams();
+    if ("cursor" in action && action.cursor) query.set("cursor", action.cursor);
+    if ("limit" in action && action.limit !== undefined) query.set("limit", String(action.limit));
+    const suffix = query.size ? `?${query}` : "";
+    const group = "targetId" in action ? `/v2/groups/${encodeURIComponent(action.targetId)}` : "";
+    switch (action.action) {
+      case "listMarkdownImages": return this.qqClient.openApi(creds, "GET", `/v2/media-images${suffix}`);
+      case "deleteMarkdownImage": return this.qqClient.openApi(creds, "DELETE", `/v2/media-images/${encodeURIComponent(action.imageId)}/delete`);
+      case "groupMembers": return this.qqClient.openApi(creds, "GET", `${group}/members${suffix}`);
+      case "groupMember": return this.qqClient.openApi(creds, "GET", `${group}/members/${encodeURIComponent(action.memberId)}`);
+      case "groupMuteStatus": return this.qqClient.openApi(creds, "GET", `${group}/restrict_chat_setting`);
+      case "groupJoinRequests": return this.qqClient.openApi(creds, "GET", `${group}/join_request_list${suffix}`);
+      case "setGroupMute": {
+        const duration = action.until ? Date.parse(action.until) - Date.now() : 0;
+        if (action.operation !== "del" && (duration <= 0 || duration > 30 * 86_400_000)) throw new Error("Mute expiry must be within the next 30 days");
+        return this.qqClient.openApi(creds, "POST", `${group}/restrict_chat_setting`, { members: [{
+          member_openid: action.memberId, op: action.operation, mute_expire_at: action.until ?? "",
+        }] }, true);
+      }
+      case "decideGroupJoinRequest": return this.qqClient.openApi(creds, "POST", `${group}/approval_join_request/${encodeURIComponent(action.memberId)}`, {
+        op: action.decision, join_request_id: action.requestId, ...(action.reason ? { reject_reason: action.reason } : {}),
+      }, true);
+      case "openChannelDm": return this.qqClient.openApi(creds, "POST", "/users/@me/dms", { source_guild_id: action.targetId, recipient_id: action.userId });
+      case "deleteMessages": {
+        if (action.messageIds.length !== 1) throw qqUnsupported("QQ supports single-message recall");
+        return this.qqClient.openApi(creds, "DELETE", `${qqMessagePath(action.scene, action.targetId)}/${encodeURIComponent(action.messageIds[0]!)}`);
+      }
+      default: throw qqUnsupported("This action requires a Telegram bot");
+    }
   }
 
   private async uploadMedia(
@@ -372,6 +544,7 @@ export class QqAdapter implements ChannelAdapter {
     message: OutboundMediaMessage,
     ctx: AdapterSendContext,
   ): Promise<string> {
+    if ("fileId" in message.media) throw qqUnsupported("Telegram file IDs cannot be sent on QQ");
     const baseFileType: 1 | 2 | 3 | 4 =
       message.mediaType === "image" ? 1 : message.mediaType === "video" ? 2 : message.mediaType === "voice" ? 3 : 4;
     const softLimit = QQ_SOFT_LIMIT_BYTES[baseFileType];

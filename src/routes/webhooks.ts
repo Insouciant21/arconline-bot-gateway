@@ -3,25 +3,39 @@ import type { AdapterRegistry } from "../adapters/registry.js";
 import type { RequestMonitor } from "../core/request-monitor.js";
 import type { GatewayRouter } from "../core/router.js";
 import type { GatewayRepository } from "../db/repositories.js";
+import type { BotRecord } from "../db/repositories.js";
+import type { AdapterWebhookResult } from "../adapters/types.js";
 
 interface WebhookRoutesDeps {
   repo: GatewayRepository;
   adapters: AdapterRegistry;
-  router: GatewayRouter;
+  acceptEvent: (bot: BotRecord, result: AdapterWebhookResult) => void;
   requestMonitor: RequestMonitor;
-  scheduleBackground?: (task: Promise<void>) => void;
   trackWebhookTask?: (task: Promise<unknown>) => void;
   isShuttingDown?: () => boolean;
   nowSeconds?: () => number;
 }
 
+export function acceptPlatformEvent(deps: { repo: GatewayRepository; router: GatewayRouter; requestMonitor: RequestMonitor; schedule: (task: Promise<void>) => void },
+  bot: BotRecord, result: AdapterWebhookResult) {
+  const inbound = result.inbound;
+  if (!inbound) return;
+  const { scene, attachments } = inbound;
+  if (!deps.repo.recordWebhookEvent(bot.id, inbound.eventId)) {
+    deps.requestMonitor.tag({ scene, code: "WEBHOOK_DUPLICATE", outcome: "skipped" });
+    return;
+  }
+  deps.requestMonitor.tag({ scene, attachmentCount: attachments.length, code: "WEBHOOK_ACCEPTED" });
+  if (result.acknowledge) {
+    const acknowledge = result.acknowledge;
+    deps.schedule(deps.requestMonitor.observe({ kind: "platform", operation: "acknowledgeInteraction", botId: bot.id, scene,
+      platform: bot.platform }, async () => { await acknowledge(); }).catch(() => {}));
+  }
+  deps.schedule(deps.router.handleInboundMessage(bot, inbound));
+}
+
 export function createWebhookRoutes(deps: WebhookRoutesDeps) {
   const routes = new Hono();
-  const schedule = deps.scheduleBackground ?? ((task) => {
-    queueMicrotask(() => {
-      void task.catch((err) => console.error("[gateway] background inbound handling failed:", err));
-    });
-  });
   const nowSeconds = deps.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
 
   routes.post("/webhooks/:platform/:botId", async (c) => {
@@ -66,13 +80,7 @@ export function createWebhookRoutes(deps: WebhookRoutesDeps) {
       }
 
       if (result.inbound) {
-        const { scene, attachments } = result.inbound;
-        if (deps.repo.recordWebhookEvent(bot.id, result.inbound.eventId)) {
-          deps.requestMonitor.tag({ scene, attachmentCount: attachments.length, code: "WEBHOOK_ACCEPTED" });
-          schedule(deps.router.handleInboundMessage(bot, result.inbound));
-        } else {
-          deps.requestMonitor.tag({ scene, code: "WEBHOOK_DUPLICATE", outcome: "skipped" });
-        }
+        deps.acceptEvent(bot, result);
       } else if (result.response.status === 401) {
         deps.requestMonitor.tag({ code: "WEBHOOK_AUTH_FAILED" });
       } else if (result.response.status === 400) {

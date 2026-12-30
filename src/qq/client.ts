@@ -85,18 +85,22 @@ function parsePositiveInt(value: unknown, fallback: number): number {
 
 const QQ_RESERVED_BODY_KEYS = new Set([
   "msg_type", "content", "markdown", "media", "msg_id", "msg_seq", "event_id", "is_wakeup", "srv_send_msg", "suggest_prompt",
-  "url", "file_data", "file_info", "file_type",
+  "url", "file_data", "file_info", "file_type", "card", "input_notify", "image",
 ]);
 
 export interface QqSendMessageOptions {
-  msgType: 0 | 2 | 7;
+  msgType: 0 | 2 | 6 | 7 | 8;
   content?: string;
-  markdown?: { content: string };
+  markdown?: { content: string; force_verify_image_resource?: boolean };
   suggestPrompt?: Array<{ text: string }>;
   isWakeup?: boolean;
   media?: { file_info: string };
   msgId?: string;
+  eventId?: string;
   msgSeq?: number;
+  card?: { type: "tuwen"; content: { title: string; description: string; url: string; pic_url: string } };
+  inputNotify?: { input_type: 1; input_second: number };
+  image?: string;
   extraBody?: Record<string, unknown>;
 }
 
@@ -107,6 +111,14 @@ interface QqErrorBody {
   msg?: string;
   trace_id?: string;
   id?: string;
+  ext_info?: { ref_idx?: string };
+}
+
+export function qqMessagePath(scene: Scene, targetId: string): string {
+  const target = encodeURIComponent(targetId);
+  if (scene === "channel") return `/channels/${target}/messages`;
+  if (scene === "channelDm") return `/dms/${target}/messages`;
+  return `/v2/${scene === "group" ? "groups" : "users"}/${target}/messages`;
 }
 
 function extractErrCode(payload: QqErrorBody | null): number | undefined {
@@ -171,28 +183,31 @@ export class QqApiClient {
     scene: Scene,
     targetId: string,
     options: QqSendMessageOptions,
-  ): Promise<{ id: string }> {
-    const path = scene === "group"
-      ? `/v2/groups/${encodeURIComponent(targetId)}/messages`
-      : `/v2/users/${encodeURIComponent(targetId)}/messages`;
+  ): Promise<{ id: string; refIdx?: string }> {
+    const path = qqMessagePath(scene, targetId);
     // Official contract: when `markdown` is provided, `content` must be omitted (never send both).
     // `is_wakeup` (interaction recall) is an active message mutually exclusive with `msg_id` / `event_id` / `msg_seq`.
     const extra = pickAllowedExtra(options.extraBody, QQ_RESERVED_BODY_KEYS);
+    const channel = scene === "channel" || scene === "channelDm";
     const payload = await this.request<QqErrorBody>(creds, path, {
       ...extra,
-      msg_type: options.msgType,
+      ...(!channel ? { msg_type: options.msgType } : {}),
       ...(options.msgType === 2 && options.markdown
         ? { markdown: options.markdown }
         : options.content !== undefined
           ? { content: options.content }
           : {}),
       ...(options.media ? { media: options.media } : {}),
+      ...(options.card ? { card: options.card } : {}),
+      ...(options.inputNotify ? { input_notify: options.inputNotify } : {}),
+      ...(options.image ? { image: options.image } : {}),
       ...(options.suggestPrompt && options.suggestPrompt.length > 0 ? { suggest_prompt: options.suggestPrompt } : {}),
       ...(options.isWakeup ? { is_wakeup: true } : {}),
       ...(!options.isWakeup && options.msgId ? { msg_id: options.msgId } : {}),
-      ...(!options.isWakeup && options.msgSeq !== undefined ? { msg_seq: options.msgSeq } : {}),
-    });
-    if (!payload.id) {
+      ...(!options.isWakeup && !options.msgId && options.eventId ? { event_id: options.eventId } : {}),
+      ...(!channel && !options.isWakeup && options.msgSeq !== undefined ? { msg_seq: options.msgSeq } : {}),
+    }, { allowEmpty: options.msgType === 6 });
+    if (!payload.id && options.msgType !== 6) {
       // Never report `{ ok: true }` for a message that has no platform message ID.
       throw new PlatformApiError({
         platform: "qq",
@@ -203,7 +218,55 @@ export class QqApiClient {
         ...(payload.trace_id ? { traceId: payload.trace_id } : {}),
       });
     }
-    return { id: payload.id };
+    return { id: payload.id ?? "", ...(payload.ext_info?.ref_idx ? { refIdx: payload.ext_info.ref_idx } : {}) };
+  }
+
+  acknowledgeInteraction(creds: QqCredentials, id: string) {
+    return this.openApi(creds, "PUT", `/interactions/${encodeURIComponent(id)}`, { code: 0 });
+  }
+
+  async sendStream(creds: QqCredentials, targetId: string, body: {
+    input_mode: "replace";
+    input_state: 1 | 10;
+    index: number;
+    content_type: "text" | "markdown";
+    content_raw: string;
+    msg_id: string;
+    msg_seq: number;
+    stream_msg_id?: string;
+  }) {
+    const result = await this.request<QqErrorBody>(creds, `/v2/users/${encodeURIComponent(targetId)}/stream_messages`, body, { retryServer: false });
+    if (typeof result.id !== "string" || !result.id || (body.stream_msg_id && body.stream_msg_id !== result.id)) {
+      throw new PlatformApiError({ platform: "qq", message: "QQ did not confirm the stream message ID", retryable: false, deliveryState: "unknown" });
+    }
+    return result as QqErrorBody & { id: string };
+  }
+
+  openApi<T = unknown>(creds: QqCredentials, method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown, allowEmpty = method === "DELETE" || method === "PUT") {
+    return this.request<T>(creds, path, body, { method, allowEmpty, allowArray: method === "GET", retryServer: method === "GET" });
+  }
+
+  async uploadMarkdownImage(creds: QqCredentials, image: { bytes: Buffer<ArrayBuffer>; fileName: string; contentType: string }) {
+    const md5 = createHash("md5").update(image.bytes).digest("hex");
+    const task = await this.openApi<{ upload_id?: string; presigned_url?: string }>(creds, "POST", "/v2/media-images/prepare", {
+      file_name: image.fileName, file_size: image.bytes.byteLength, content_type: image.contentType,
+      md5, sha1: createHash("sha1").update(image.bytes).digest("hex"),
+    });
+    const url = typeof task.presigned_url === "string" ? URL.parse(task.presigned_url) : null;
+    if (!task.upload_id || !url || url.protocol !== "https:" || url.username || url.password || url.port || !url.hostname.endsWith(".myqcloud.com")) {
+      throw new Error("QQ returned an invalid image upload session");
+    }
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url.href, { method: "PUT", headers: { "content-type": image.contentType },
+        body: image.bytes, redirect: "error", signal: AbortSignal.timeout(COS_PUT_TIMEOUT_MS) });
+    } catch {
+      throw new Error("QQ image upload failed");
+    }
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`QQ image upload failed (HTTP ${response.status})`);
+    if (response.headers.get("etag")?.replace(/^"|"$/g, "").toLowerCase() !== md5) throw new Error("QQ image upload returned an invalid ETag");
+    return this.openApi(creds, "POST", "/v2/media-images/complete", { upload_id: task.upload_id, md5 });
   }
 
   /**
@@ -603,11 +666,11 @@ export class QqApiClient {
     });
   }
 
-  private async request<T extends QqErrorBody>(
+  private async request<T>(
     creds: QqCredentials,
     path: string,
     body: unknown,
-    opts: { isUpload?: boolean; timeoutMs?: number } = {},
+    opts: { isUpload?: boolean; timeoutMs?: number; method?: string; allowEmpty?: boolean; allowArray?: boolean; retryServer?: boolean } = {},
     attempt: { authRetried?: boolean; serverRetries?: number } = {},
   ): Promise<T> {
     // File uploads use srv_send_msg=false: even on timeout/5xx no message was dispatched to the user,
@@ -622,12 +685,12 @@ export class QqApiClient {
     let response: Response;
     try {
       response = await this.fetchImpl(`${QQ_API_BASE}${path}`, {
-        method: "POST",
+        method: opts.method ?? "POST",
         headers: {
           authorization: `QQBot ${token}`,
           "content-type": "application/json; charset=utf-8",
         },
-        body: JSON.stringify(body),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
@@ -644,13 +707,15 @@ export class QqApiClient {
     }
 
     let payload: QqErrorBody | null = null;
+    let data: unknown;
     let rawText = "";
     let bodyReadFailed = false;
     try {
       rawText = await response.text();
-      const parsed: unknown = rawText ? JSON.parse(rawText) : null;
+      const parsed: unknown = rawText ? JSON.parse(rawText) : opts.allowEmpty ? {} : null;
       payload = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as QqErrorBody : null;
-      if (!payload) bodyReadFailed = true;
+      data = payload ?? (opts.allowArray && Array.isArray(parsed) ? parsed : null);
+      if (!data) bodyReadFailed = true;
     } catch {
       payload = null;
       bodyReadFailed = true;
@@ -678,7 +743,7 @@ export class QqApiClient {
 
     // 2. Official retryable server errors (50000000~59999999) or HTTP 5xx with explicit server code:
     //    bounded exponential backoff with jitter, reusing the exact body (including msg_id + msg_seq).
-    if (isServerRetryableErr(errCode)) {
+    if (isServerRetryableErr(errCode) && opts.retryServer !== false) {
       const done = attempt.serverRetries ?? 0;
       if (done < MAX_SERVER_ERROR_RETRIES) {
         const backoffMs = 400 * (2 ** done) + Math.floor(Math.random() * 200);
@@ -747,6 +812,13 @@ export class QqApiClient {
       });
     }
 
+    if (isServerRetryableErr(errCode)) {
+      throw new PlatformApiError({
+        platform: "qq", message: `QQ server error (err_code=${errCode})`, platformCode: errCode,
+        retryable: false, deliveryState: "unknown", ...(traceId ? { traceId } : {}),
+      });
+    }
+
     // 6. Explicit non-2xx HTTP rejection or non-zero err_code on 200: platform refused the request.
     if (!response.ok || (errCode !== undefined && errCode !== 0)) {
       const codeNum = errCode !== undefined ? errCode : undefined;
@@ -762,6 +834,6 @@ export class QqApiClient {
       });
     }
 
-    return payload as T;
+    return data as T;
   }
 }

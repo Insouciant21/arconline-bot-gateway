@@ -1,14 +1,14 @@
 import { M3eSnackbar } from "@m3e/web/snackbar";
 
 export type Platform = "qq" | "telegram";
-export type Scene = "c2c" | "group";
+export type Scene = "c2c" | "group" | "channel" | "channelDm";
 export type InboundMode = "commands" | "default" | "exclusive" | "disabled";
 
 export interface BotItem {
   id: string;
   platform: Platform;
   label: string | null;
-  meta: { appId?: string; botUsername?: string };
+  meta: { appId?: string; botUsername?: string; extendedReplyGroups?: string[]; useWebSocket?: boolean; webSocketIntents?: number };
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -27,6 +27,7 @@ export interface WorkerManifest {
   description?: string;
   namespace?: string;
   commands: WorkerCommandSpec[];
+  events?: string[];
 }
 
 export interface WorkerItem {
@@ -49,6 +50,7 @@ export interface GrantItem {
   exposeAliases: boolean;
   allowedScenes: Scene[];
   allowProactive: boolean;
+  allowManage: boolean;
   proactiveScenes: Scene[];
   priority: number;
   createdAt: string;
@@ -118,7 +120,13 @@ export const MODE_ICONS: Record<InboundMode, string> = {
 export const SCENE_LABELS: Record<Scene, string> = {
   c2c: "私聊",
   group: "群聊",
+  channel: "频道",
+  channelDm: "频道私信",
 };
+
+export function scenesForPlatform(platform: Platform): Scene[] {
+  return platform === "qq" ? ["c2c", "group", "channel", "channelDm"] : ["c2c", "group", "channel"];
+}
 
 export const PLATFORM_LABELS: Record<Platform, string> = {
   qq: "QQ Official",

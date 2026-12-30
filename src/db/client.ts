@@ -43,6 +43,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
       expose_aliases INTEGER NOT NULL DEFAULT 1,
       allowed_scenes_json TEXT NOT NULL DEFAULT '["c2c"]',
       allow_proactive INTEGER NOT NULL DEFAULT 0,
+      allow_manage INTEGER NOT NULL DEFAULT 0,
       proactive_scenes_json TEXT NOT NULL DEFAULT '["c2c"]',
       priority INTEGER NOT NULL DEFAULT 100,
       created_at TEXT NOT NULL,
@@ -54,6 +55,19 @@ export function openDatabase(dbPath: string): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS grants_bot_idx ON grants(bot_id, priority, worker_id);
     CREATE INDEX IF NOT EXISTS grants_worker_idx ON grants(worker_id);
+
+    CREATE TABLE IF NOT EXISTS callback_routes (
+      token TEXT PRIMARY KEY,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      worker_id TEXT NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+      scene TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      thread_id INTEGER,
+      message_id TEXT,
+      data TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS callback_routes_expires_idx ON callback_routes(expires_at);
 
     CREATE TABLE IF NOT EXISTS webhook_events (
       bot_id TEXT NOT NULL,
@@ -80,6 +94,7 @@ export function openDatabase(dbPath: string): DatabaseSync {
       sent_count INTEGER NOT NULL DEFAULT 0,
       max_messages INTEGER NOT NULL,
       has_delivered INTEGER NOT NULL DEFAULT 0,
+      stream_json TEXT,
       expires_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -94,9 +109,19 @@ export function openDatabase(dbPath: string): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS admin_sessions_expires_idx ON admin_sessions(expires_at);
   `);
+  const grantCols = db.prepare("PRAGMA table_info(grants)").all() as Array<{ name: string }>;
+  if (!grantCols.some((col) => col.name === "allow_manage")) {
+    db.exec("ALTER TABLE grants ADD COLUMN allow_manage INTEGER NOT NULL DEFAULT 0");
+  }
+  const callbackCols = db.prepare("PRAGMA table_info(callback_routes)").all() as Array<{ name: string }>;
+  if (!callbackCols.some((col) => col.name === "thread_id")) db.exec("ALTER TABLE callback_routes ADD COLUMN thread_id INTEGER");
+  if (!callbackCols.some((col) => col.name === "message_id")) db.exec("ALTER TABLE callback_routes ADD COLUMN message_id TEXT");
   const replySessionCols = db.prepare("PRAGMA table_info(reply_sessions)").all() as Array<{ name: string }>;
   if (!replySessionCols.some((col) => col.name === "has_delivered")) {
     db.exec("ALTER TABLE reply_sessions ADD COLUMN has_delivered INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!replySessionCols.some((col) => col.name === "stream_json")) {
+    db.exec("ALTER TABLE reply_sessions ADD COLUMN stream_json TEXT");
   }
   return db;
 }

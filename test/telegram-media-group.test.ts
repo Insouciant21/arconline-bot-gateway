@@ -9,6 +9,22 @@ import { validateWorkerEventResponse } from "../src/protocol/types.js";
 const photos = Array.from({ length: 10 }, (_, i) => ({ url: `https://images.example.com/photo-${i}.png` }));
 const album = { type: "mediaGroup", media: photos.slice(0, 2), text: "两张图" };
 
+it("accepts mixed photos and videos, and albums of either files or audio", async () => {
+  const gateway = setup();
+  try {
+    for (const [media, expected] of [
+      [[{ fileId: "PHOTO", text: "Cover" }, { fileId: "VIDEO", mediaType: "video" }], ["photo", "video"]],
+      [[{ fileId: "DOC1", mediaType: "file" }, { fileId: "DOC2", mediaType: "file" }], ["document", "document"]],
+      [[{ fileId: "AUDIO1", mediaType: "audio" }, { fileId: "AUDIO2", mediaType: "audio" }], ["audio", "audio"]],
+    ]) {
+      const response = await gateway.push({ type: "mediaGroup", media });
+      expect(response.status).toBe(200);
+      expect(JSON.parse(String(gateway.calls.at(-1)?.body)).media.map((item: { type: string }) => item.type)).toEqual(expected);
+    }
+    expect((await gateway.push({ type: "mediaGroup", media: [{ fileId: "PHOTO" }, { fileId: "DOC", mediaType: "file" }] })).status).toBe(400);
+  } finally { gateway.close(); }
+});
+
 function setup(fetchAlbum?: (init?: RequestInit) => Response | Promise<Response>, mediaDir?: string) {
   const calls: Array<{ method: string; body: RequestInit["body"] }> = [];
   const gateway = createGatewayApp({

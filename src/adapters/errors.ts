@@ -94,10 +94,9 @@ export class PlatformApiError extends Error {
 }
 
 export function unsupportedMediaGroupError(platform: Platform): PlatformApiError {
-  return new PlatformApiError({
-    platform,
-    message: "Photo albums require a Telegram bot",
-    retryable: false,
-    deliveryState: "rejected",
-  });
+  return unsupportedCapability(platform, "Photo albums require a Telegram bot");
+}
+
+export function unsupportedCapability(platform: Platform, message: string): PlatformApiError {
+  return new PlatformApiError({ platform, message, retryable: false, deliveryState: "rejected" });
 }

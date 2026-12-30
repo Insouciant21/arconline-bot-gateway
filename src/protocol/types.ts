@@ -1,14 +1,23 @@
 export type Platform = "qq" | "telegram";
-export type Scene = "c2c" | "group";
+export type Scene = "c2c" | "group" | "channel" | "channelDm";
 export type InboundMode = "commands" | "default" | "exclusive" | "disabled";
 
 export const VALID_PLATFORMS = new Set<Platform>(["qq", "telegram"]);
-export const VALID_SCENES = new Set<Scene>(["c2c", "group"]);
+export const VALID_SCENES = new Set<Scene>(["c2c", "group", "channel", "channelDm"]);
+export function supportsScene(platform: Platform, scene: Scene): boolean {
+  return platform === "qq" || scene !== "channelDm";
+}
 export const VALID_INBOUND_MODES = new Set<InboundMode>(["commands", "default", "exclusive", "disabled"]);
+
+export const SUBSCRIBABLE_EVENTS = ["message.edited", "interaction.created", "conversation.updated"] as const;
+export type InboundEventType = "message.created" | typeof SUBSCRIBABLE_EVENTS[number];
 
 export interface QqCredentials {
   appId: string;
   clientSecret: string;
+  extendedReplyGroups?: string[];
+  useWebSocket?: boolean;
+  webSocketIntents?: number;
 }
 
 export interface TelegramCredentials {
@@ -34,6 +43,7 @@ export interface WorkerManifest {
   description?: string;
   namespace?: string;
   commands: WorkerCommandSpec[];
+  events?: Array<typeof SUBSCRIBABLE_EVENTS[number]>;
   /**
    * Deep-link prefixes for Telegram `/start <payload>` (allowed chars: A-Za-z0-9_-).
    * `/start <prefix>_<token>` (or `<prefix>-<token>`) routes to the matching Worker
@@ -48,7 +58,7 @@ export interface OutboundTextMessage {
   /**
    * Extra platform-native fields merged into the underlying send-message request body (pass-through).
    * Telegram: e.g. `parse_mode`, `entities`, `reply_markup`, `link_preview_options`, `disable_notification`.
-   * QQ: e.g. `keyboard`, `message_reference`, `input_notify`.
+   * QQ: e.g. `keyboard`, `message_reference`.
    * Gateway-owned routing/quota/content keys (`chat_id`, `msg_type`, `msg_id`, `msg_seq`, `event_id`,
    * `is_wakeup`, `content`, `markdown`, `media`, `suggest_prompt`, `text`, `caption`, `message_thread_id`,
    * `reply_parameters`) can never be overridden via `extraBody`.
@@ -57,6 +67,7 @@ export interface OutboundTextMessage {
   /** `"markdown"` requests native Markdown rendering where supported (QQ `msg_type=2`).
    *  Adapters on platforms without compatible native Markdown send `text` as plain text. */
   format?: "plain" | "markdown";
+  verifyImageResources?: boolean;
   /** QQ C2C native quick-reply suggestions (`suggest_prompt`): 1-3 non-empty items, <=20 code points each.
    *  Ignored by adapters/scenes that do not support suggestions. */
   suggestPrompts?: string[];
@@ -65,8 +76,8 @@ export interface OutboundTextMessage {
   isWakeup?: boolean;
 }
 
-export type OutboundMediaType = "image" | "video" | "voice" | "file";
-export type OutboundMediaSource = { mediaId: string } | { url: string };
+export type OutboundMediaType = "image" | "video" | "voice" | "file" | "audio" | "animation" | "sticker" | "videoNote";
+export type OutboundMediaSource = { mediaId: string } | { url: string } | { fileId: string };
 export const TELEGRAM_CAPTION_LIMIT = 1024;
 
 export interface OutboundMediaMessage {
@@ -89,16 +100,37 @@ export interface OutboundMediaMessage {
 
 export interface OutboundMediaGroupMessage {
   type: "mediaGroup";
-  /** Telegram photo album, in display order. */
-  media: OutboundMediaSource[];
+  media: Array<OutboundMediaSource & { mediaType?: "image" | "video" | "audio" | "file"; text?: string }>;
   text?: string;
   extraBody?: Record<string, unknown>;
 }
 
-export type OutboundMessage = OutboundTextMessage | OutboundMediaMessage | OutboundMediaGroupMessage;
+export interface OutboundCardMessage {
+  type: "card";
+  title: string;
+  description: string;
+  url: string;
+  imageUrl: string;
+}
+
+export interface OutboundTypingMessage {
+  type: "typing";
+  durationSeconds?: number;
+}
+
+export interface OutboundStreamMessage {
+  type: "stream";
+  index: number;
+  text: string;
+  format?: "plain" | "markdown";
+  final?: true;
+}
+
+export type OutboundMessage = OutboundTextMessage | OutboundMediaMessage | OutboundMediaGroupMessage | OutboundCardMessage | OutboundTypingMessage | OutboundStreamMessage;
 
 export function replyMessageCount(message: OutboundMessage): number {
-  return message.type === "mediaGroup" ? message.media.length : 1;
+  if (message.type === "mediaGroup") return message.media.length;
+  return message.type === "stream" && message.index > 0 ? 0 : 1;
 }
 
 export interface PendingNoticeSpec {
@@ -108,7 +140,7 @@ export interface PendingNoticeSpec {
 
 export type WorkerEventResponse =
   | { action: "ignore" }
-  | { action: "reply"; messages: OutboundMessage[] }
+  | { action: "reply"; messages: OutboundMessage[]; delivery?: "private" }
   | { action: "defer"; pendingNotice?: PendingNoticeSpec };
 
 export interface CanonicalEventEnvelope {
@@ -120,7 +152,7 @@ export interface CanonicalEventEnvelope {
     platform: Platform;
   };
   event: {
-    type: "message.created";
+    type: InboundEventType;
     scene: Scene;
     messageId: string;
     sender: {
@@ -144,6 +176,7 @@ export interface CanonicalEventEnvelope {
     attachments: Array<{
       type: string;
       url?: string;
+      fileId?: string;
       mimeType?: string;
       fileName?: string;
       size?: number;
@@ -162,12 +195,15 @@ export interface CanonicalEventEnvelope {
     /** Verbatim platform message payload (`d` for QQ, `message` for Telegram) for lossless pass-through.
      *  QQ `message_scene.ext` is filtered to remove `auth_token=...` entries. */
     raw?: Record<string, unknown>;
+    platformEvent?: string;
+    interaction?: { id: string; data: string; buttonId?: string };
   };
   reply: {
     endpoint: string;
     token: string;
     expiresAt: string;
     maxMessages: number;
+    canReply?: false;
   };
 }
 
@@ -181,6 +217,10 @@ export interface ReplyTokenPayload {
   conversationId: string;
   senderId: string;
   replyToMessageId: string;
+  platformEventId?: string;
+  privateReplyUserId?: string;
+  fileIds?: string[];
+  canReply?: false;
   exp: number;
   maxMessages: number;
   traceId?: string;
@@ -260,7 +300,7 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
 
     let scenes: Scene[] | undefined;
     if (rec.scenes !== undefined) {
-      // Explicit `scenes` must be a non-empty subset of c2c/group; never silently widen
+      // Explicit `scenes` must contain supported scenes; never silently widen
       // an empty or misspelled list (e.g. ["private"]) to "all scenes".
       if (!Array.isArray(rec.scenes) || rec.scenes.length === 0) return null;
       scenes = parseScenes(rec.scenes, []);
@@ -281,6 +321,7 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
 
   const namespace = typeof obj.namespace === "string" ? normalizeCommandToken(obj.namespace) ?? undefined : undefined;
   const startPrefixes = validateStartPrefixes(obj.startPrefixes);
+  const events = SUBSCRIBABLE_EVENTS.filter((event) => Array.isArray(obj.events) && obj.events.includes(event));
   return {
     ...(typeof obj.name === "string" && obj.name.trim() ? { name: obj.name.trim().slice(0, 64) } : {}),
     ...(typeof obj.description === "string" && obj.description.trim()
@@ -288,6 +329,7 @@ export function validateManifest(raw: unknown): WorkerManifest | null {
       : {}),
     ...(namespace ? { namespace } : {}),
     commands,
+    ...(events.length ? { events } : {}),
     ...(startPrefixes && startPrefixes.length > 0 ? { startPrefixes } : {}),
   };
 }
@@ -318,10 +360,12 @@ function validateMediaSource(raw: unknown): OutboundMediaSource | null {
   if (typeof mediaId === "string" && /^[a-zA-Z0-9_-]{8,128}$/.test(mediaId.trim())) {
     return { mediaId: mediaId.trim() };
   }
+  const fileId = (raw as Record<string, unknown>).fileId;
+  if (typeof fileId === "string" && /^[A-Za-z0-9_=-]{1,1024}$/.test(fileId)) return { fileId };
   if (typeof url !== "string") return null;
   try {
     const parsed = new URL(url.trim());
-    return parsed.protocol === "https:" ? { url: parsed.toString() } : null;
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password ? { url: parsed.toString() } : null;
   } catch {
     return null;
   }
@@ -330,10 +374,34 @@ function validateMediaSource(raw: unknown): OutboundMediaSource | null {
 export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
+  if (obj.type === "typing") {
+    const seconds = obj.durationSeconds;
+    if (seconds === undefined) return { type: "typing" };
+    return typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds >= 1 && seconds <= 60
+      ? { type: "typing", durationSeconds: seconds } : null;
+  }
+  if (obj.type === "stream") {
+    const { index, text, format, final } = obj;
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index > 10_000 ||
+      typeof text !== "string" || !text.trim() || Buffer.byteLength(text) > 64 * 1024 ||
+      (format !== undefined && format !== "plain" && format !== "markdown") ||
+      (final !== undefined && typeof final !== "boolean")) return null;
+    return { type: "stream", index, text, ...(format ? { format } : {}), ...(final ? { final: true } : {}) };
+  }
+  if (obj.type === "card") {
+    const { title, description, url, imageUrl } = obj;
+    const validUrl = (value: unknown): value is string => typeof value === "string" && value.length <= 1024 &&
+      URL.parse(value)?.protocol === "https:" && !URL.parse(value)?.username && !URL.parse(value)?.password;
+    if (typeof title !== "string" || !title.trim() || Array.from(title).length > 50 ||
+      typeof description !== "string" || !description.trim() || Array.from(description).length > 200 ||
+      !validUrl(url) || !validUrl(imageUrl)) return null;
+    return { type: "card", title, description, url, imageUrl };
+  }
   if (obj.type === "text") {
     if (typeof obj.text !== "string" || !obj.text.trim()) return null;
     if (obj.format !== undefined && obj.format !== "plain" && obj.format !== "markdown") return null;
     if (obj.isWakeup !== undefined && typeof obj.isWakeup !== "boolean") return null;
+    if (obj.verifyImageResources !== undefined && (typeof obj.verifyImageResources !== "boolean" || obj.format !== "markdown")) return null;
     let suggestPrompts: string[] | undefined;
     if (obj.suggestPrompts !== undefined) {
       if (!Array.isArray(obj.suggestPrompts) || obj.suggestPrompts.length === 0 || obj.suggestPrompts.length > 3) return null;
@@ -353,13 +421,15 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
       text: obj.text,
       ...(extraBody && Object.keys(extraBody).length > 0 ? { extraBody } : {}),
       ...(obj.format === "markdown" ? { format: "markdown" as const } : {}),
+      ...(obj.verifyImageResources === true ? { verifyImageResources: true } : {}),
       ...(obj.isWakeup === true ? { isWakeup: true } : {}),
       ...(suggestPrompts ? { suggestPrompts } : {}),
     };
   }
   if (obj.type === "media") {
     const mediaType =
-      obj.mediaType === "image" || obj.mediaType === "video" || obj.mediaType === "voice" || obj.mediaType === "file"
+      obj.mediaType === "image" || obj.mediaType === "video" || obj.mediaType === "voice" || obj.mediaType === "file" ||
+      obj.mediaType === "audio" || obj.mediaType === "animation" || obj.mediaType === "sticker" || obj.mediaType === "videoNote"
         ? obj.mediaType
         : null;
     if (!mediaType) return null;
@@ -379,12 +449,16 @@ export function validateOutboundMessage(raw: unknown): OutboundMessage | null {
   }
   if (obj.type === "mediaGroup") {
     if (!Array.isArray(obj.media) || obj.media.length < 2 || obj.media.length > 10) return null;
-    const media: OutboundMediaSource[] = [];
-    for (const source of obj.media) {
-      const photo = validateMediaSource(source);
-      if (!photo) return null;
-      media.push(photo);
+    const media: OutboundMediaGroupMessage["media"] = [];
+    for (const item of obj.media) {
+      const source = validateMediaSource(item);
+      if (!source) return null;
+      const { mediaType, text } = item as Record<string, unknown>;
+      if (mediaType !== undefined && mediaType !== "image" && mediaType !== "video" && mediaType !== "audio" && mediaType !== "file") return null;
+      if (text !== undefined && (typeof text !== "string" || text.length > 2 * TELEGRAM_CAPTION_LIMIT || Array.from(text).length > TELEGRAM_CAPTION_LIMIT)) return null;
+      media.push({ ...source, ...(mediaType ? { mediaType } : {}), ...(text ? { text } : {}) });
     }
+    if (["audio", "file"].some((type) => media.some((item) => item.mediaType === type) && !media.every((item) => item.mediaType === type))) return null;
     const text = obj.text;
     if (text !== undefined && (typeof text !== "string" || text.length > 2 * TELEGRAM_CAPTION_LIMIT ||
       Array.from(text).length > TELEGRAM_CAPTION_LIMIT)) return null;
@@ -411,17 +485,18 @@ export function validateWorkerEventResponse(
   if (obj.action === "ignore") return { action: "ignore" };
   const cap = Math.max(1, maxMessages);
   if (obj.action === "reply") {
+    if (obj.delivery !== undefined && obj.delivery !== "private") return null;
     if (!Array.isArray(obj.messages) || obj.messages.length === 0 || obj.messages.length > cap) return null;
     const messages: OutboundMessage[] = [];
     let count = 0;
     for (const item of obj.messages) {
       const msg = validateOutboundMessage(item);
-      if (!msg) return null;
+      if (!msg || msg.type === "stream") return null;
       count += replyMessageCount(msg);
       if (count > cap) return null;
       messages.push(msg);
     }
-    return { action: "reply", messages };
+    return { action: "reply", messages, ...(obj.delivery === "private" ? { delivery: "private" } : {}) };
   }
   if (obj.action === "defer") {
     if (obj.pendingNotice === undefined || obj.pendingNotice === null) {
@@ -432,7 +507,7 @@ export function validateWorkerEventResponse(
     const delayMsRaw = Number(noticeObj.delayMs);
     const delayMs = Number.isFinite(delayMsRaw) ? Math.min(Math.max(Math.round(delayMsRaw), 250), 30_000) : 2500;
     const message = validateOutboundMessage(noticeObj.message);
-    if (!message || replyMessageCount(message) > cap) return null;
+    if (!message || message.type === "stream" || replyMessageCount(message) > cap) return null;
     return { action: "defer", pendingNotice: { delayMs, message } };
   }
   return null;

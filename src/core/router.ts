@@ -6,6 +6,7 @@ import type { MediaStore } from "../media/store.js";
 import type { ReplyTokenSigner } from "../protocol/signing.js";
 import {
   normalizeCommandToken,
+  VALID_SCENES,
   type CanonicalEventEnvelope,
   type Platform,
   type ReplyTokenPayload,
@@ -18,7 +19,7 @@ import type { RequestMonitor, RequestRecord } from "./request-monitor.js";
 import type { WorkerClient } from "./worker-client.js";
 
 const REPLY_TOKEN_TTL_MS = 5 * 60 * 1000;
-const ALL_SCENES: Scene[] = ["c2c", "group"];
+const ALL_SCENES = [...VALID_SCENES];
 
 export interface ResolvedCommandRoute {
   trigger: string;
@@ -108,7 +109,7 @@ function sanitizeTelegramRawForRecipient(
   const isAuthorizedForPayload = (text: unknown): boolean => {
     if (typeof text !== "string") return true;
     const { head, rest } = splitFirstToken(text.trim());
-    if (!TELEGRAM_START_HEAD.test(head.toLowerCase()) || !rest) return true;
+    if (!rest || (!TELEGRAM_START_HEAD.test(head.toLowerCase()) && !head.toLowerCase().startsWith("/start@"))) return true;
     const owner = resolveStartDeeplinkWorker(grants, workersById, scene, rest, "telegram");
     return owner?.id === recipient.id;
   };
@@ -122,6 +123,10 @@ function sanitizeTelegramRawForRecipient(
     if (!isAuthorizedForPayload(msg.text)) {
       delete out.text;
       delete out.entities;
+    }
+    if (!isAuthorizedForPayload(msg.caption)) {
+      delete out.caption;
+      delete out.caption_entities;
     }
     const quoted = msg.reply_to_message;
     if (quoted && typeof quoted === "object" && !Array.isArray(quoted)) {
@@ -325,7 +330,7 @@ export function resolveBotRouting(
   sceneFilter?: Scene,
   platform?: Platform,
 ): BotRoutingPreview {
-  const scenesToResolve = sceneFilter ? [sceneFilter] : ALL_SCENES;
+  const scenesToResolve = (sceneFilter ? [sceneFilter] : ALL_SCENES).filter((scene) => platform !== "telegram" || scene !== "channelDm");
   const mergedRoutes = new Map<string, ResolvedCommandRoute>();
   const conflicts: BotRoutingPreview["conflicts"] = [];
   const warnings: BotRoutingPreview["warnings"] = [];
@@ -496,7 +501,7 @@ export class GatewayRouter {
 
   handleInboundMessage(bot: BotRecord, inbound: NormalizedInboundMessage): Promise<void> {
     return this.deps.requestMonitor.observe({
-      kind: "routing", operation: "message.created", botId: bot.id, platform: bot.platform, scene: inbound.scene,
+      kind: "routing", operation: inbound.type ?? "message.created", botId: bot.id, platform: bot.platform, scene: inbound.scene,
     }, (record) => this.routeInboundMessage(bot, inbound, record));
   }
 
@@ -508,7 +513,44 @@ export class GatewayRouter {
       if (worker) workersById.set(worker.id, worker);
     }
 
+    const eventType = inbound.type;
+    if (eventType && eventType !== "message.created") {
+      const interaction = inbound.interaction;
+      const bound = interaction?.data.startsWith("gwcb_")
+        ? this.deps.repo.getCallbackRoute({ botId: bot.id, scene: inbound.scene, conversationId: inbound.conversationId,
+          token: interaction.data, threadId: inbound.threadId, messageId: inbound.messageId })
+        : undefined;
+      const eligible = grants.filter((item) => item.enabled && item.inboundMode !== "disabled" && item.allowedScenes.includes(inbound.scene) &&
+        workersById.get(item.workerId)?.enabled && workersById.get(item.workerId)?.endpointUrl);
+      const exclusive = eligible.find((item) => item.inboundMode === "exclusive");
+      const grant = bound ? eligible.find((item) => item.workerId === bound.workerId && (!exclusive || exclusive.workerId === item.workerId))
+        : (exclusive ? [exclusive] : eligible).find((item) => workersById.get(item.workerId)?.manifest?.events?.includes(eventType));
+      const worker = grant && workersById.get(grant.workerId);
+      if ((interaction?.data.startsWith("gwcb_") && !bound) || !grant?.enabled || grant.inboundMode === "disabled" ||
+        !grant.allowedScenes.includes(inbound.scene) || !worker?.enabled || !worker.endpointUrl) {
+        record.code = "ROUTE_NO_WORKER";
+        record.outcome = "skipped";
+        return;
+      }
+      if (bound && interaction) inbound = { ...inbound, interaction: { ...interaction, data: bound.data } };
+      if (bot.platform === "telegram" && eventType === "message.edited") {
+        const { head, rest } = splitFirstToken(inbound.text);
+        if (rest && /^\/start(?:@\S*)?$/i.test(head)) {
+          const raw = { ...inbound.raw };
+          delete raw.text;
+          delete raw.entities;
+          delete raw.caption;
+          delete raw.caption_entities;
+          inbound = { ...inbound, text: head, raw };
+        }
+      }
+      record.code = "ROUTE_EVENT";
+      await this.dispatch(bot, inbound, record, worker, null, grants, workersById);
+      return;
+    }
+
     const sendDirectText = async (text: string) => {
+      if (inbound.replyExpiresAt !== undefined && inbound.replyExpiresAt <= Date.now()) return;
       await this.deps.adapters.sendMessage(
         bot,
         {
@@ -667,15 +709,33 @@ export class GatewayRouter {
       return;
     }
 
-    record.workerId = targetWorker.id;
-    if (command) record.command = findDeclaredCommand(targetWorker.manifest, command.name)?.name;
     record.code = deeplinkWorker ? "ROUTE_START_LINK"
       : matched?.kind === "prefix" ? "ROUTE_PREFIX"
         : matched ? "ROUTE_ALIAS"
           : resolved.exclusiveWorkerId === targetWorker.id ? "ROUTE_EXCLUSIVE" : "ROUTE_DEFAULT";
+    await this.dispatch(bot, inbound, record, targetWorker, command, grants, workersById);
+  }
+
+  private async dispatch(
+    bot: BotRecord,
+    inbound: NormalizedInboundMessage,
+    record: RequestRecord,
+    targetWorker: WorkerRecord,
+    command: CanonicalEventEnvelope["event"]["command"],
+    grants: GrantRecord[],
+    workersById: Map<string, WorkerRecord>,
+  ): Promise<void> {
+    record.workerId = targetWorker.id;
+    if (command) record.command = findDeclaredCommand(targetWorker.manifest, command.name)?.name;
     const now = Date.now();
-    const expiresAt = now + REPLY_TOKEN_TTL_MS;
-    const sessionId = `${bot.id}:${inbound.scene}:${inbound.conversationId}:${inbound.messageId}`;
+    const replyWindowExpired = inbound.replyExpiresAt !== undefined && inbound.replyExpiresAt <= now;
+    const canReply = inbound.canReply !== false && !replyWindowExpired;
+    const localExpiry = now + (inbound.replyTtlMs ?? REPLY_TOKEN_TTL_MS);
+    const expiresAt = canReply && inbound.replyExpiresAt !== undefined
+      ? Math.min(now + 60 * 60_000, inbound.replyExpiresAt) : localExpiry;
+    const replyContextId = inbound.platformEventId ?? (inbound.interaction || inbound.type === "message.edited" ? inbound.eventId : inbound.messageId);
+    const sessionId = `${bot.id}:${inbound.scene}:${inbound.conversationId}:${replyContextId}`;
+    const fileIds = [...new Set(inbound.attachments.flatMap((attachment) => attachment.fileId ? [attachment.fileId] : []))];
     const replyPayload: ReplyTokenPayload = {
       v: 1,
       sessionId,
@@ -686,6 +746,10 @@ export class GatewayRouter {
       conversationId: inbound.conversationId,
       senderId: inbound.sender.id,
       replyToMessageId: inbound.messageId,
+      ...(inbound.platformEventId ? { platformEventId: inbound.platformEventId } : {}),
+      ...(inbound.privateReplyUserId ? { privateReplyUserId: inbound.privateReplyUserId } : {}),
+      ...(fileIds.length ? { fileIds } : {}),
+      ...(!canReply ? { canReply: false as const } : {}),
       exp: expiresAt,
       maxMessages: inbound.maxReplyMessages,
       traceId: record.traceId,
@@ -694,7 +758,7 @@ export class GatewayRouter {
 
     // Pre-register the reply session before calling the worker so a fast async callback
     // racing ahead of the HTTP 202 response can cleanly suppress any pendingNotice.
-    this.deps.replyCoordinator.ensureSession(replyPayload);
+    if (canReply) this.deps.replyCoordinator.ensureSession(replyPayload);
 
     const replyToken = this.deps.replySigner.sign(replyPayload);
     const replyEndpoint = this.deps.publicBaseUrl
@@ -707,7 +771,9 @@ export class GatewayRouter {
       timestamp: new Date(now).toISOString(),
       bot: { id: bot.id, platform: bot.platform },
       event: {
-        type: "message.created",
+        type: inbound.type ?? "message.created",
+        ...(inbound.platformEvent ? { platformEvent: inbound.platformEvent } : {}),
+        ...(inbound.interaction ? { interaction: inbound.interaction } : {}),
         scene: inbound.scene,
         messageId: inbound.messageId,
         sender: inbound.sender,
@@ -734,6 +800,7 @@ export class GatewayRouter {
         token: replyToken,
         expiresAt: new Date(expiresAt).toISOString(),
         maxMessages: inbound.maxReplyMessages,
+        ...(!canReply ? { canReply: false as const } : {}),
       },
     };
 
@@ -751,6 +818,7 @@ export class GatewayRouter {
     try {
       const outcome = await this.deps.workerClient.dispatchEvent(targetWorker, envelope);
       if (outcome.action === "ignore") return;
+      if (!canReply) return;
       if (outcome.action === "reply") {
         for (const msg of outcome.messages) {
           if (!canDeliverReplyNow()) {
@@ -759,7 +827,7 @@ export class GatewayRouter {
             console.warn(`[gateway] skipping reply for bot "${bot.id}" worker "${targetWorker.id}": grant/scene no longer permitted`);
             break;
           }
-          await this.deps.replyCoordinator.sendReply(bot, replyPayload, msg);
+          await this.deps.replyCoordinator.sendReply(bot, replyPayload, msg, outcome.delivery);
         }
         return;
       }
@@ -782,7 +850,7 @@ export class GatewayRouter {
       console.error(`[gateway] dispatch to worker "${targetWorker.id}" failed:`, error);
       // Enqueue onto the session's serial queue: at actual execution time it re-checks whether a real reply
       // already succeeded, is still in flight, or ended with unknown/throttled state (timeout / 5xx / 429 / 202).
-      if (inbound.scene === "c2c") {
+      if (canReply && inbound.scene === "c2c" && (!inbound.type || inbound.type === "message.created")) {
         await this.deps.replyCoordinator.enqueueFailureNotice(bot, replyPayload, {
           type: "text",
           text: `服务「${targetWorker.name}」暂时不可用，请稍后重试。`,
