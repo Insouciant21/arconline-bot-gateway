@@ -251,7 +251,7 @@ Telegram 按钮回调的 HTTP `200` 响应可以附带 `callbackAnswer`。例如
   - **安全边界（网关保留字段不可被覆盖）**：为保护配额、去重和防越权，网关强制忽略/覆盖 `extraBody` 中的路由与载荷字段——QQ 忽略 `msg_type`/`content`/`markdown`/`media`/`msg_id`/`msg_seq`/`event_id`/`is_wakeup`/`suggest_prompt`；TG 忽略 `chat_id`/`text`/`caption`/`photo`/`video`/`voice`/`document`/`message_thread_id`/`reply_parameters` 等。当出站本身就是被动回复（带 `replyToMessageId`/`msg_id`）时始终按当前消息回复。
 - `format`：可选，`"plain"`（默认）或 `"markdown"`。
   - **QQ**（群聊与单聊均支持原生 Markdown，无需模板 ID）：`"markdown"` 时以 `msg_type: 2` + `markdown: { content: text }` 发送（官方规定传 `markdown` 时 `content` 留空，网关会自动处理）；`"plain"` 或省略时以 `msg_type: 0` 纯文本发送。Markdown 语法与内容安全仍由 QQ 平台审核，语法非法或含不支持链接会被平台明确拒绝。
-  - **Telegram（Go 网关）**：`markdown` 以安全的 Telegram HTML 渲染，支持标题、粗体、斜体、删除线、代码、列表、引用和公开 HTTP(S) 链接。图片显示替代文本。每段最多 4096 个 UTF-16 单位，按钮和引用显示在首段。主动传入 `extraBody.parse_mode` 或 `entities` 时使用原生格式，由 Worker 控制长度。长消息返回按发送顺序排列的 `messageIds`。后续分段失败会返回已确认的 ID 和 `partial: true`，相同 `Idempotency-Key` 重放该结果。
+  - **Telegram（Go 网关）**：`markdown` 以安全的 Telegram HTML 渲染，支持标题、粗体、斜体、删除线、代码、列表、引用和公开 HTTP(S) 链接。图片显示替代文本。每段可见文本最多 4096 个 UTF-16 单位，原始 HTML 最多 32 KiB。无法放入单段的超长链接保留链接文字。按钮和引用显示在首段。主动传入 `extraBody.parse_mode` 或 `entities` 时使用原生格式，由 Worker 控制长度。长消息返回按发送顺序排列的 `messageIds`。后续分段失败会返回已确认的 ID 和 `partial: true`，相同 `Idempotency-Key` 重放该结果。
 - `suggestPrompts`（可选，仅 QQ 单聊文本/Markdown 生效）：1~3 条自动建议回复文本，每条非空且不超过 20 个字（码点）。网关映射为官方 `suggest_prompt: [{ "text": "..." }]`；点击后用户端会直接发送该建议文本。注意网关入口会对所有出站消息做**统一格式校验**（格式非法在任何场景都返回 `400 INVALID_MESSAGE` / `INVALID_PAYLOAD`），格式合法但用于群聊、Telegram 或其他不支持的场景时会自动忽略、不下发。
 - `verifyImageResources: true` 在 QQ Markdown 中启用 `force_verify_image_resource`。QQ 素材链接可写为 `![说明 #800px #400px](qqbot-media://image/v1/…)`。
 - `isWakeup`（可选，仅 QQ 单聊**主动消息**生效）：设为 `true` 时映射为官方互动召回消息 `is_wakeup: true`——用户主动与机器人对话后 30 天内分 4 个周期（当天、1~3 天、3~7 天、7~30 天）各可下发 1 条召回消息，不受普通主动消息开关限制。
@@ -465,7 +465,7 @@ Telegram 按钮回调的 HTTP `200` 响应可以附带 `callbackAnswer`。例如
 | Telegram | `setMessageReaction` | `scene`、`targetId`、`messageId`，提供 `emoji` 或 `customEmojiId` 设置一个回应，两者都省略时清除回应。可选 `isBig` |
 | Telegram | `getChatMember` / `groupMember` | `scene`、`targetId`、`memberId`。`groupMember` 限群聊 |
 | Telegram | `banChatMember` / `unbanChatMember` | 群聊或频道、`targetId`、`memberId`。封禁可传 RFC 3339 `until` 和 `revokeMessages`。解封仅作用于已封禁成员 |
-| Telegram | `setGroupMute` | 超级群、`targetId`、`memberId`、`operation`（`add` / `update` / `del`）；增加或更新时传 30 秒至 366 天内的 RFC 3339 `until` |
+| Telegram | `setGroupMute` | 适用于超级群内的普通成员。传 `targetId`、`memberId` 和 `operation`（`add` / `update` / `del`）。增加或更新时传 30 秒至 366 天内的 RFC 3339 `until`。`del` 清除该成员的单独限制，恢复群默认权限 |
 | Telegram | `approveChatJoinRequest` / `declineChatJoinRequest` | 群聊或频道、`targetId`、申请者的 `memberId`（入站 `event.sender.id`） |
 | QQ | `groupMembers` / `groupJoinRequests` | `scene: "group"`、`targetId`、可选 `cursor`，申请列表另可传 `limit`（1～50） |
 | QQ | `groupMember` / `groupMuteStatus` | `scene: "group"`、`targetId`，查单个成员时加 `memberId` |

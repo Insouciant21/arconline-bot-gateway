@@ -66,14 +66,6 @@ func (g *gateway) telegramAction(ctx context.Context, worker workerIdentity, bot
 			return actionFailed("Telegram user IDs must be positive integers")
 		}
 		method, fields["user_id"] = kind, user
-		if until := action.text("until"); until != "" {
-			expiry, _ := time.Parse(time.RFC3339Nano, until)
-			remaining := time.Until(time.Unix(expiry.Unix(), 0))
-			if remaining < 30*time.Second || remaining > 366*24*time.Hour {
-				return actionFailed("Telegram timed restrictions must expire in 30 seconds to 366 days")
-			}
-			fields["until_date"] = expiry.Unix()
-		}
 		switch kind {
 		case "groupMember":
 			method = "getChatMember"
@@ -86,6 +78,25 @@ func (g *gateway) telegramAction(ctx context.Context, worker workerIdentity, bot
 		case "setGroupMute":
 			method = "restrictChatMember"
 			lift := action.text("operation") == "del"
+			var member struct {
+				Status   string `json:"status"`
+				IsMember bool   `json:"is_member"`
+			}
+			memberFields := map[string]any{"chat_id": fields["chat_id"], "user_id": user}
+			if failure := g.tg.call(ctx, cred.BotToken, "getChatMember", memberFields, nil, &member); failure != nil {
+				if failure.unknown {
+					failure = rejected("Could not verify the Telegram member's status", true)
+				}
+				return failure.response("telegram")
+			}
+			if member.Status == "member" && lift {
+				return actionResult(true)
+			}
+			if member.Status != "member" && !(member.Status == "restricted" && member.IsMember) {
+				return actionFailed("Telegram mute actions require a current non-administrator member")
+			}
+			// Telegram interprets all true as lifting member-specific restrictions.
+			// A regular member then inherits the supergroup's default permissions.
 			permissions := make(map[string]bool)
 			for _, permission := range []string{"can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos", "can_send_videos",
 				"can_send_video_notes", "can_send_voice_notes", "can_send_polls", "can_send_other_messages", "can_add_web_page_previews",
@@ -93,6 +104,14 @@ func (g *gateway) telegramAction(ctx context.Context, worker workerIdentity, bot
 				permissions[permission] = lift
 			}
 			fields["permissions"], fields["use_independent_chat_permissions"] = permissions, true
+		}
+		if until := action.text("until"); until != "" {
+			expiry, _ := time.Parse(time.RFC3339Nano, until)
+			remaining := time.Until(time.Unix(expiry.Unix(), 0))
+			if remaining < 30*time.Second || remaining > 366*24*time.Hour {
+				return actionFailed("Telegram timed restrictions must expire in 30 seconds to 366 days")
+			}
+			fields["until_date"] = expiry.Unix()
 		}
 	case "forward", "copy", "deleteMessages":
 		values, _ := action.get("messageIds").([]string)

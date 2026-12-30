@@ -6,35 +6,60 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 	markup "golang.org/x/net/html"
 )
 
-const telegramTextLimit = 4096
+const (
+	telegramTextLimit = 4096
+	// Bot API limits the input byte length before parsing HTML entities.
+	telegramHTMLLimit      = 32 << 10
+	telegramEscapedRuneMax = len("&#34;")
+)
 
 var telegramMarkdown = goldmark.New(goldmark.WithExtensions(extension.Strikethrough))
 
 type telegramTag struct{ open, close string }
 
 type telegramTextParts struct {
-	parts   []string
-	text    strings.Builder
-	tags    []telegramTag
-	length  int
-	visible bool
+	parts      []string
+	text       strings.Builder
+	tags       []telegramTag
+	length     int
+	tagBytes   int
+	closeBytes int
+	visible    bool
 }
 
 func (p *telegramTextParts) push(tag telegramTag) {
+	size := len(tag.open) + len(tag.close)
+	if p.tagBytes+size+telegramEscapedRuneMax > telegramHTMLLimit {
+		// Keep the text if an oversized tag would leave no room for it.
+		tag, size = telegramTag{}, 0
+	}
+	if size > 0 && (p.length == telegramTextLimit || size+telegramEscapedRuneMax > p.htmlRemaining()) {
+		p.split()
+	}
 	p.tags = append(p.tags, tag)
 	p.text.WriteString(tag.open)
+	p.tagBytes += size
+	p.closeBytes += len(tag.close)
 }
 
 func (p *telegramTextParts) pop() {
 	i := len(p.tags) - 1
-	p.text.WriteString(p.tags[i].close)
+	tag := p.tags[i]
+	p.text.WriteString(tag.close)
+	p.tagBytes -= len(tag.open) + len(tag.close)
+	p.closeBytes -= len(tag.close)
 	p.tags = p.tags[:i]
+}
+
+func (p *telegramTextParts) htmlRemaining() int {
+	return telegramHTMLLimit - p.text.Len() - p.closeBytes
 }
 
 func (p *telegramTextParts) finish() {
@@ -48,25 +73,40 @@ func (p *telegramTextParts) finish() {
 	p.length, p.visible = 0, false
 }
 
-func (p *telegramTextParts) write(text string) {
-	for text != "" {
-		part := truncateUTF16(text, telegramTextLimit-p.length)
-		p.text.WriteString(html.EscapeString(part))
-		p.visible = p.visible || strings.TrimSpace(part) != ""
-		for _, r := range part {
-			p.length++
-			if r > 0xffff {
-				p.length++
-			}
-		}
-		text = text[len(part):]
-		if text != "" {
-			p.finish()
-			for _, tag := range p.tags {
-				p.text.WriteString(tag.open)
-			}
-		}
+func (p *telegramTextParts) split() {
+	p.finish()
+	for _, tag := range p.tags {
+		p.text.WriteString(tag.open)
 	}
+}
+
+func (p *telegramTextParts) appendText(text string) {
+	p.text.WriteString(html.EscapeString(text))
+	p.visible = p.visible || strings.TrimSpace(text) != ""
+}
+
+func (p *telegramTextParts) write(text string) {
+	start, remaining := 0, p.htmlRemaining()
+	for i, char := range text {
+		units, size := 1, utf8.RuneLen(char)
+		if char > 0xffff {
+			units = 2
+		}
+		switch char {
+		case '&', '"', '\'':
+			size = 5
+		case '<', '>':
+			size = 4
+		}
+		if p.length+units > telegramTextLimit || size > remaining {
+			p.appendText(text[start:i])
+			p.split()
+			start, remaining = i, p.htmlRemaining()
+		}
+		p.length += units
+		remaining -= size
+	}
+	p.appendText(text[start:])
 }
 
 func telegramAttr(token markup.Token, key string) string {
