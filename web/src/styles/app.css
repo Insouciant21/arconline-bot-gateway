@@ -900,9 +900,15 @@ samp,
 
 .gw-monitor-filter-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: start;
   gap: 10px 12px;
+}
+
+@media (max-width: 900px) {
+  .gw-monitor-filter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .gw-monitor-filter-grid m3e-dropdown {
@@ -950,6 +956,81 @@ samp,
   font-variant-numeric: tabular-nums;
 }
 
+.gw-monitor-kind-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.gw-monitor-kind-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--gw-radius-sm);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.gw-monitor-kind-stat[aria-pressed="true"] {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-sys-color-secondary-container);
+}
+.gw-monitor-kind-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-weight: 600;
+  font-size: 13px;
+}
+.gw-monitor-kind-title small,
+.gw-monitor-kind-values small {
+  font-weight: 400;
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
+}
+.gw-monitor-kind-values {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 600;
+}
+.gw-monitor-kind-values span {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.gw-monitor-track {
+  height: 12px;
+  margin-block: 6px 4px;
+  border-radius: 4px;
+  background: var(--md-sys-color-surface-container-high);
+}
+.gw-monitor-bar {
+  height: 12px;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: var(--md-sys-color-primary);
+}
+.gw-monitor-legend { margin: 0 0 10px; font-size: 12px; }
+.gw-monitor-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-top: 6px;
+}
+.gw-monitor-stage {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--md-sys-color-surface-container-high);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .gw-monitor-scroll { overflow-x: auto; }
 .gw-monitor-table { width: 100%; border-collapse: collapse; }
 .gw-monitor-table :is(th, td) {

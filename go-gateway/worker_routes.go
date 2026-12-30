@@ -65,7 +65,9 @@ func (g *gateway) send(w http.ResponseWriter, r *http.Request, worker workerIden
 		errorResult(403, "FORBIDDEN", "Worker is not authorized for proactive messages on this bot").write(w)
 		return
 	}
+	stopBody := timeStage(r.Context(), "read_body")
 	body, result := readWireBody(w, r)
+	stopBody()
 	if result.status != 0 {
 		result.write(w)
 		return
@@ -101,7 +103,9 @@ func (g *gateway) send(w http.ResponseWriter, r *http.Request, worker workerIden
 	}
 	fingerprint.set("message", message)
 	g.idempotent(r, worker, fingerprint, func() apiResponse {
+		stopResolve := timeStage(ctx, "resolve_target")
 		conversation, failure := g.resolveTarget(ctx, bot, target.scene, target.conversation)
+		stopResolve()
 		if failure.status != 0 {
 			return failure
 		}

@@ -132,9 +132,11 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 		}
 	}
 	var invalidToken string
-	authRetried, serverRetries := false, 0
+	authRetried, serverRetries, attempts := false, 0, 0
 	for {
+		stopToken := timeStage(ctx, "token_fetch")
 		token, err := q.accessToken(ctx, creds, invalidToken)
+		stopToken()
 		if err != nil {
 			return qqResponse{}, rejected(err.Error(), true)
 		}
@@ -142,6 +144,11 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 		deadline, cancel := context.WithTimeout(ctx, timeout)
 		status, headers, err := q.requestJSON(deadline, method, qqAPI+path, token, data, &payload, allowEmpty)
 		cancel()
+		attempts++
+		if attempts > 1 {
+			contextSpan(ctx).update(func(r *requestRecord) { r.Retries += 1 })
+		}
+		contextSpan(ctx).update(func(r *requestRecord) { r.HTTPStatus = intPtrOrNil(status) })
 		payload.HTTPStatus = status
 		code := qqInt(payload.ErrCode)
 		if payload.ErrCode == nil {
@@ -155,6 +162,7 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 			if !authRetried {
 				authRetried = true
 				invalidToken = token
+				contextSpan(ctx).update(func(r *requestRecord) { r.Retries += 1 })
 				continue
 			}
 			return payload, &deliveryError{message: "QQ authentication failed", platformCode: code, traceID: traceID, upstreamStatus: status}
@@ -174,10 +182,13 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 		if officialServerError && status != 201 && status != 202 && canRetryServer && serverRetries < 2 {
 			delay := time.Duration(400<<serverRetries+rand.IntN(200)) * time.Millisecond
 			timer := time.NewTimer(delay)
+			waitStart := time.Now()
 			select {
 			case <-ctx.Done():
 				timer.Stop()
+				addTiming(ctx, "retry_wait", time.Since(waitStart))
 			case <-timer.C:
+				addTiming(ctx, "retry_wait", time.Since(waitStart))
 				serverRetries++
 				continue
 			}

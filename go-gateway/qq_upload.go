@@ -105,6 +105,7 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 		return "", rejected("QQ requires a nonempty file of at most 200 MiB", false)
 	}
 	digests := source.digests
+	stopHash := timeStage(ctx, "hash_media")
 	if digests.md5 == "" {
 		hashes := newQQFileHasher()
 		n, err := io.Copy(hashes, io.NewSectionReader(source.file, 0, source.size))
@@ -113,10 +114,13 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 		}
 		digests = hashes.sum()
 	}
+	stopHash()
+	stopPrepare := timeStage(ctx, "upload_prepare")
 	prepare, failure := q.post(ctx, creds, base+"/upload_prepare", map[string]any{
 		"file_type": fileType, "file_size": fmt.Sprint(source.size), "file_name": name,
 		"md5": digests.md5, "sha1": digests.sha1, "md5_10m": digests.prefixMD5,
 	}, true, qqTimeout)
+	stopPrepare()
 	if failure != nil {
 		return "", failure
 	}
@@ -139,6 +143,11 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 		partError *deliveryError
 	)
 	concurrency := min(int64(len(parts)), 4, positiveQQInt(conf.Concurrency, 1))
+	contextSpan(ctx).update(func(r *requestRecord) {
+		r.UploadParts = len(parts)
+		r.UploadConcurrency = int(concurrency)
+	})
+	stopPartsUpload := timeStage(ctx, "upload_parts")
 	for range concurrency {
 		wg.Go(func() {
 			for partCtx.Err() == nil {
@@ -158,9 +167,12 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 		})
 	}
 	wg.Wait()
+	stopPartsUpload()
 	if partError != nil {
 		return "", partError
 	}
+	stopMerge := timeStage(ctx, "upload_merge")
+	defer stopMerge()
 	var fileInfo string
 	failure = retryUpload(ctx, delay, func() *deliveryError {
 		merged, failure := q.post(ctx, creds, base+"/files", map[string]any{
@@ -177,18 +189,24 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 
 func (q *qqClient) uploadPart(ctx context.Context, creds qqCredentials, base, uploadID string, source fileSource, part uploadPart, delay time.Duration) *deliveryError {
 	var digest string
+	// Measure concurrent part work by summing each part's elapsed span on the parent span's context.
+	partCtx := context.WithoutCancel(ctx)
 	failure := retryUpload(ctx, delay, func() *deliveryError {
+		stopCOS := timeStage(partCtx, "cos_put")
 		var failure *deliveryError
 		digest, failure = q.putCOS(ctx, source, part)
+		stopCOS()
 		return failure
 	})
 	if failure != nil {
 		return failure
 	}
 	return retryUpload(ctx, delay, func() *deliveryError {
+		stopFinish := timeStage(partCtx, "upload_part_finish")
 		_, failure := q.post(ctx, creds, base+"/upload_part_finish", map[string]any{
 			"upload_id": uploadID, "part_index": part.index, "block_size": fmt.Sprint(part.size), "md5": digest,
 		}, true, qqTimeout)
+		stopFinish()
 		return failure
 	})
 }

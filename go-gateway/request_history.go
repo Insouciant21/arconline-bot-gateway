@@ -80,19 +80,50 @@ func nullString(s string) *string {
 	return &s
 }
 
+type historyKindStats struct {
+	Kind   string   `json:"kind"`
+	Count  int      `json:"count"`
+	P50    *float64 `json:"p50Ms"`
+	P95    *float64 `json:"p95Ms"`
+	Avg    *float64 `json:"avgMs"`
+	Max    *float64 `json:"maxMs"`
+	Errors int      `json:"errors"`
+}
+
 type historyPage struct {
-	Records     []json.RawMessage `json:"records"`
-	Count       int               `json:"count"`
-	Errors      int               `json:"errors"`
-	InProgress  int               `json:"inProgress"`
-	P95         *float64          `json:"p95Ms"`
-	WindowMS    int64             `json:"windowMs"`
-	Capacity    int               `json:"capacity"`
-	RetentionMS int64             `json:"retentionMs"`
-	TraceID     *string           `json:"traceId"`
-	NextCursor  *string           `json:"nextCursor"`
-	Pending     int               `json:"writePending"`
-	Dropped     uint64            `json:"droppedUpdates"`
+	Records     []json.RawMessage  `json:"records"`
+	Count       int                `json:"count"`
+	Errors      int                `json:"errors"`
+	InProgress  int                `json:"inProgress"`
+	P50         *float64           `json:"p50Ms"`
+	P95         *float64           `json:"p95Ms"`
+	ByKind      []historyKindStats `json:"byKind"`
+	Operations  []string           `json:"operations"`
+	WindowMS    int64              `json:"windowMs"`
+	Capacity    int                `json:"capacity"`
+	RetentionMS int64              `json:"retentionMs"`
+	TraceID     *string            `json:"traceId"`
+	NextCursor  *string            `json:"nextCursor"`
+	Pending     int                `json:"writePending"`
+	Dropped     uint64             `json:"droppedUpdates"`
+}
+
+var historyOperationPattern = regexp.MustCompile(`^[A-Za-z0-9 _()./{:-]+$`)
+
+func validHistoryOperation(op string) bool {
+	return len(op) <= 80 && op != "" && historyOperationPattern.MatchString(op)
+}
+
+func historyPercentiles(ctx context.Context, tx *sql.Tx, fromWhere string, args []any) (p50, p95 *float64, err error) {
+	err = tx.QueryRowContext(ctx, `WITH ranked AS (
+		SELECT duration_ms AS d, row_number() OVER (ORDER BY duration_ms) AS rn, count(*) OVER () AS n
+		FROM request_history`+fromWhere+` AND duration_ms IS NOT NULL)
+		SELECT max(CASE WHEN rn = (n + 1) / 2 THEN d END), max(CASE WHEN rn = (n * 95 + 99) / 100 THEN d END)
+		FROM ranked WHERE rn IN ((n + 1) / 2, (n * 95 + 99) / 100)`, args...).Scan(&p50, &p95)
+	if err == sql.ErrNoRows {
+		return nil, nil, nil
+	}
+	return p50, p95, err
 }
 
 func readRequestHistory(ctx context.Context, db *sql.DB, filter url.Values) (historyPage, error) {
@@ -103,15 +134,33 @@ func readRequestHistory(ctx context.Context, db *sql.DB, filter url.Values) (his
 	} else if hours, err := strconv.ParseFloat(filter.Get("hours"), 64); err == nil && hours > 0 && !math.IsInf(hours, 0) {
 		window = time.Duration(min(hours, historyRetention.Hours()) * float64(time.Hour))
 	}
-	page := historyPage{Records: []json.RawMessage{}, WindowMS: window.Milliseconds(),
-		Capacity: historyCapacity, RetentionMS: historyRetention.Milliseconds()}
+	page := historyPage{Records: []json.RawMessage{}, ByKind: []historyKindStats{}, Operations: []string{},
+		WindowMS: window.Milliseconds(), Capacity: historyCapacity, RetentionMS: historyRetention.Milliseconds()}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return page, err
 	}
 	defer tx.Rollback()
+	since := time.Now().Add(-window).UnixMilli()
+	// Offer the observed operation names in the time window before narrower filters.
+	opsRows, err := tx.QueryContext(ctx, "SELECT DISTINCT json_extract(data, '$.operation') FROM request_history WHERE started_at >= ? ORDER BY 1 LIMIT 100", since)
+	if err != nil {
+		return page, err
+	}
+	for opsRows.Next() {
+		var op sql.NullString
+		if err := opsRows.Scan(&op); err != nil {
+			opsRows.Close()
+			return page, err
+		}
+		if op.Valid && validHistoryOperation(op.String) {
+			page.Operations = append(page.Operations, op.String)
+		}
+	}
+	opsRows.Close()
+
 	where := []string{"started_at >= ?"}
-	args := []any{time.Now().Add(-window).UnixMilli()}
+	args := []any{since}
 	if id != "" {
 		trace := id
 		err := tx.QueryRowContext(ctx, "SELECT trace_id FROM request_history WHERE id = ?", id).Scan(&trace)
@@ -135,27 +184,60 @@ func readRequestHistory(ctx context.Context, db *sql.DB, filter url.Values) (his
 	if filter.Get("errorsOnly") == "1" {
 		outcome = "error"
 	}
+	operation := ""
+	if op := filter.Get("operation"); validHistoryOperation(op) {
+		operation = op
+	}
 	for _, pair := range [][2]string{{"kind", kind}, {"platform", platform}, {"bot_id", filter.Get("botId")},
-		{"worker_id", filter.Get("workerId")}, {"outcome", outcome}} {
+		{"worker_id", filter.Get("workerId")}, {"outcome", outcome}, {"operation", operation}} {
+		if pair[0] == "operation" {
+			pair[0] = "json_extract(data, '$.operation')"
+		}
 		if pair[1] != "" {
 			where = append(where, pair[0]+" = ?")
 			args = append(args, pair[1])
 		}
 	}
-	selection := " FROM request_history WHERE " + strings.Join(where, " AND ")
-	var completed int
-	err = tx.QueryRowContext(ctx, `SELECT count(*), count(duration_ms),
-		count(*) FILTER (WHERE outcome = 'error'), count(*) FILTER (WHERE outcome = 'running')`+selection, args...).
-		Scan(&page.Count, &completed, &page.Errors, &page.InProgress)
+	selection := " WHERE " + strings.Join(where, " AND ")
+	err = tx.QueryRowContext(ctx, `SELECT count(*),
+		count(*) FILTER (WHERE outcome = 'error'), count(*) FILTER (WHERE outcome = 'running') FROM request_history`+selection, args...).
+		Scan(&page.Count, &page.Errors, &page.InProgress)
 	if err != nil {
 		return page, err
 	}
-	if completed > 0 {
-		offset := (completed*95+99)/100 - 1
-		err = tx.QueryRowContext(ctx, "SELECT duration_ms"+selection+" AND duration_ms IS NOT NULL ORDER BY duration_ms LIMIT 1 OFFSET ?", append(args, offset)...).Scan(&page.P95)
+	if page.P50, page.P95, err = historyPercentiles(ctx, tx, selection, args); err != nil {
+		return page, err
+	}
+	// Per-kind breakdown ignores the kind filter so switching direction keeps comparable peers visible.
+	kindWhere, kindArgs := []string{"started_at >= ?"}, []any{since}
+	if id != "" {
+		kindWhere, kindArgs = append(kindWhere, "trace_id = ?"), append(kindArgs, page.TraceID)
+	}
+	for _, pair := range [][2]string{{"platform", platform}, {"bot_id", filter.Get("botId")},
+		{"worker_id", filter.Get("workerId")}, {"outcome", outcome}} {
+		if pair[1] != "" {
+			kindWhere = append(kindWhere, pair[0]+" = ?")
+			kindArgs = append(kindArgs, pair[1])
+		}
+	}
+	if operation != "" {
+		kindWhere = append(kindWhere, "json_extract(data, '$.operation') = ?")
+		kindArgs = append(kindArgs, operation)
+	}
+	kindSelection := " WHERE " + strings.Join(kindWhere, " AND ")
+	for _, k := range []string{"incoming", "routing", "worker", "platform"} {
+		stats := historyKindStats{Kind: k}
+		ka := append(append([]any{}, kindArgs...), k)
+		err = tx.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE outcome = 'error'),
+			avg(duration_ms), max(duration_ms) FROM request_history`+kindSelection+` AND kind = ?`, ka...).
+			Scan(&stats.Count, &stats.Errors, &stats.Avg, &stats.Max)
 		if err != nil {
 			return page, err
 		}
+		if stats.P50, stats.P95, err = historyPercentiles(ctx, tx, kindSelection+" AND kind = ?", ka); err != nil {
+			return page, err
+		}
+		page.ByKind = append(page.ByKind, stats)
 	}
 	order, comparison := "started_at DESC, seq DESC", "<"
 	if page.TraceID != nil {
@@ -167,7 +249,7 @@ func readRequestHistory(ctx context.Context, db *sql.DB, filter url.Values) (his
 		selection += " AND (started_at, seq) " + comparison + " (?, ?)"
 		args = append(args, at, seq)
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT seq, started_at, data"+selection+" ORDER BY "+order+" LIMIT ?", append(args, historyPageSize+1)...)
+	rows, err := tx.QueryContext(ctx, "SELECT seq, started_at, data FROM request_history"+selection+" ORDER BY "+order+" LIMIT ?", append(args, historyPageSize+1)...)
 	if err != nil {
 		return page, err
 	}

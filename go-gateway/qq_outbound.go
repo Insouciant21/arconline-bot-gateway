@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -75,7 +77,9 @@ func (g *gateway) sendQQ(ctx context.Context, worker workerIdentity, bot botReco
 				body["msg_seq"] = target.seq
 			}
 		}
+		stopSend := timeStage(ctx, "send_message")
 		result, failure := g.qq.sendPayload(ctx, creds, base+"/messages", body, msgType == 6)
+		stopSend()
 		if failure != nil {
 			return failure.response("qq")
 		}
@@ -219,11 +223,26 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 	media := message.object("media")
 	name, fileType := message.text("fileName"), qqMediaKind(message.text("mediaType"))
 	external, mediaID := media.text("url"), media.text("mediaId")
+	noteFallback := func(stage string, failure *deliveryError) {
+		reason := ""
+		if failure.upstreamStatus > 0 {
+			reason = fmt.Sprintf("HTTP %d", failure.upstreamStatus)
+		} else if failure.platformCode != 0 {
+			reason = strconv.FormatInt(failure.platformCode, 10)
+		} else {
+			reason = failure.message
+		}
+		contextSpan(ctx).update(func(r *requestRecord) { r.MediaFallback = stage + ": " + truncateUTF16(reason, 120) })
+	}
 	if external != "" && fileType == 1 {
+		stop := timeStage(ctx, "direct_url")
 		info, failure := g.qqDirectMedia(ctx, creds, base, fileType, name, "url", external)
+		stop()
 		if failure == nil {
+			contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "direct_url" })
 			return info, apiResponse{}
 		}
+		noteFallback("direct_url", failure)
 		if failure.retryable || failure.upstreamStatus < 400 || failure.upstreamStatus >= 500 ||
 			failure.upstreamStatus == http.StatusUnauthorized || failure.platformCode == qqTokenInvalid || failure.platformCode == 40093002 {
 			return "", failure.response("qq")
@@ -232,8 +251,10 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 
 	var source fileSource
 	if external == "" {
+		stop := timeStage(ctx, "open_media")
 		var err error
 		source, err = g.media.open(worker.id, mediaID)
+		stop()
 		if errors.Is(err, errMissingMedia) {
 			return "", deliveryFailed("Media not found or expired")
 		}
@@ -242,36 +263,49 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 		}
 		// Keep the authorized file readable if the cache expires or evicts it while queued.
 		defer source.close()
+		tagMediaInfo(ctx, source.size, source.contentType)
 	}
 	if external == "" && fileType != qqFileType && source.size <= 5<<20 {
 		if g.publicBase != "" {
+			stop := timeStage(ctx, "gateway_url")
 			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, firstText(name, source.name), "url", g.mediaURL(mediaID))
+			stop()
 			if failure == nil {
+				contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "gateway_url" })
 				return info, apiResponse{}
 			}
+			noteFallback("gateway_url", failure)
 			if !failure.retryable && !oneOfQQTransportError(failure.platformCode) {
 				return "", failure.response("qq")
 			}
 		}
 		if source.size <= 1<<20 {
+			stop := timeStage(ctx, "base64")
 			data, err := io.ReadAll(io.NewSectionReader(source.file, 0, source.size))
 			if err != nil || int64(len(data)) != source.size {
+				stop()
 				return "", rejected("Could not read complete media file", true).response("qq")
 			}
 			info, failure := g.qqDirectMedia(ctx, creds, base, fileType, qqFileName(name, source, false), "file_data", base64.StdEncoding.EncodeToString(data))
+			stop()
 			if failure == nil {
+				contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "base64" })
 				return info, apiResponse{}
 			}
+			noteFallback("base64", failure)
 			if failure.platformCode != 850012 {
 				return "", failure.response("qq")
 			}
 		}
 	}
 
+	stopWait := timeStage(ctx, "transfer_wait")
 	select {
 	case g.transfers <- struct{}{}:
+		stopWait()
 		defer func() { <-g.transfers }()
 	case <-ctx.Done():
+		stopWait()
 		return "", rejected("QQ transfer did not start before its deadline", true).response("qq")
 	}
 	if external != "" {
@@ -279,21 +313,27 @@ func (g *gateway) qqMedia(ctx context.Context, worker workerIdentity, creds qqCr
 		if err != nil {
 			return "", deliveryFailed("Invalid media URL")
 		}
+		stopDownload := timeStage(ctx, "download_external")
 		var failure *deliveryError
 		source, failure = g.qq.download(ctx, parsed, g.media.dir)
+		stopDownload()
 		if failure != nil {
 			return "", failure.response("qq")
 		}
 		defer source.close()
+		tagMediaInfo(ctx, source.size, source.contentType)
 	}
 	if (fileType == 1 || fileType == 3) && source.size > 20<<20 || fileType == 2 && source.size > 30<<20 {
 		fileType = qqFileType
 	}
 	chunkedName := qqFileName(name, source, external != "")
+	stopUpload := timeStage(ctx, "chunked_upload")
 	info, failure := g.qq.upload(ctx, creds, base, chunkedName, source, fileType)
+	stopUpload()
 	if failure != nil {
 		return "", failure.response("qq")
 	}
+	contextSpan(ctx).update(func(r *requestRecord) { r.MediaPath = "chunked" })
 	return info, apiResponse{}
 }
 

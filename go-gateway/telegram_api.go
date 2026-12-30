@@ -124,11 +124,14 @@ func (t *telegramClient) call(ctx context.Context, token, method string, fields 
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.ContentLength = length
+	stopCall := timeStage(ctx, "tg_"+method)
 	resp, err := t.api.Do(req)
+	stopCall()
 	if err != nil {
 		return &deliveryError{message: "Telegram " + method + " network/timeout error (delivery state unknown)", unknown: true}
 	}
 	defer resp.Body.Close()
+	contextSpan(ctx).update(func(r *requestRecord) { r.HTTPStatus = intPtrOrNil(resp.StatusCode) })
 	var payload struct {
 		OK          *bool           `json:"ok"`
 		Result      json.RawMessage `json:"result"`

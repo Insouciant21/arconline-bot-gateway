@@ -169,7 +169,7 @@ func (g *gateway) directReply(ctx context.Context, bot botRecord, event inboundE
 	target := deliveryTarget{scene: event.scene, conversation: event.conversation, thread: event.thread, replyTo: event.messageID, seq: 1}
 	message := wireObject{property("type", "text"), property("text", text)}
 	authorize := func() apiResponse { return apiResponse{} }
-	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (text)", alertInstance: bot.createdAt, MessageCount: 1})
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (text)", alertInstance: bot.createdAt, BotID: bot.id, Platform: bot.platform, Scene: target.scene, MessageCount: 1})
 	if send := g.platforms[bot.platform].send; send != nil {
 		span.finishPlatform(send(ctx, workerIdentity{}, bot, target, message, authorize))
 	} else {
