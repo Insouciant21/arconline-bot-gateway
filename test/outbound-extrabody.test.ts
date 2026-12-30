@@ -194,9 +194,10 @@ describe("Outbound extraBody pass-through and expanded media types", () => {
         const url = String(input);
         if (url.startsWith("https://api.telegram.org/")) {
           const method = url.split("/").pop()!;
-          if (init?.body instanceof FormData) {
+          const request = new Request(url, init);
+          if (request.headers.get("content-type")?.startsWith("multipart/form-data")) {
             const entries: Array<[string, string]> = [];
-            for (const [k, v] of init.body.entries()) {
+            for (const [k, v] of await request.formData()) {
               entries.push([k, typeof v === "string" ? v : `<blob:${(v as Blob).size}:${(v as Blob).type}>`]);
             }
             calls.push({ method, isForm: true, formEntries: entries });

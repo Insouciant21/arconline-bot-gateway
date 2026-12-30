@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
-import { open, readFile, rm } from "node:fs/promises";
+import { open, readFile, rm, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -44,6 +44,13 @@ interface InternalEntry {
   filePath?: string;
   buffer?: Buffer<ArrayBuffer>;
 }
+
+type AttachmentBody = { kind: "buffer"; buffer: Buffer<ArrayBuffer> } | { kind: "file"; file: FileHandle };
+
+export type MediaAttachment = AttachmentBody & {
+  meta: StoredMediaMeta;
+  release(): Promise<void>;
+};
 
 export interface MediaStoreOptions {
   signingKey: string;
@@ -178,6 +185,35 @@ export class MediaStore {
   async get(mediaId: string, now = Date.now()) {
     const entry = this.findEntry(mediaId, now);
     return entry ? this.loadBuffer(entry) : null;
+  }
+
+  async openAttachment(
+    mediaId: string,
+    workerId: string | undefined,
+    validate?: (meta: StoredMediaMeta) => void,
+  ): Promise<MediaAttachment | null> {
+    const entry = this.findEntry(mediaId, Date.now());
+    if (!entry || (workerId !== undefined && entry.meta.workerId !== workerId)) return null;
+    const meta = { ...entry.meta };
+    validate?.(meta);
+    if (entry.buffer) return { kind: "buffer", meta, buffer: entry.buffer, async release() {} };
+    if (!entry.filePath) return null;
+    try {
+      // The descriptor remains readable after expiry or eviction removes the cache path.
+      const file = await open(entry.filePath);
+      return {
+        kind: "file", meta, file,
+        async release() {
+          await file.close().catch((error: NodeJS.ErrnoException) => {
+            console.warn("[gateway] Failed to close a media attachment:", error.code);
+          });
+        },
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.deleteEntry(mediaId);
+      return null;
+    }
   }
 
   async openDownload(mediaId: string, headOnly: boolean): Promise<{

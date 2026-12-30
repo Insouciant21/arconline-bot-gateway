@@ -2,6 +2,7 @@ import { constantTimeEqual } from "../crypto/aes.js";
 import type { BotRecord } from "../db/repositories.js";
 import { PlatformApiError } from "./errors.js";
 import { pickAllowedExtra } from "./extrabody.js";
+import { createMultipartBody, type MultipartAttachment } from "./multipart.js";
 import {
   TELEGRAM_CAPTION_LIMIT,
   type BotCredentials,
@@ -34,13 +35,6 @@ const TG_MEDIA_RESERVED_KEYS = new Set([
   "business_connection_id", "direct_messages_topic_id",
 ]);
 const TG_MEDIA_GROUP_RESERVED_KEYS = new Set([...TG_MEDIA_RESERVED_KEYS, "media", "text"]);
-
-function setMultipartFields(form: FormData, fields: Record<string, unknown>): void {
-  for (const [key, value] of Object.entries(fields)) {
-    if (value === undefined || value === null) continue;
-    form.set(key, typeof value === "object" ? JSON.stringify(value) : String(value));
-  }
-}
 
 function mediaMethodAndField(mediaType: OutboundMediaMessage["mediaType"]): { method: string; field: string } {
   switch (mediaType) {
@@ -619,25 +613,26 @@ export class TelegramAdapter implements ChannelAdapter {
       });
       sentId = res?.message_id !== undefined ? String(res.message_id) : undefined;
     } else {
-      const stored = await (ctx.workerId
-        ? ctx.mediaStore.getForWorker(message.media.mediaId, ctx.workerId)
-        : ctx.mediaStore.get(message.media.mediaId));
+      const stored = await ctx.mediaStore.openAttachment(message.media.mediaId, ctx.workerId || undefined);
       if (!stored) {
         throw new Error("Media not found or expired");
       }
-      const form = new FormData();
-      setMultipartFields(form, extra);
-      form.set("chat_id", target.conversationId);
-      if (target.threadId !== undefined) form.set("message_thread_id", String(target.threadId));
-      if (caption) form.set("caption", caption);
-      if (replyId !== undefined) {
-        form.set("reply_parameters", JSON.stringify({ message_id: replyId, allow_sending_without_reply: true }));
+      try {
+        const fields = {
+          ...extra,
+          chat_id: target.conversationId,
+          ...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
+          ...(caption ? { caption } : {}),
+          ...(replyId !== undefined ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } } : {}),
+        };
+        const fileName = message.fileName || stored.meta.fileName || `media.${extensionForMime(stored.meta.contentType)}`;
+        const res = await this.callMultipart<{ message_id?: number }>(creds.botToken, method, fields, [
+          { name: field, fileName, attachment: stored },
+        ]);
+        sentId = res?.message_id !== undefined ? String(res.message_id) : undefined;
+      } finally {
+        await stored.release();
       }
-      const fileName = message.fileName || stored.meta.fileName || `media.${extensionForMime(stored.meta.contentType)}`;
-      const blob = new Blob([new Uint8Array(stored.buffer)], { type: stored.meta.contentType });
-      form.set(field, blob, fileName);
-      const res = await this.callMultipart<{ message_id?: number }>(creds.botToken, method, form);
-      sentId = res?.message_id !== undefined ? String(res.message_id) : undefined;
     }
 
     if (overflowText) {
@@ -668,42 +663,43 @@ export class TelegramAdapter implements ChannelAdapter {
       ...(target.threadId !== undefined ? { message_thread_id: target.threadId } : {}),
       ...(replyId !== undefined ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } } : {}),
     };
-    const form = new FormData();
-    setMultipartFields(form, fields);
-    const media: Array<{ type: "photo"; media: string; caption?: string }> = [];
-    let hasUploads = false;
-    for (const [index, source] of message.media.entries()) {
-      let reference: string;
-      if ("url" in source) {
-        reference = source.url;
-      } else {
-        const stored = ctx.workerId && await ctx.mediaStore.getForWorker(source.mediaId, ctx.workerId);
-        if (!stored) throw new Error("Album photo not found or expired");
-        if (!stored.meta.contentType.startsWith("image/")) throw new Error("An album attachment must be an image");
-        if (stored.meta.size > TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES) throw new Error("An album photo exceeds 10 MiB");
-        const part = `album_photo_${index}`;
-        const fileName = stored.meta.fileName || `photo.${extensionForMime(stored.meta.contentType)}`;
-        form.set(part, new Blob([stored.buffer], { type: stored.meta.contentType }), fileName);
-        reference = `attach://${part}`;
-        hasUploads = true;
+    const uploads: MultipartAttachment[] = [];
+    try {
+      const media: Array<{ type: "photo"; media: string; caption?: string }> = [];
+      for (const [index, source] of message.media.entries()) {
+        let reference: string;
+        if ("url" in source) {
+          reference = source.url;
+        } else {
+          const stored = ctx.workerId && await ctx.mediaStore.openAttachment(source.mediaId, ctx.workerId, (meta) => {
+            if (!meta.contentType.startsWith("image/")) throw new Error("An album attachment must be an image");
+            if (meta.size > TELEGRAM_PHOTO_UPLOAD_LIMIT_BYTES) throw new Error("An album photo exceeds 10 MiB");
+          });
+          if (!stored) throw new Error("Album photo not found or expired");
+          const part = `album_photo_${index}`;
+          const fileName = stored.meta.fileName || `photo.${extensionForMime(stored.meta.contentType)}`;
+          uploads.push({ name: part, fileName, attachment: stored });
+          reference = `attach://${part}`;
+        }
+        media.push({ type: "photo", media: reference, ...(index === 0 && message.text ? { caption: message.text } : {}) });
       }
-      media.push({ type: "photo", media: reference, ...(index === 0 && message.text ? { caption: message.text } : {}) });
-    }
 
-    form.set("media", JSON.stringify(media));
-    type SentPhoto = { message_id: number };
-    const sent = hasUploads
-      ? await this.callMultipart<SentPhoto[]>(creds.botToken, "sendMediaGroup", form)
-      : await this.callJson<SentPhoto[]>(creds.botToken, "sendMediaGroup", { ...fields, media });
-    if (!Array.isArray(sent) || sent.length !== media.length ||
-      !sent.every((photo) => Number.isSafeInteger(photo?.message_id) && photo.message_id >= 0)) {
-      throw new PlatformApiError({
-        platform: "telegram", message: "Telegram sendMediaGroup returned an incomplete result",
-        retryable: false, deliveryState: "unknown",
-      });
+      type SentPhoto = { message_id: number };
+      const sent = uploads.length
+        ? await this.callMultipart<SentPhoto[]>(creds.botToken, "sendMediaGroup", { ...fields, media }, uploads)
+        : await this.callJson<SentPhoto[]>(creds.botToken, "sendMediaGroup", { ...fields, media });
+      if (!Array.isArray(sent) || sent.length !== media.length ||
+        !sent.every((photo) => Number.isSafeInteger(photo?.message_id) && photo.message_id >= 0)) {
+        throw new PlatformApiError({
+          platform: "telegram", message: "Telegram sendMediaGroup returned an incomplete result",
+          retryable: false, deliveryState: "unknown",
+        });
+      }
+      const messageIds = sent.map((photo) => String(photo.message_id));
+      return { messageId: messageIds[0], messageIds };
+    } finally {
+      await Promise.all(uploads.map(({ attachment }) => attachment.release()));
     }
-    const messageIds = sent.map((photo) => String(photo.message_id));
-    return { messageId: messageIds[0], messageIds };
   }
 
   private async callJson<T>(botToken: string, method: string, body: unknown): Promise<T> {
@@ -727,12 +723,23 @@ export class TelegramAdapter implements ChannelAdapter {
     return this.parseResponse<T>(response, method);
   }
 
-  private async callMultipart<T>(botToken: string, method: string, form: FormData): Promise<T> {
+  private async callMultipart<T>(
+    botToken: string,
+    method: string,
+    fields: Record<string, unknown>,
+    files: MultipartAttachment[],
+  ): Promise<T> {
+    const multipartFields = new Map<string, string>();
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined || value === null) continue;
+      multipartFields.set(key, typeof value === "object" ? JSON.stringify(value) : String(value));
+    }
+    const multipart = createMultipartBody(multipartFields, files);
     let response: Response;
     try {
       response = await this.fetchImpl(`${TELEGRAM_API_BASE}/bot${botToken}/${method}`, {
         method: "POST",
-        body: form,
+        ...multipart,
         signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
       });
     } catch (error) {
