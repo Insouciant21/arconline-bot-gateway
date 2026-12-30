@@ -37,6 +37,7 @@ type gateway struct {
 	media                  *mediaStore
 	qq                     *qqClient
 	tg                     *telegramClient
+	platforms              map[string]platformAdapter
 	imageHost              markdownImageHost
 	transfers              chan struct{}
 	keys                   deliveryKeys
@@ -64,6 +65,7 @@ func newGatewayService(repo *repository, media *mediaStore, qq *qqClient) *gatew
 	if g.privateWorkers {
 		g.workerAPI = &http.Client{CheckRedirect: qq.api.CheckRedirect}
 	}
+	g.registerPlatforms()
 	return g
 }
 
@@ -77,7 +79,7 @@ func (g *gateway) routes() http.Handler {
 	mux.HandleFunc("POST /webhooks/{platform}/{botId}", g.webhook)
 	mux.HandleFunc("GET /v1/bots", g.requireWorker(g.visibleBots))
 	mux.HandleFunc("POST /v1/media", g.requireWorker(g.upload))
-	mux.HandleFunc("POST /v1/media/inbound", g.requireWorker(g.downloadTelegram))
+	mux.HandleFunc("POST /v1/media/inbound", g.requireWorker(g.downloadInbound))
 	mux.HandleFunc("POST /v1/replies", g.requireWorker(g.reply))
 	mux.HandleFunc("POST /v1/bots/{botId}/messages", g.requireWorker(g.send))
 	mux.HandleFunc("POST /v1/bots/{botId}/actions", g.requireWorker(g.action))

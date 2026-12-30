@@ -48,20 +48,32 @@ func (g *gateway) routeInbound(ctx context.Context, bot botRecord, event inbound
 		}
 		return
 	}
-	head, rest := splitToken(event.text)
+	decision := matchMessageRoute(table, bot, event.scene, event.text)
+	tagCode(ctx, decision.code, decision.outcome)
+	if decision.worker.id != "" {
+		g.dispatchInbound(ctx, table, bot, decision.worker, event, decision.command)
+	} else if decision.reply != "" {
+		g.directReply(ctx, bot, event, decision.reply)
+	}
+}
+
+type messageRouteDecision struct {
+	code, outcome, reply string
+	worker               workerRecord
+	command              *inboundCommand
+}
+
+func matchMessageRoute(table routeTable, bot botRecord, scene, text string) messageRouteDecision {
+	head, rest := splitToken(text)
 	head = strings.ToLower(head)
-	routes, fallback, _ := table.sceneRoutes(event.scene)
+	routes, fallback, _ := table.sceneRoutes(scene)
 	if bot.platform == "telegram" && startHead.MatchString(head) && rest != "" {
-		if worker := table.startOwner(event.scene, rest); worker.id != "" {
-			tagCode(ctx, "ROUTE_START_LINK", "")
-			g.dispatchInbound(ctx, table, bot, worker, event, makeCommand("start", rest, "/start"))
-			return
+		if worker := table.startOwner(scene, rest); worker.id != "" {
+			return messageRouteDecision{code: "ROUTE_START_LINK", worker: worker, command: makeCommand("start", rest, "/start")}
 		}
 	}
 	if oneOf(head, "/help", "help", "/start") || bot.platform == "telegram" && strings.HasPrefix(head, "/start@") {
-		tagCode(ctx, "ROUTE_BOT_HELP", "")
-		g.directReply(ctx, bot, event, table.botHelp(bot, event.scene, routes, fallback))
-		return
+		return messageRouteDecision{code: "ROUTE_BOT_HELP", reply: table.botHelp(bot, scene, routes, fallback)}
 	}
 	for _, route := range routes {
 		if route.Trigger != head {
@@ -69,47 +81,51 @@ func (g *gateway) routeInbound(ctx context.Context, bot botRecord, event inbound
 		}
 		worker := table.workers[route.WorkerID]
 		if route.Kind == "alias" {
-			tagCode(ctx, "ROUTE_ALIAS", "")
-			g.dispatchInbound(ctx, table, bot, worker, event, makeCommand(*route.CommandName, rest, route.Trigger))
-			return
+			return messageRouteDecision{code: "ROUTE_ALIAS", worker: worker, command: makeCommand(*route.CommandName, rest, route.Trigger)}
 		}
 		sub, args := splitToken(rest)
 		name := commandToken(sub)
 		if oneOf(name, "", "help") {
-			tagCode(ctx, "ROUTE_WORKER_HELP", "")
-			g.directReply(ctx, bot, event, workerHelp(worker, routes, event.scene))
-		} else if name, ok := g.checkCommand(ctx, bot, event, worker, name, route.Trigger+" "+name); ok {
-			tagCode(ctx, "ROUTE_PREFIX", "")
-			g.dispatchInbound(ctx, table, bot, worker, event, makeCommand(name, args, route.Trigger))
+			return messageRouteDecision{code: "ROUTE_WORKER_HELP", reply: workerHelp(worker, routes, scene)}
 		}
-		return
+		return matchWorkerCommand(worker, scene, name, args, route.Trigger, route.Trigger+" "+name, "ROUTE_PREFIX")
 	}
 	worker := table.workers[fallback]
 	if worker.id == "" {
-		tagCode(ctx, "ROUTE_NO_WORKER", "skipped")
-		if event.scene == "c2c" && head != "" {
-			g.directReply(ctx, bot, event, unknownCommand)
+		result := messageRouteDecision{code: "ROUTE_NO_WORKER", outcome: "skipped"}
+		if scene == "c2c" && head != "" {
+			result.reply = unknownCommand
 		}
-		return
+		return result
 	}
-	var command *inboundCommand
 	if name := commandToken(head); strings.HasPrefix(head, "/") && name != "" {
 		for _, grant := range table.grants {
 			if grant.workerID == worker.id && !grant.exposeAliases && findCommand(worker.manifest, name) != nil {
-				if event.scene == "c2c" {
-					g.directReply(ctx, bot, event, unknownCommand)
+				result := messageRouteDecision{code: "ROUTE_ALIAS_HIDDEN", outcome: "skipped"}
+				if scene == "c2c" {
+					result.reply = unknownCommand
 				}
-				return
+				return result
 			}
 		}
-		name, ok := g.checkCommand(ctx, bot, event, worker, name, "/"+name)
-		if !ok {
-			return
-		}
-		command = makeCommand(name, rest, "*")
+		return matchWorkerCommand(worker, scene, name, rest, "*", "/"+name, "ROUTE_DEFAULT")
 	}
-	tagCode(ctx, "ROUTE_DEFAULT", "")
-	g.dispatchInbound(ctx, table, bot, worker, event, command)
+	return messageRouteDecision{code: "ROUTE_DEFAULT", worker: worker}
+}
+
+func matchWorkerCommand(worker workerRecord, scene, name, args, route, display, code string) messageRouteDecision {
+	spec := findCommand(worker.manifest, name)
+	if !commandInScene(spec, scene) {
+		result := messageRouteDecision{code: "ROUTE_COMMAND_SCENE_FORBIDDEN", outcome: "skipped"}
+		if scene == "c2c" {
+			result.reply = "指令 " + display + " 不支持在当前场景使用。"
+		}
+		return result
+	}
+	if spec != nil {
+		name = spec.Name
+	}
+	return messageRouteDecision{code: code, worker: worker, command: makeCommand(name, args, route)}
 }
 
 func (g *gateway) boundEventRecipient(ctx context.Context, table routeTable, bot botRecord, event *inboundEvent) workerRecord {
@@ -140,20 +156,6 @@ func (g *gateway) boundEventRecipient(ctx context.Context, table routeTable, bot
 	return workerRecord{}
 }
 
-func (g *gateway) checkCommand(ctx context.Context, bot botRecord, event inboundEvent, worker workerRecord, name, display string) (string, bool) {
-	spec := findCommand(worker.manifest, name)
-	if !commandInScene(spec, event.scene) {
-		if event.scene == "c2c" {
-			g.directReply(ctx, bot, event, "指令 "+display+" 不支持在当前场景使用。")
-		}
-		return "", false
-	}
-	if spec != nil {
-		return spec.Name, true
-	}
-	return name, true
-}
-
 func (g *gateway) directReply(ctx context.Context, bot botRecord, event inboundEvent, text string) {
 	current, err := g.repo.bot(ctx, bot.id)
 	if err != nil || !current.enabled || current.credentials != bot.credentials || !event.expiresAt.IsZero() && !event.expiresAt.After(time.Now()) {
@@ -163,13 +165,11 @@ func (g *gateway) directReply(ctx context.Context, bot botRecord, event inboundE
 	message := wireObject{property("type", "text"), property("text", text)}
 	authorize := func() apiResponse { return apiResponse{} }
 	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (text)", alertInstance: bot.createdAt, MessageCount: 1})
-	var result apiResponse
-	if bot.platform == "qq" {
-		result = g.sendQQ(ctx, workerIdentity{}, bot, target, message, authorize)
+	if send := g.platforms[bot.platform].send; send != nil {
+		span.finishPlatform(send(ctx, workerIdentity{}, bot, target, message, authorize))
 	} else {
-		result = g.sendTelegram(ctx, workerIdentity{}, bot, target, message, authorize)
+		span.finishPlatform(deliveryFailed("Unsupported delivery platform"))
 	}
-	span.finishPlatform(result)
 }
 
 func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot botRecord, worker workerRecord, event inboundEvent, command *inboundCommand) {
@@ -216,6 +216,7 @@ func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot bot
 		BotID: bot.id, Platform: bot.platform, WorkerID: worker.id, Scene: event.scene, ConversationID: event.conversation,
 		SenderID: event.sender.ID, ReplyTo: event.messageID, EventID: event.replyEvent, PrivateReplyUser: event.privateUser,
 		ExpiresAt: expiry.UnixMilli(), MaxMessages: event.maxMessages, TraceID: inboundTrace(ctx), ThreadID: event.thread}
+	p.AttachmentURLs = event.attachmentURLs
 	for _, attachment := range event.attachments {
 		if id, ok := attachment["fileId"].(string); ok && id != "" && !oneOf(id, p.FileIDs...) {
 			p.FileIDs = append(p.FileIDs, id)
@@ -258,9 +259,13 @@ func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot bot
 	envelope := map[string]any{"version": 1, "deliveryId": event.id, "timestamp": now.UTC().Format(apiTimeLayout),
 		"bot": map[string]string{"id": bot.id, "platform": bot.platform}, "event": body, "reply": reply}
 	var outcome workerOutcome
+	var answer callbackAnswer
 	_, _, _, err = g.postWorker(ctx, worker, "event", event.id, envelope, func(payload wireObject) bool {
 		var valid bool
 		outcome, valid = parseWorkerOutcome(payload, event.maxMessages)
+		if event.callbackFeedback != nil {
+			answer = telegramCallbackAnswer(payload.object("callbackAnswer"))
+		}
 		return valid
 	})
 	if err != nil {
@@ -269,6 +274,17 @@ func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot bot
 			g.failureNotice(ctx, identity, p, worker.name)
 		}
 		return
+	}
+	if event.callbackFeedback != nil {
+		if answer.text != "" {
+			allowed := func(current workerGrant) bool {
+				return current.inboundMode != "disabled" && oneOf(event.scene, current.allowedScenes...)
+			}
+			if g.authorizeDelivery(ctx, identity, bot, allowed).status != 0 {
+				answer = callbackAnswer{}
+			}
+		}
+		event.callbackFeedback <- answer
 	}
 	if !canReply {
 		return

@@ -1379,9 +1379,19 @@ samp,
 }
 
 .gw-form-grid m3e-text-field,
+.gw-form-grid m3e-textarea,
 .gw-form-grid m3e-number-field,
 .gw-form-grid m3e-dropdown {
   width: 100%;
+}
+
+.gw-debug-output {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.gw-debug-output[role="alert"] {
+  color: var(--md-sys-color-error);
 }
 
 .gw-form-row-2 {

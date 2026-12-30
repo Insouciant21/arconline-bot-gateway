@@ -19,6 +19,7 @@ type apiResponse struct {
 	body           any
 	unknown        bool
 	retryable      bool
+	consumed       int
 	noticeWait     <-chan struct{}
 }
 
@@ -203,6 +204,7 @@ type deliveryTarget struct {
 	scene, conversation, replyTo, eventID, streamID string
 	thread                                          int64
 	seq                                             int
+	textParts                                       []string
 }
 
 func deliveryFailed(message string) apiResponse {

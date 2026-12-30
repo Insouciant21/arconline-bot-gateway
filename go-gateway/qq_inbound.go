@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -23,6 +24,30 @@ var qqConversationEvents = []string{
 	"GROUP_ADD_ROBOT", "GROUP_DEL_ROBOT", "GROUP_MSG_RECEIVE", "GROUP_MSG_REJECT",
 	"GROUP_BOT_RECV_SCOPE_CHANGE", "GROUP_BOT_PROACTIVE_MSG_CHANGE", "GROUP_MEMBER_ROLE_CHANGE",
 	"GROUP_BOT_PERMISSION_CHANGE", "GROUP_MEMBER_ADD", "GROUP_MEMBER_DEL", "GROUP_MEMBER_REMOVE", "GROUP_JOIN_REQUEST",
+}
+
+func (g *gateway) readQQWebhook(w http.ResponseWriter, r *http.Request, bot botRecord) (int, any, *inboundEvent) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, webhookBodyMax))
+	if err != nil {
+		return 400, map[string]string{"error": "Could not read webhook body"}, nil
+	}
+	return g.qqWebhook(r, bot, raw)
+}
+
+func qqAttachmentURL(raw string) *url.URL {
+	if len(raw) > 2048 || raw == "" {
+		return nil
+	}
+	if strings.HasPrefix(raw, "//") {
+		raw = "https:" + raw
+	} else if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || !publicURL(parsed) || parsed.Fragment != "" {
+		return nil
+	}
+	return parsed
 }
 
 func qqSigningKey(secret string) ed25519.PrivateKey {
@@ -150,6 +175,16 @@ func (g *gateway) qqInbound(cred qqCredentials, frame wireObject, channelUser st
 			kind = "image"
 		}
 		attachment := map[string]any{"type": kind, "url": url}
+		if parsed := qqAttachmentURL(url); parsed != nil && len(in.attachmentURLs) < 16 {
+			ref := parsed.String()
+			if len(ref) <= 2048 {
+				if in.attachmentURLs == nil {
+					in.attachmentURLs = make(map[string]string)
+				}
+				id := "qq_" + sha256Hex(ref)
+				in.attachmentURLs[id], attachment["fileId"] = ref, id
+			}
+		}
 		optionalText(attachment, "mimeType", source, "content_type")
 		optionalText(attachment, "fileName", source, "filename")
 		for _, key := range []string{"size", "width", "height"} {

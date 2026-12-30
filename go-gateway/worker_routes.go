@@ -126,6 +126,10 @@ func (g *gateway) authorizeDelivery(ctx context.Context, worker workerIdentity, 
 
 func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRecord, target deliveryTarget, message wireObject, allowed func(workerGrant) bool) (result apiResponse) {
 	kind := message.text("type")
+	adapter := g.platforms[bot.platform]
+	if adapter.planText != nil && target.textParts == nil {
+		target.textParts = adapter.planText(message)
+	}
 	attachments := 0
 	if kind == "mediaGroup" {
 		attachments = messageCount(message)
@@ -134,7 +138,7 @@ func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRec
 		kind = message.text("mediaType")
 	}
 	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (" + kind + ")", alertInstance: bot.createdAt, BotID: bot.id, WorkerID: worker.id,
-		Platform: bot.platform, Scene: target.scene, MessageCount: messageCount(message), AttachmentCount: attachments})
+		Platform: bot.platform, Scene: target.scene, MessageCount: max(messageCount(message), len(target.textParts)), AttachmentCount: attachments})
 	defer func() { span.finishPlatform(result) }()
 	authorize := func() apiResponse {
 		return g.authorizeDelivery(ctx, worker, bot, allowed)
@@ -150,12 +154,8 @@ func (g *gateway) deliver(ctx context.Context, worker workerIdentity, bot botRec
 		message = append(wireObject(nil), message...)
 		message.set("extraBody", bound)
 	}
-	switch bot.platform {
-	case "qq":
-		return g.sendQQ(ctx, worker, bot, target, message, authorize)
-	case "telegram":
-		return g.sendTelegram(ctx, worker, bot, target, message, authorize)
-	default:
+	if adapter.send == nil {
 		return rejected("Unsupported delivery platform", false).response(bot.platform)
 	}
+	return adapter.send(ctx, worker, bot, target, message, authorize)
 }

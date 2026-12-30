@@ -27,7 +27,7 @@ var (
 	startPrefix = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,29}$`)
 )
 
-var supportedEvents = []string{"message.edited", "interaction.created", "conversation.updated"}
+var supportedEvents = []string{"message.edited", "interaction.created", "conversation.updated", "message.reaction"}
 
 type commandSpec struct {
 	Name        string   `json:"name"`

@@ -2,10 +2,45 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"io"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+func (g *gateway) readTelegramWebhook(w http.ResponseWriter, r *http.Request, bot botRecord) (int, any, *inboundEvent) {
+	secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+	cred, valid := g.repo.telegramCredentials(bot)
+	if !valid || secret == "" || !hmac.Equal([]byte(secret), []byte(cred.WebhookSecret)) {
+		return 401, map[string]string{"error": "Invalid webhook secret"}, nil
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, webhookBodyMax))
+	if err != nil {
+		return 400, map[string]string{"error": "Could not read webhook body"}, nil
+	}
+	frame, err := decodeWire(raw)
+	if err != nil {
+		return 400, map[string]string{"error": "Invalid JSON"}, nil
+	}
+	return 200, map[string]bool{"ok": true}, g.telegramInbound(cred, wireRecord(frame))
+}
+
+const telegramCallbackWait = 2 * time.Second
+
+type callbackAnswer struct {
+	text      string
+	showAlert bool
+}
+
+func telegramCallbackAnswer(body wireObject) callbackAnswer {
+	if !textField(body, "text", true, 200) || !booleanField(body, "showAlert") {
+		return callbackAnswer{}
+	}
+	return callbackAnswer{text: body.text("text"), showAlert: body.flag("showAlert")}
+}
 
 var (
 	telegramMention = regexp.MustCompile(`(?s)^@([A-Za-z0-9_]+)(?:\s+(.*))?$`)
@@ -102,6 +137,11 @@ func (g *gateway) telegramInbound(cred telegramCredentials, update wireObject) *
 	if !valid {
 		return nil
 	}
+	for _, key := range []string{"my_chat_member", "chat_join_request", "message_reaction"} {
+		if event := update.object(key); event != nil {
+			return g.telegramConversationEvent(id, key, event)
+		}
+	}
 	callback := update.object("callback_query")
 	msg := callback.object("message")
 	var kind, platformEvent string
@@ -143,8 +183,22 @@ func (g *gateway) telegramInbound(cred telegramCredentials, update wireObject) *
 		in.interaction = &interactionEvent{ID: id, Data: data}
 		date, dateOK := safeInteger(msg.get("date"))
 		in.noReply = dateOK && date == 0
+		feedback := make(chan callbackAnswer, 1)
+		in.callbackFeedback = feedback
 		in.ack = func(ctx context.Context) *deliveryError {
-			return g.tg.call(ctx, cred.BotToken, "answerCallbackQuery", map[string]any{"callback_query_id": id}, nil, nil)
+			fields := map[string]any{"callback_query_id": id}
+			timer := time.NewTimer(telegramCallbackWait)
+			defer timer.Stop()
+			select {
+			case answer := <-feedback:
+				if answer.text != "" {
+					fields["text"], fields["show_alert"] = answer.text, answer.showAlert
+				}
+			case <-timer.C:
+			}
+			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			return g.tg.call(ctx, cred.BotToken, "answerCallbackQuery", fields, nil, nil)
 		}
 		return in
 	}
@@ -175,5 +229,39 @@ func (g *gateway) telegramInbound(cred telegramCredentials, update wireObject) *
 	} else {
 		return nil
 	}
+	return in
+}
+
+func (g *gateway) telegramConversationEvent(updateID int64, key string, raw wireObject) *inboundEvent {
+	chat := raw.object("chat")
+	id, ok := safeInteger(chat.get("id"))
+	scene := telegramChat{Type: chat.text("type"), DirectMessages: chat.flag("is_direct_messages")}.scene()
+	if !ok || id == 0 || scene == "" {
+		return nil
+	}
+	eventID := "tg:" + strconv.FormatInt(updateID, 10)
+	in := &inboundEvent{id: eventID, kind: "conversation.updated", platformEvent: key, scene: scene,
+		messageID: eventID, conversation: strconv.FormatInt(id, 10), raw: raw, noReply: true, maxMessages: 20}
+	from := raw.object("from")
+	if key == "message_reaction" {
+		messageID, ok := safeInteger(raw.get("message_id"))
+		if !ok || messageID <= 0 {
+			return nil
+		}
+		in.kind, in.messageID = "message.reaction", strconv.FormatInt(messageID, 10)
+		from = raw.object("user")
+		if from == nil {
+			from = raw.object("actor_chat")
+			in.sender.Kind = "chat"
+		}
+	}
+	actor, ok := safeInteger(from.get("id"))
+	if !ok || actor == 0 {
+		return nil
+	}
+	in.sender.ID = strconv.FormatInt(actor, 10)
+	in.sender.Username = from.text("username")
+	in.sender.Name = firstText(from.text("title"), jsTrim(from.text("first_name")+" "+from.text("last_name")), in.sender.Username)
+	g.tg.rememberScene(id, scene)
 	return in
 }
