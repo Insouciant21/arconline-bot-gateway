@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/hmac"
-	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -31,6 +29,7 @@ type inboundEvent struct {
 	sender                                                                                 senderIdentity
 	thread                                                                                 int64
 	attachments                                                                            []map[string]any
+	attachmentURLs                                                                         map[string]string
 	mentions                                                                               []map[string]any
 	reference                                                                              map[string]string
 	raw                                                                                    wireObject
@@ -147,7 +146,8 @@ func (g *gateway) acceptInbound(ctx context.Context, bot botRecord, event *inbou
 
 func (g *gateway) webhook(w http.ResponseWriter, r *http.Request) {
 	platform := r.PathValue("platform")
-	if !oneOf(platform, "qq", "telegram") {
+	adapter, supported := g.platforms[platform]
+	if !supported {
 		tagCode(r.Context(), "WEBHOOK_UNSUPPORTED_PLATFORM", "")
 		writeJSON(w, 404, map[string]string{"error": "Unsupported platform"})
 		return
@@ -159,35 +159,7 @@ func (g *gateway) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tagRequest(r.Context(), bot.id, "", platform, "")
-	var cred telegramCredentials
-	if platform == "telegram" {
-		secret := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-		var valid bool
-		cred, valid = g.repo.telegramCredentials(bot)
-		if !valid || secret == "" || !hmac.Equal([]byte(secret), []byte(cred.WebhookSecret)) {
-			tagCode(r.Context(), "WEBHOOK_AUTH_FAILED", "")
-			writeJSON(w, 401, map[string]string{"error": "Invalid webhook secret"})
-			return
-		}
-	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, webhookBodyMax))
-	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": "Could not read webhook body"})
-		return
-	}
-	var status int
-	var response any
-	var event *inboundEvent
-	if platform == "qq" {
-		status, response, event = g.qqWebhook(r, bot, raw)
-	} else {
-		frame, err := decodeWire(raw)
-		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": "Invalid JSON"})
-			return
-		}
-		status, response, event = 200, map[string]bool{"ok": true}, g.telegramInbound(cred, wireRecord(frame))
-	}
+	status, response, event := adapter.webhook(w, r, bot)
 	if event != nil {
 		ctx := r.Context()
 		tagRequest(ctx, bot.id, "", platform, event.scene)

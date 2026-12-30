@@ -46,6 +46,8 @@ func (g *gateway) registerAdmin(mux *http.ServeMux) {
 		"POST /admin/bots":                      g.adminCreateBot,
 		"PATCH /admin/bots/{id}":                g.adminEditBot,
 		"GET /admin/bots/{id}/routes":           g.adminRoutesPreview,
+		"POST /admin/bots/{id}/simulate-route":  g.adminSimulateRoute,
+		"POST /admin/bots/{id}/test-send":       g.adminTestSend,
 		"POST /admin/bots/{id}/sync":            g.adminSyncBot,
 		"GET /admin/workers":                    g.adminListWorkers,
 		"POST /admin/workers":                   g.adminCreateWorker,

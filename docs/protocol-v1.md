@@ -121,6 +121,7 @@ Worker 返回 `HTTP 200` 合法 JSON：
   - 前缀调用（如 `/demo bind`）同样支持使用声明的子命令别名（如 `/demo <alias>`），但 Worker 收到的 `event.command.name` 始终是规范化后的主命令名（`bind`），且别名与主命令名共享同一 `scenes` 限制；
   - 当 Grant 关闭 `exposeAliases` 时，即使该 Worker 是 `default` / `exclusive` 兜底，也不会通过兜底重新暴露隐藏的顶层命令（隐藏命令只能走 `commandPrefix` + 子命令触发）。
 - `GET /admin/bots/:id/routes` 额外返回 `warnings` 数组：当 `inboundMode: "commands"` 的 Grant 因缺少前缀且关闭别名（或无可暴露别名）而不产生任何可用路由时，返回 `code: "NO_EFFECTIVE_ROUTES"` 诊断提示（不阻止保存，允许先建授权后补 Manifest）。
+- Go 管理台 Bot 卡片的「更多」菜单提供「路由模拟」和「测试发送」。`POST /admin/bots/:id/simulate-route` 接收 `{ "scene": "c2c", "text": "/demo help" }`，返回预计的 Worker 或网关回复，无实际投递。`POST /admin/bots/:id/test-send` 另需 `targetId`，可选 Telegram `threadId`，执行真实的纯文本主动发送。两者都使用管理台鉴权。
 
 ### 3.2 聊天事件投递：`X-Gateway-Action: event`
 
@@ -493,7 +494,7 @@ Telegram 按钮回调的 HTTP `200` 响应可以附带 `callbackAnswer`。例如
 
 ### 5.6 下载入站附件 `POST /v1/media/inbound`
 
-传入 `{ "replyToken": "rpl_eyJ...", "fileId": "..." }`，其中 `fileId` 取自同一事件的 `event.attachments[].fileId`。网关校验 Worker、Bot、场景和令牌有效期，成功后返回 `application/octet-stream` 二进制流。Telegram Bot Token 留在网关服务端，云端 Bot API 下载上限为 20 MiB。
+传入 `{ "replyToken": "rpl_eyJ...", "fileId": "..." }`，其中 `fileId` 取自同一事件的 `event.attachments[].fileId`。网关校验 Worker、Bot、场景和令牌有效期，成功后返回 `application/octet-stream` 二进制流。Telegram Bot Token 留在网关服务端，云端 Bot API 下载上限为 20 MiB。Go 网关也支持 QQ 公网附件，上限 100 MiB。QQ 附件的 URL 由入站事件签发，Worker 用同样的 `fileId` 请求即可。
 
 ### 5.7 常见错误码
 
