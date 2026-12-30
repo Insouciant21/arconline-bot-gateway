@@ -479,9 +479,11 @@ describe("Bot Gateway Protocol v1 & Multi-Platform Routing", () => {
     const harness = makeHarness(async (url, init) => {
       if (url.startsWith("https://api.telegram.org/bot123456:ABCDEFGHIJKLMNOPQRSTUVWX/")) {
         const method = url.split("/").pop()!;
-        const body = init?.body instanceof FormData
-          ? { formKeys: [...init.body.keys()], chatId: init.body.get("chat_id"), caption: init.body.get("caption") }
-          : JSON.parse(String(init?.body || "{}"));
+        const request = new Request(url, init);
+        const form = request.headers.get("content-type")?.startsWith("multipart/form-data") ? await request.formData() : null;
+        const body = form
+          ? { formKeys: [...form.keys()], chatId: form.get("chat_id"), caption: form.get("caption") }
+          : await request.json();
         tgCalls.push({ method, body });
         return Response.json({ ok: true, result: { message_id: 900 + tgCalls.length } });
       }

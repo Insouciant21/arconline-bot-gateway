@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createGatewayApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { validateWorkerEventResponse } from "../src/protocol/types.js";
@@ -9,7 +9,7 @@ import { validateWorkerEventResponse } from "../src/protocol/types.js";
 const photos = Array.from({ length: 10 }, (_, i) => ({ url: `https://images.example.com/photo-${i}.png` }));
 const album = { type: "mediaGroup", media: photos.slice(0, 2), text: "两张图" };
 
-function setup(fetchAlbum?: () => Response, mediaDir?: string) {
+function setup(fetchAlbum?: (init?: RequestInit) => Response | Promise<Response>, mediaDir?: string) {
   const calls: Array<{ method: string; body: RequestInit["body"] }> = [];
   const gateway = createGatewayApp({
     config: loadConfig({ DB_PATH: ":memory:", MASTER_KEY: "fixture", ADMIN_SECRET: "fixture", MEDIA_DIR: mediaDir }),
@@ -20,8 +20,11 @@ function setup(fetchAlbum?: () => Response, mediaDir?: string) {
       calls.push({ method, body });
       if (method === "sendMessage") return Response.json({ ok: true, result: { message_id: 99 } });
       expect(method).toBe("sendMediaGroup");
-      if (fetchAlbum) return fetchAlbum();
-      const media = body instanceof FormData ? JSON.parse(String(body.get("media"))) : JSON.parse(String(body)).media;
+      if (fetchAlbum) return fetchAlbum(init);
+      const request = new Request(url, init);
+      const media = typeof body === "string"
+        ? (await request.json()).media
+        : JSON.parse(String((await request.formData()).get("media")));
       return Response.json({ ok: true, result: media.map((_: unknown, index: number) => ({ message_id: index + 1 })) });
     },
   });
@@ -86,7 +89,14 @@ it("sends ten URLs in one JSON call, with a caption and every Telegram message I
 
 it("combines a private disk-cached photo and URL in multipart without bypassing media ownership", async () => {
   const directory = await mkdtemp(join(tmpdir(), "gateway-album-test-"));
-  const gateway = setup(undefined, directory);
+  let form: FormData | undefined;
+  const gateway = setup(async (init) => {
+    const request = new Request("https://fixture.example.com", init);
+    const body = await request.arrayBuffer();
+    expect(new Headers(init?.headers).get("content-length")).toBe(String(body.byteLength));
+    form = await new Response(body, { headers: request.headers }).formData();
+    return Response.json({ ok: true, result: [{ message_id: 1 }, { message_id: 2 }] });
+  }, directory);
   try {
     const bytes = Uint8Array.of(10, 20, 30, 40);
     const photo = await gateway.upload(bytes);
@@ -96,18 +106,60 @@ it("combines a private disk-cached photo and URL in multipart without bypassing 
     expect((await gateway.push({ ...album, media: [photo, document] })).status).toBe(422);
     expect(gateway.calls).toHaveLength(0);
 
-    const response = await gateway.push({ ...album, media: [photo, photos[1]], extraBody: { album_photo_0: "ignored" } });
+    const response = await gateway.push({ ...album, media: [photo, photos[1]], extraBody: {
+      album_photo_0: "ignored", disable_notification: true,
+    } });
     expect(response.status).toBe(200);
     expect(gateway.calls).toHaveLength(1);
-    const form = gateway.calls[0].body as FormData;
-    expect(JSON.parse(String(form.get("media")))).toEqual([
+    expect(form?.getAll("album_photo_0")).toHaveLength(1);
+    expect(form?.get("message_thread_id")).toBe("52");
+    expect(form?.get("disable_notification")).toBe("true");
+    expect(JSON.parse(String(form?.get("media")))).toEqual([
       { type: "photo", media: "attach://album_photo_0", caption: album.text },
       { type: "photo", media: photos[1].url },
     ]);
-    const attachment = form.get("album_photo_0") as File;
+    const attachment = form?.get("album_photo_0") as File;
     expect(attachment.name).toBe("photo.png");
+    expect(attachment.type).toBe("image/png");
     expect(new Uint8Array(await attachment.arrayBuffer())).toEqual(bytes);
   } finally {
+    gateway.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it("streams disk attachments for concurrent sends after the cache entry expires", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "gateway-album-readers-"));
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  let sends = 0;
+  const gateway = setup(async (init) => {
+    await (sends++ === 0 ? first.promise : second.promise);
+    const request = new Request("https://fixture.example.com", init);
+    const part = (await request.formData()).get("album_photo_0") as File;
+    expect(new Uint8Array(await part.arrayBuffer())).toEqual(bytes);
+    return Response.json({ ok: true, result: [{ message_id: 1 }, { message_id: 2 }] });
+  }, directory);
+  const bytes = Uint8Array.of(1, 2, 3, 4);
+  const requests: Promise<Response>[] = [];
+  try {
+    const photo = await gateway.upload(bytes);
+    const message = { ...album, media: [photo, photos[1]] };
+    requests.push(gateway.push(message), gateway.push(message));
+    await vi.waitFor(() => expect(sends).toBe(2));
+    gateway.mediaStore.pruneExpired(Date.now() + 600_000);
+    expect(await gateway.mediaStore.getForWorker(photo.mediaId, "worker")).toBeNull();
+    expect(await readdir(directory)).toEqual([]);
+
+    first.resolve();
+    expect((await requests[0]).status).toBe(200);
+
+    second.resolve();
+    expect((await requests[1]).status).toBe(200);
+  } finally {
+    first.resolve();
+    second.resolve();
+    await Promise.allSettled(requests);
     gateway.close();
     await rm(directory, { recursive: true, force: true });
   }

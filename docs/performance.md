@@ -2,11 +2,11 @@
 
 优化前，`POST /v1/media` 在内存中收齐分块，合并成一个 Buffer，再同步写盘。`GET` 和 `HEAD /media/:token` 都会同步读取整份文件。并发传输时，这些操作会抬高网关 RSS 并阻塞事件循环。
 
-磁盘模式现在边接收边写入，上传成功后才登记缓存；超限和中断会删除未完成的文件。`GET` 使用带背压的文件流；`HEAD` 校验文件存在后直接返回元数据。QQ 和 Telegram 仍可按需异步读取完整 Buffer。
+磁盘模式现在边接收边写入，上传成功后才登记缓存。超限和中断会删除未完成的文件。`GET` 使用带背压的文件流，`HEAD` 校验文件存在后直接返回元数据。QQ 投递按需异步读取完整 Buffer。
 
 ## 同一环境对照
 
-Linux、Node.js v26.15.1、真实回环 HTTP、临时磁盘缓存。每次启动独立的网关进程，依次做 3 批 `POST`、`HEAD` 和 `GET`，每批并发 6 个 13 MiB 文件；期间每约 10 ms 发送 `/health` 请求。下表取 5 次独立运行的中位数，基线为 `63bb0f5`。
+Linux、Node.js v26.15.1、真实回环 HTTP、临时磁盘缓存。每次启动独立的网关进程，依次做 3 批 `POST`、`HEAD` 和 `GET`，每批并发 6 个 13 MiB 文件。每次 `/health` 请求结束后等待 10 ms 再采样。下表取 5 次独立运行的中位数，基线为 `63bb0f5`。
 
 | 指标 | 基线 | 流式磁盘缓存 |
 | --- | ---: | ---: |
@@ -25,3 +25,22 @@ for trial in 1 2 3 4 5; do node scripts/bench-media.mjs; done
 ```
 
 结果反映本地网关的磁盘缓存和 HTTP 开销。QQ COS、Telegram 和远端 Worker 的网络及服务处理时间在压测范围之外。
+
+## Telegram 附件投递
+
+Telegram 的单附件和照片相册使用流式 multipart。有缓存文件时，网关按 256 KiB 分块读取，发送完成后关闭文件句柄。缓存条目在发送期间过期时，已打开的句柄仍可读完文件。相册的图片类型和大小在发送前校验。
+
+Linux、Node.js v26.15.1、临时磁盘缓存。先上传 10 张 8 MiB 的测试图片，再用真实回环 HTTP 向 Telegram 替身投递 5 批相册，每批并发 4 个相册。基线 `c9b6cbd` 与优化版分别启动独立进程交替运行，取各 5 次运行的中位数。
+
+| 指标 | 基线 | 流式 Telegram 投递 |
+| --- | ---: | ---: |
+| 网关进程峰值 RSS | 929.96 MiB | 177.76 MiB |
+| 网关事件循环延迟 P95 | 33.78 ms | 6.72 ms |
+| 相册投递 P95 | 593.37 ms | 328.80 ms |
+
+```bash
+pnpm exec tsc -p tsconfig.json
+for trial in 1 2 3 4 5; do node scripts/bench-telegram-media.mjs; done
+```
+
+投递耗时包含网关处理和回环 HTTP 传输。生产环境的 Telegram 网络延迟和限流会影响实际耗时。
