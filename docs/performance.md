@@ -44,3 +44,21 @@ for trial in 1 2 3 4 5; do node scripts/bench-telegram-media.mjs; done
 ```
 
 投递耗时包含网关处理和回环 HTTP 传输。生产环境的 Telegram 网络延迟和限流会影响实际耗时。
+
+## Go QQ 文件投递验证
+
+基线是已流式化的 TypeScript `11d5b20`。两版使用同一份由 TypeScript 创建的 SQLite 数据、回环 HTTP 和 QQ/COS 替身。测试机为 WSL2 x86-64、Ryzen 9 7940HX，运行 Node.js 26.15.1 与 Go 1.27.5。每次启动独立进程，cgroup 内存上限为 256 MiB。每批并发中转两份 50 MiB 外链文件，每次发送 24 条，每版分别启动 3 次并交替运行。表中取各指标的中位数。
+
+| ext4 临时目录 | TypeScript | Go |
+| --- | ---: | ---: |
+| 空闲 RSS | 81.2 MiB | 15.4 MiB |
+| 进程峰值 RSS | 168.4 MiB | 20.9 MiB |
+| cgroup 内存峰值（含页缓存） | 219.1 MiB | 144.6 MiB |
+| 外链下载 P95 | 2,152.4 ms | 1,962.0 ms |
+| 分片上传及合并 P95 | 213.1 ms | 170.3 ms |
+| 端到端发送 P95 | 2,534.3 ms | 2,123.3 ms |
+| OOM 次数 | 0 | 0 |
+
+ext4 试验的尾延迟主要发生在下载写盘阶段。将临时目录移到 tmpfs 后，两版 cgroup 的 I/O 等待均为 0，TypeScript 发送 P95 为 600.7 ms，Go 为 286.1 ms。Go 在下载写盘时计算全量 MD5、SHA-1 和前缀 MD5，省掉上传前的一次整文件读取。改动前 Go 在同样的 tmpfs 试验中发送 P95 为 309.3 ms。
+
+Go 进程当前只承担文件投递，TypeScript 进程运行完整网关和请求监控。测试使用模拟上游，生产延迟及完整迁移后的内存需要在 VPS 上重测。
