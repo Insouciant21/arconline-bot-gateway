@@ -74,6 +74,13 @@ func (m *requestMonitor) enqueue(record requestRecord) {
 		}
 		m.order = append(m.order, record.ID)
 	}
+	if record.Timings != nil {
+		copied := make(map[string]float64, len(record.Timings))
+		for k, v := range record.Timings {
+			copied[k] = v
+		}
+		record.Timings = copied
+	}
 	m.pending[record.ID] = record
 }
 
