@@ -11,6 +11,7 @@ import type { CanonicalEventEnvelope } from "../src/protocol/types.js";
 
 it("correlates concurrent webhooks with downstream results using protected, redacted records", async () => {
   const delayed = Promise.withResolvers<Response>();
+  const firstReplyGate = Promise.withResolvers<void>();
   const pending: Promise<void>[] = [];
   let deferredToken = "";
   const webhookSecret = "fixture-webhook-secret";
@@ -25,11 +26,21 @@ it("correlates concurrent webhooks with downstream results using protected, reda
         if (envelope.event.messageId === "71") return delayed.promise;
         if (envelope.event.messageId === "73") {
           deferredToken = envelope.reply.token;
-          return Response.json({ action: "defer" }, { status: 202 });
+          return Response.json({ action: "defer", pendingNotice: {
+            delayMs: 30_000, message: { type: "text", text: "private-pending-notice" },
+          } }, { status: 202 });
         }
         return Response.json({ action: "reply", messages: [{ type: "text", text: "private-reply-body" }] });
       }
       expect(String(url)).toContain("https://api.telegram.org/");
+      const { text } = JSON.parse(String(init?.body)) as { text: string };
+      if (text === "private-pending-notice") {
+        return Response.json({ ok: true, result: { message_id: 74 } });
+      }
+      if (text === "private-deferred-reply-a") await firstReplyGate.promise;
+      if (text.startsWith("private-deferred-reply-")) {
+        return Response.json({ ok: false, error_code: 400, description: "private-rejection" }, { status: 400 });
+      }
       return Response.json({ ok: false, error_code: 429, description: "private-upstream-error" }, { status: 429 });
     },
   });
@@ -89,19 +100,38 @@ it("correlates concurrent webhooks with downstream results using protected, reda
     const originalId = deferred.headers.get("x-request-id");
     await Promise.all(pending);
     expect(deferredToken).toBeTruthy();
-    const reply = await gateway.app.request("/v1/replies", {
+    const sendReply = (text: string) => gateway.app.request("/v1/replies", {
       method: "POST", headers: { authorization: `Bearer ${apiToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ replyToken: deferredToken, message: { type: "text", text: "private-deferred-reply" } }),
+      body: JSON.stringify({ replyToken: deferredToken, message: { type: "text", text } }),
     });
-    expect(reply.status).toBe(503);
-    const replyId = reply.headers.get("x-request-id");
-    expect(replyId).not.toBe(originalId);
-    const linkedTrace = await viaAdmin(`?requestId=${replyId}`);
+    const replies = Promise.all([sendReply("private-deferred-reply-a"), sendReply("private-deferred-reply-b")]);
+    try {
+      await vi.waitFor(async () => {
+        const running = await viaAdmin(`?requestId=${originalId}&kind=incoming&outcome=running`);
+        expect(running.count).toBe(2);
+      });
+    } finally {
+      firstReplyGate.resolve();
+      await replies;
+    }
+    const responses = await replies;
+    expect(responses.map((response) => response.status)).toEqual([422, 422]);
+    const replyIds = responses.map((response) => response.headers.get("x-request-id"));
+    expect(new Set([originalId, ...replyIds]).size).toBe(3);
+    const linkedTrace = await vi.waitFor(async () => {
+      const result = await viaAdmin(`?requestId=${replyIds[1]}`);
+      expect(result.records).toContainEqual(expect.objectContaining({ kind: "platform", outcome: "ok" }));
+      return result;
+    });
     expect(linkedTrace.traceId).toBe(originalId);
     expect(linkedTrace.records).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "worker", code: "WORKER_DEFERRED", requestId: originalId }),
-      expect.objectContaining({ kind: "incoming", code: "DELIVERY_RETRYABLE", requestId: replyId, traceId: originalId }),
-      expect.objectContaining({ kind: "platform", requestId: replyId, parentId: replyId, traceId: originalId }),
+      expect.objectContaining({ kind: "platform", outcome: "ok", requestId: originalId,
+        parentId: linkedTrace.records.find((record) => record.kind === "routing")?.id }),
+      ...replyIds.flatMap((replyId) => [
+        expect.objectContaining({ kind: "incoming", code: "DELIVERY_REJECTED", requestId: replyId, traceId: originalId }),
+        expect.objectContaining({ kind: "platform", outcome: "error", requestId: replyId, parentId: replyId, traceId: originalId }),
+      ]),
     ]));
     expect(await viaAdmin("?platform=telegram&botId=fixture-bot&workerId=fixture-worker&outcome=error&kind=worker"))
       .toMatchObject({ count: 1, records: [{ code: "WORKER_PROTOCOL_ERROR" }] });

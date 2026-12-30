@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { PlatformApiError, unsupportedMediaGroupError } from "../adapters/errors.js";
 import type { AdapterSendResult } from "../adapters/types.js";
@@ -6,7 +7,7 @@ import type { MediaStore } from "../media/store.js";
 import { replyMessageCount, type OutboundMessage, type ReplyTokenPayload } from "../protocol/types.js";
 
 interface NoticeState {
-  message: OutboundMessage;
+  fire: () => void;
   timer: ReturnType<typeof setTimeout> | null;
   /** True while a fire task for this notice is queued on session.chain or executing. */
   queued: boolean;
@@ -118,12 +119,22 @@ export class ReplyCoordinator {
     if (session.hasDeliveredReply || session.pendingNotice) return;
 
     const notice: NoticeState = {
-      message,
       timer: null,
       queued: false,
+      // A failed callback can re-arm the timer. The notice still belongs to the original routing span.
+      fire: AsyncLocalStorage.bind(() => {
+        notice.timer = null;
+        if (session.pendingNotice !== notice || notice.queued) return;
+        notice.queued = true;
+        void this.enqueueSend(session, bot, payload, message, "pendingNotice", notice)
+          .catch((error) => {
+            this.clearPausedNotice(session, notice);
+            console.warn("[gateway] pending notice failed:", error);
+          });
+      }),
     };
     session.pendingNotice = notice;
-    this.armPendingNoticeTimer(session, bot, payload, notice, delayMs);
+    this.armPendingNoticeTimer(notice, delayMs);
   }
 
   private clearPausedNotice(session: ReplySession, notice: NoticeState): void {
@@ -134,24 +145,9 @@ export class ReplyCoordinator {
     }
   }
 
-  private armPendingNoticeTimer(
-    session: ReplySession,
-    bot: BotRecord,
-    payload: ReplyTokenPayload,
-    notice: NoticeState,
-    delayMs: number,
-  ): void {
+  private armPendingNoticeTimer(notice: NoticeState, delayMs: number): void {
     if (notice.timer) clearTimeout(notice.timer);
-    notice.timer = setTimeout(() => {
-      notice.timer = null;
-      if (session.pendingNotice !== notice || notice.queued) return;
-      notice.queued = true;
-      void this.enqueueSend(session, bot, payload, notice.message, "pendingNotice", notice)
-        .catch((error) => {
-          this.clearPausedNotice(session, notice);
-          console.warn("[gateway] pending notice failed:", error);
-        });
-    }, Math.max(0, delayMs));
+    notice.timer = setTimeout(notice.fire, Math.max(0, delayMs));
     notice.timer.unref();
   }
 
@@ -290,7 +286,7 @@ export class ReplyCoordinator {
             if (session.hasDeliveredReply || session.hasUnconfirmedRealAttempt || session.sentCount >= session.maxMessages || session.expiresAt <= Date.now()) {
               this.clearPausedNotice(session, notice);
             } else if (session.pendingRealReplies === 0 && !notice.queued && !notice.timer) {
-              this.armPendingNoticeTimer(session, bot, payload, notice, 100);
+              this.armPendingNoticeTimer(notice, 100);
             }
           }
         }

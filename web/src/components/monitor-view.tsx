@@ -179,6 +179,11 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
     setCursors([]);
   }
 
+  function refreshRequests() {
+    setCursors([]);
+    setRefresh((current) => current + 1);
+  }
+
   const traceId = snapshot?.traceId ?? requestId;
   return (
     <M3eCard className="gw-entity-card" variant="outlined">
@@ -187,7 +192,7 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
           <M3eButton variant="text" size="small" onClick={() => showRequest("")}>返回请求列表</M3eButton>
           <strong>请求链路</strong><code>{traceId}</code>
           <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(traceId)}>复制 ID</M3eButton>
-          <M3eButton variant="outlined" size="small" onClick={() => setRefresh((n) => n + 1)}>刷新</M3eButton>
+          <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
         </div> : <>
           <div className="gw-monitor-filters">
             <label>时间 <select value={filters.hours} onChange={(e) => filterBy("hours", e.target.value)}>
@@ -224,7 +229,7 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
                 required value={search} onChange={(event) => setSearch(event.target.value)} />
               <button className="gw-monitor-trace" type="submit">查找</button>
             </form>
-            <M3eButton variant="outlined" size="small" onClick={() => setRefresh((n) => n + 1)}>刷新</M3eButton>
+            <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
           </div>
         </>}
         {snapshot && !requestId && <dl className="gw-monitor-metrics">

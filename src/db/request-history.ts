@@ -64,6 +64,7 @@ export class RequestHistory {
   read(filter: RequestFilter, windowMs: number) {
     const where = ["started_at >= ?"];
     const params: SQLInputValue[] = [Date.now() - windowMs];
+    // Resolve the trace before filtering its steps so a successful entry can show downstream errors.
     const trace = filter.requestId
       ? this.db.prepare("SELECT trace_id FROM request_history WHERE id = ?").get(filter.requestId)?.trace_id
         ?? filter.requestId
