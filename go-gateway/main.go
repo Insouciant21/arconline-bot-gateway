@@ -92,6 +92,7 @@ func run(qq *qqClient) error {
 				g.replies.pruneNoticeState(now)
 				retryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				_ = g.flushReplyStates(retryCtx)
+				_ = g.flushDeliveryResults(retryCtx)
 				cancel()
 			}
 		}
@@ -104,9 +105,9 @@ func run(qq *qqClient) error {
 	maintenance.Wait()
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer flushCancel()
-	replyErr := g.flushReplyStates(flushCtx)
+	deliveryErr := errors.Join(g.flushReplyStates(flushCtx), g.flushDeliveryResults(flushCtx))
 	g.monitor.flush(flushCtx)
-	return errors.Join(err, replyErr)
+	return errors.Join(err, deliveryErr)
 }
 
 func (g *gateway) serveUntilCanceled(ctx context.Context, server *http.Server, listener net.Listener) error {

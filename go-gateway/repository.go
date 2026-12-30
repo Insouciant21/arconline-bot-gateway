@@ -37,7 +37,7 @@ type qqCredentials struct {
 }
 
 type workerIdentity struct {
-	id, tokenHash string
+	id, tokenHash, createdAt string
 }
 
 func openRepository(path, masterKey string) (*repository, error) {
@@ -106,7 +106,7 @@ func migrateDatabase(db *sql.DB) error {
 func (r *repository) worker(ctx context.Context, bearer string) (workerIdentity, error) {
 	digest := sha256.Sum256([]byte(bearer))
 	worker := workerIdentity{tokenHash: hex.EncodeToString(digest[:])}
-	err := r.db.QueryRowContext(ctx, `SELECT id FROM workers WHERE api_token_hash = ? AND enabled = 1`, worker.tokenHash).Scan(&worker.id)
+	err := r.db.QueryRowContext(ctx, `SELECT id, created_at FROM workers WHERE api_token_hash = ? AND enabled = 1`, worker.tokenHash).Scan(&worker.id, &worker.createdAt)
 	return worker, err
 }
 

@@ -106,22 +106,24 @@ func (r *repository) hasWorker(ctx context.Context, worker workerIdentity) (bool
 	return found, err
 }
 
-func (r *repository) loadIdempotency(ctx context.Context, workerID, key string) (json.RawMessage, error) {
+func (r *repository) loadIdempotency(ctx context.Context, key activeDeliveryKey) (json.RawMessage, error) {
 	var value string
-	err := r.db.QueryRowContext(ctx, `SELECT response_json FROM outbound_idempotency
-		WHERE worker_id = ? AND idempotency_key = ? AND created_at >= ?`,
-		workerID, key, time.Now().Add(-eventRetention).UnixMilli()).Scan(&value)
+	err := r.db.QueryRowContext(ctx, `SELECT d.response_json FROM outbound_idempotency AS d
+		JOIN workers AS w ON w.id = d.worker_id
+		WHERE d.worker_id = ? AND w.created_at = ? AND d.idempotency_key = ? AND d.created_at >= ?`,
+		key.worker, key.workerCreatedAt, key.key, time.Now().Add(-eventRetention).UnixMilli()).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return json.RawMessage(value), err
 }
 
-func (r *repository) saveIdempotency(ctx context.Context, workerID, key string, value []byte) error {
+func (r *repository) saveIdempotency(ctx context.Context, key activeDeliveryKey, value []byte, completed time.Time) error {
+	// A Worker recreated under the same ID must never inherit results queued by its predecessor.
 	_, err := r.db.ExecContext(ctx, `INSERT INTO outbound_idempotency(worker_id, idempotency_key, response_json, created_at)
-		VALUES(?, ?, ?, ?)
+		SELECT id, ?, ?, ? FROM workers WHERE id = ? AND created_at = ?
 		ON CONFLICT(worker_id, idempotency_key) DO UPDATE SET response_json = excluded.response_json, created_at = excluded.created_at`,
-		workerID, key, string(value), time.Now().UnixMilli())
+		key.key, string(value), completed.UnixMilli(), key.worker, key.workerCreatedAt)
 	return err
 }
 
