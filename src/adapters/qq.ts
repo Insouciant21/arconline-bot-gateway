@@ -5,7 +5,7 @@ import type { BotRecord } from "../db/repositories.js";
 import { loadMarkdownImage, type MarkdownImageHost } from "../media/markdown-images.js";
 import type { PlatformAction } from "../protocol/actions.js";
 import type { BotCredentials, OutboundMediaMessage, OutboundMessage, QqCredentials, Scene } from "../protocol/types.js";
-import { qqMessagePath, type QqApiClient, type QqSendMessageOptions } from "../qq/client.js";
+import { qqMessagePath, type QqApiClient, type QqSendMessageOptions, type QqUploadSource } from "../qq/client.js";
 import type {
   AdapterSendContext,
   AdapterSendResult,
@@ -29,8 +29,9 @@ const QQ_SOFT_LIMIT_BYTES: Record<1 | 2 | 3 | 4, number> = {
   3: 20 * 1024 * 1024, // voice soft limit 20MB
   4: 200 * 1024 * 1024, // file soft limit 200MB (also hard limit)
 };
-const MAX_CHUNKED_DOWNLOAD_BYTES = 100 * 1024 * 1024; // 100MB memory cap per remote URL download
+const MAX_CHUNKED_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 const CHUNKED_DOWNLOAD_TIMEOUT_MS = 60_000;
+const MAX_ACTIVE_CHUNKED_TRANSFERS = 2;
 // Errors from `/files` URL pull indicating QQ could not fetch/relay the URL itself (as opposed to
 // rejecting the file's format/size/daily-quota): worth retrying over chunked upload from local bytes.
 const URL_PULL_TRANSPORT_FALLBACK_CODES = new Set([40093007, 850026, 850027, 40093001, 850012]);
@@ -166,6 +167,8 @@ export class QqAdapter implements ChannelAdapter {
   readonly maxReplyMessages = 5;
   /** QQ C2C passive replies allow at most 4 replies per msg_id; group default is 5. */
   static readonly c2cMaxReplyMessages = 4;
+  private activeChunkedTransfers = 0;
+  private readonly chunkedWaiters: Array<() => void> = [];
 
   constructor(private readonly qqClient: QqApiClient, private readonly imageHost?: MarkdownImageHost) {}
 
@@ -570,7 +573,7 @@ export class QqAdapter implements ChannelAdapter {
 
     if ("url" in message.media) {
       // Large/non-image media is unreliable via QQ URL pull (cross-border Cloudflare AMS routing drops
-      // large HTTP/2 streams). Fetch it into gateway memory and push directly via chunked COS upload.
+      // large HTTP/2 streams). Stage it locally and push it via chunked COS upload.
       const needsChunkedByType = message.mediaType === "file" || baseFileType !== 1;
       if (!needsChunkedByType) {
         try {
@@ -592,106 +595,98 @@ export class QqAdapter implements ChannelAdapter {
           console.warn("[gateway] QQ URL media upload rejected for external URL, downloading and uploading via chunked flow:", error instanceof Error ? error.message : error);
         }
       }
-      const { buffer, contentType, fileNameFromUrl } = await this.downloadRemoteMedia(message.media.url);
-      const ft = effectiveFileType(buffer.byteLength);
-      const resolvedName = message.fileName || fileNameFromUrl || defaultBinaryFileName(ft, contentType);
-      return this.uploadBufferChunked(creds, target, ft, buffer, resolvedName);
-    }
-
-    const stored = await (ctx.workerId
-      ? ctx.mediaStore.getForWorker(message.media.mediaId, ctx.workerId)
-      : ctx.mediaStore.get(message.media.mediaId));
-    if (!stored) {
-      throw new Error("Media not found or expired");
-    }
-
-    const size = stored.buffer.byteLength;
-    const fileType = effectiveFileType(size);
-    const resolvedName = message.fileName || stored.meta.fileName || undefined;
-
-    // Files (ZIP etc.) and anything above CHUNKED_UPLOAD_THRESHOLD_BYTES go straight to chunked upload:
-    // avoids Cloudflare AMS detour when QQ pulls URLs, and avoids base64 850012 proxy errors.
-    if (message.mediaType === "file" || size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
-      return this.uploadBufferChunked(
-        creds,
-        target,
-        fileType,
-        stored.buffer,
-        resolveFileName(size, resolvedName, stored.meta.contentType),
-      );
-    }
-
-    if (ctx.publicBaseUrl) {
-      const token = ctx.mediaStore.signDownloadToken(stored.meta.mediaId);
-      const signedUrl = `${ctx.publicBaseUrl}/media/${token}`;
-      try {
-        return await this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
-          fileType,
-          url: signedUrl,
-          ...(resolvedName ? { fileName: resolvedName } : {}),
-        });
-      } catch (error) {
-        // Upload stage (srv_send_msg=false) never delivered a message to the user; safe to fall back
-        // on transport/URL-fetch failures — never mask terminal business rejections (40093002 quota,
-        // 850019 format unsupported, 850031 size limit).
-        if (error instanceof PlatformApiError) {
-          const code = typeof error.platformCode === "number" ? error.platformCode : undefined;
-          const isUrlTransportError = code !== undefined && URL_PULL_TRANSPORT_FALLBACK_CODES.has(code);
-          if (!error.retryable && !isUrlTransportError) throw error;
+      const url = message.media.url;
+      return this.withChunkedTransfer(async () => {
+        const media = await this.qqClient.downloadMediaFile(url, MAX_CHUNKED_DOWNLOAD_BYTES, CHUNKED_DOWNLOAD_TIMEOUT_MS);
+        try {
+          const ft = effectiveFileType(media.size);
+          const name = message.fileName || media.fileNameFromUrl || defaultBinaryFileName(ft, media.contentType);
+          return await this.uploadChunked(creds, target, ft, media, name);
+        } finally {
+          await media.release();
         }
-        if (size > MAX_QQ_DIRECT_UPLOAD_BYTES) {
-          console.warn("[gateway] QQ URL media upload failed for small file, retrying via chunked upload:", error instanceof Error ? error.message : error);
-          return this.uploadBufferChunked(
-            creds,
-            target,
-            fileType,
-            stored.buffer,
-            resolveFileName(size, resolvedName, stored.meta.contentType),
-          );
-        }
-        console.warn("[gateway] QQ URL media upload failed, retrying with file_data:", error);
+      });
+    }
+
+    const stored = await ctx.mediaStore.openAttachment(message.media.mediaId, ctx.workerId || undefined);
+    if (!stored) throw new Error("Media not found or expired");
+
+    try {
+      const { size, contentType, mediaId } = stored.meta;
+      const fileType = effectiveFileType(size);
+      const resolvedName = message.fileName || stored.meta.fileName || undefined;
+      const uploadChunked = () => this.withChunkedTransfer(() => this.uploadChunked(
+        creds, target, fileType, stored.kind === "buffer" ? stored.buffer : { file: stored.file, size },
+        resolveFileName(size, resolvedName, contentType),
+      ));
+
+      if (message.mediaType === "file" || size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+        return await uploadChunked();
       }
-    }
 
-    if (size <= MAX_QQ_DIRECT_UPLOAD_BYTES) {
-      const finalName = resolvedName || defaultBinaryFileName(fileType, stored.meta.contentType);
-      try {
-        return await this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
-          fileType,
-          fileData: stored.buffer.toString("base64"),
-          fileName: finalName,
-        });
-      } catch (error) {
-        // Only transport/proxy errors on file_data benefit from switching to chunked upload;
-        // generic /files 5xx outages and terminal 4xx rejections must not be retried blindly.
-        if (error instanceof PlatformApiError && error.platformCode === 850012) {
-          return this.uploadBufferChunked(
-            creds,
-            target,
+      if (ctx.publicBaseUrl) {
+        const token = ctx.mediaStore.signDownloadToken(mediaId);
+        try {
+          return await this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
             fileType,
-            stored.buffer,
-            resolveFileName(size, resolvedName, stored.meta.contentType),
-          );
+            url: `${ctx.publicBaseUrl}/media/${token}`,
+            ...(resolvedName ? { fileName: resolvedName } : {}),
+          });
+        } catch (error) {
+          // Fall back on URL-pull transport errors. Surface terminal business rejections to the caller.
+          if (error instanceof PlatformApiError) {
+            const code = typeof error.platformCode === "number" ? error.platformCode : undefined;
+            const isUrlTransportError = code !== undefined && URL_PULL_TRANSPORT_FALLBACK_CODES.has(code);
+            if (!error.retryable && !isUrlTransportError) throw error;
+          }
+          if (size > MAX_QQ_DIRECT_UPLOAD_BYTES) {
+            console.warn("[gateway] QQ URL media upload failed for small file, retrying via chunked upload:", error instanceof Error ? error.message : error);
+            return await uploadChunked();
+          }
+          console.warn("[gateway] QQ URL media upload failed, retrying with file_data:", error);
         }
-        throw error;
       }
-    }
 
-    // 1MiB < size <= 5MiB without publicBaseUrl (or above) -> chunked upload directly.
-    return this.uploadBufferChunked(
-      creds,
-      target,
-      fileType,
-      stored.buffer,
-      resolveFileName(size, resolvedName, stored.meta.contentType),
-    );
+      if (size <= MAX_QQ_DIRECT_UPLOAD_BYTES) {
+        const buffer = stored.kind === "buffer" ? stored.buffer : await stored.file.readFile();
+        try {
+          return await this.qqClient.uploadFile(creds, target.scene, target.conversationId, {
+            fileType,
+            fileData: buffer.toString("base64"),
+            fileName: resolvedName || defaultBinaryFileName(fileType, contentType),
+          });
+        } catch (error) {
+          if (error instanceof PlatformApiError && error.platformCode === 850012) return await uploadChunked();
+          throw error;
+        }
+      }
+
+      return await uploadChunked();
+    } finally {
+      await stored.release();
+    }
   }
 
-  private async uploadBufferChunked(
+  private async withChunkedTransfer<T>(transfer: () => Promise<T>): Promise<T> {
+    if (this.activeChunkedTransfers < MAX_ACTIVE_CHUNKED_TRANSFERS) {
+      this.activeChunkedTransfers++;
+    } else {
+      await new Promise<void>((resolve) => this.chunkedWaiters.push(resolve));
+    }
+    try {
+      return await transfer();
+    } finally {
+      const next = this.chunkedWaiters.shift();
+      if (next) next();
+      else this.activeChunkedTransfers--;
+    }
+  }
+
+  private async uploadChunked(
     creds: QqCredentials,
     target: DeliveryTarget,
     fileType: 1 | 2 | 3 | 4,
-    buffer: Uint8Array,
+    source: QqUploadSource,
     fileName: string,
   ): Promise<string> {
     try {
@@ -700,7 +695,7 @@ export class QqAdapter implements ChannelAdapter {
         target.scene,
         target.conversationId,
         fileType,
-        buffer,
+        source,
         fileName,
       );
     } catch (error) {
@@ -728,9 +723,5 @@ export class QqAdapter implements ChannelAdapter {
         cause: error,
       });
     }
-  }
-
-  private async downloadRemoteMedia(url: string): Promise<{ buffer: Uint8Array; contentType: string; fileNameFromUrl?: string }> {
-    return this.qqClient.downloadMediaBuffer(url, MAX_CHUNKED_DOWNLOAD_BYTES, CHUNKED_DOWNLOAD_TIMEOUT_MS);
   }
 }

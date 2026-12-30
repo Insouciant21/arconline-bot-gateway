@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
+import { mkdtemp, open, rm, type FileHandle } from "node:fs/promises";
 import { isIP } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { finished } from "node:stream/promises";
 import { PlatformApiError } from "../adapters/errors.js";
 import { pickAllowedExtra } from "../adapters/extrabody.js";
 import type { QqCredentials, Scene } from "../protocol/types.js";
@@ -14,6 +19,7 @@ const SERVER_ERROR_MIN = 50_000_000;
 const SERVER_ERROR_MAX = 59_999_999;
 const MAX_SERVER_ERROR_RETRIES = 2;
 const DEFAULT_UPLOAD_PART_SIZE_BYTES = 5 * 1024 * 1024;
+const FILE_CHUNK_BYTES = 256 * 1024;
 const MD5_10M_PREFIX_BYTES = 10_002_432;
 const DEFAULT_PART_CONCURRENCY = 1;
 const MAX_PART_CONCURRENCY = 4;
@@ -78,9 +84,27 @@ export interface QqUploadFileOptions {
   uploadId?: string;
 }
 
+export type QqUploadSource = Uint8Array | { file: FileHandle; size: number };
+
+async function* readUploadRange(source: QqUploadSource, start: number, size: number, scratch?: Buffer) {
+  if (source instanceof Uint8Array) {
+    yield source.subarray(start, start + size);
+    return;
+  }
+  const end = start + size;
+  for (let position = start; position < end;) {
+    const length = Math.min(FILE_CHUNK_BYTES, end - position);
+    const chunk = scratch ?? Buffer.allocUnsafe(length);
+    const { bytesRead } = await source.file.read(chunk, 0, length, position);
+    if (bytesRead === 0) throw new Error("Unexpected end of QQ media file");
+    position += bytesRead;
+    yield chunk.subarray(0, bytesRead);
+  }
+}
+
 function parsePositiveInt(value: unknown, fallback: number): number {
   const n = typeof value === "string" && value.trim() !== "" ? Number(value) : typeof value === "number" ? value : NaN;
-  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
 }
 
 const QQ_RESERVED_BODY_KEYS = new Set([
@@ -270,15 +294,14 @@ export class QqApiClient {
   }
 
   /**
-   * Download a Worker-supplied public media URL into gateway memory so QQ does not have to fetch it
-   * cross-border through Cloudflare (which drops large streams via AMS edge routing). No auth headers
-   * are ever forwarded to the remote URL. Bounded by maxBytes and timeout.
+   * Stage a Worker-supplied public media URL on disk for the COS upload.
+   * The caller owns the file handle until it calls release.
    */
-  async downloadMediaBuffer(
+  async downloadMediaFile(
     url: string,
     maxBytes: number,
     timeoutMs = 60_000,
-  ): Promise<{ buffer: Uint8Array; contentType: string; fileNameFromUrl?: string }> {
+  ): Promise<{ file: FileHandle; size: number; contentType: string; fileNameFromUrl?: string; release(): Promise<void> }> {
     let currentUrl = url;
     let response: Response | null = null;
 
@@ -333,75 +356,84 @@ export class QqApiClient {
         deliveryState: "rejected",
       });
     }
-    const declaredLength = Number(response.headers.get("content-length") || 0);
-    if (declaredLength > maxBytes) {
-      await response.body?.cancel().catch(() => {});
-      throw new PlatformApiError({
-        platform: "qq",
-        message: `Media exceeds ${Math.floor(maxBytes / (1024 * 1024))}MB size limit`,
-        retryable: false,
-        deliveryState: "rejected",
-      });
-    }
-    // Stream with size enforcement instead of unbounded arrayBuffer() so chunked Content-Length-less responses can't OOM.
     const reader = response.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let received = 0;
-    if (reader) {
-      try {
+    let directory: string | undefined;
+    let file: FileHandle | undefined;
+    const release = async () => {
+      await file?.close().catch((error: NodeJS.ErrnoException) => {
+        console.warn("[gateway] Failed to close a QQ media download:", error.code);
+      });
+      if (directory) await rm(directory, { recursive: true, force: true }).catch((error: NodeJS.ErrnoException) => {
+        console.warn("[gateway] Failed to remove a QQ media download:", error.code);
+      });
+    };
+    const sizeError = () => new PlatformApiError({
+      platform: "qq",
+      message: `Media exceeds ${Math.floor(maxBytes / (1024 * 1024))}MB size limit`,
+      retryable: false,
+      deliveryState: "rejected",
+    });
+    try {
+      const declaredLength = Number(response.headers.get("content-length") || 0);
+      if (declaredLength > maxBytes) throw sizeError();
+
+      directory = await mkdtemp(join(tmpdir(), "gateway-qq-media-"));
+      file = await open(join(directory, "media"), "wx+", 0o600);
+      if (process.platform !== "win32") {
+        // The open descriptor keeps the file readable, and the OS reclaims it even after a crash.
+        await rm(directory, { recursive: true });
+        directory = undefined;
+      }
+
+      let received = 0;
+      if (reader) {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           received += value.byteLength;
-          if (received > maxBytes) {
-            await reader.cancel().catch(() => {});
-            throw new PlatformApiError({
-              platform: "qq",
-              message: `Media exceeds ${Math.floor(maxBytes / (1024 * 1024))}MB size limit`,
-              retryable: false,
-              deliveryState: "rejected",
-            });
+          if (received > maxBytes) throw sizeError();
+          // Finish writing each chunk before pulling the next one from the response.
+          let offset = 0;
+          while (offset < value.byteLength) {
+            const { bytesWritten } = await file.write(value, offset, value.byteLength - offset);
+            if (bytesWritten === 0) throw new Error("QQ media download write made no progress");
+            offset += bytesWritten;
           }
-          chunks.push(value);
         }
-      } catch (error) {
-        if (error instanceof PlatformApiError) throw error;
+      }
+      // Fetch decodes compressed bodies while Content-Length still describes the encoded bytes.
+      const contentEncoding = (response.headers.get("content-encoding") || "identity").trim().toLowerCase();
+      if (declaredLength > 0 && contentEncoding === "identity" && received !== declaredLength) {
         throw new PlatformApiError({
           platform: "qq",
-          message: `Media URL body stream failed: ${error instanceof Error ? error.message : String(error)}`,
+          message: `Media URL body length mismatch (expected ${declaredLength}, got ${received} bytes)`,
           retryable: true,
           deliveryState: "rejected",
-          cause: error,
         });
       }
-    }
-    // Note: Node fetch transparently decompresses gzip/br/deflate bodies while `Content-Length` still
-    // carries the COMPRESSED byte length — only compare lengths when the body is unencoded.
-    const contentEncoding = (response.headers.get("content-encoding") || "identity").trim().toLowerCase();
-    if (declaredLength > 0 && contentEncoding === "identity" && received !== declaredLength) {
+      const contentType = (response.headers.get("content-type") || "application/octet-stream").split(";")[0]!.trim().toLowerCase();
+      let fileNameFromUrl: string | undefined;
+      try {
+        const lastSeg = new URL(currentUrl).pathname.split("/").filter(Boolean).pop();
+        if (lastSeg) fileNameFromUrl = decodeURIComponent(lastSeg).replace(/[\r\n"]/g, "");
+      } catch {
+        // Ignore malformed path segments.
+      }
+      return { file, size: received, contentType, ...(fileNameFromUrl ? { fileNameFromUrl } : {}), release };
+    } catch (error) {
+      await release();
+      if (error instanceof PlatformApiError) throw error;
       throw new PlatformApiError({
         platform: "qq",
-        message: `Media URL body length mismatch (expected ${declaredLength}, got ${received} bytes)`,
+        message: `Failed to stage media URL for chunked upload: ${error instanceof Error ? error.message : String(error)}`,
         retryable: true,
         deliveryState: "rejected",
+        cause: error,
       });
+    } finally {
+      await reader?.cancel().catch(() => {});
+      reader?.releaseLock();
     }
-    const buffer = new Uint8Array(received);
-    let offset = 0;
-    for (const c of chunks) {
-      buffer.set(c, offset);
-      offset += c.byteLength;
-    }
-
-    const contentType = (response.headers.get("content-type") || "application/octet-stream").split(";")[0]!.trim().toLowerCase();
-    let fileNameFromUrl: string | undefined;
-    try {
-      const lastSeg = new URL(currentUrl).pathname.split("/").filter(Boolean).pop();
-      if (lastSeg) fileNameFromUrl = decodeURIComponent(lastSeg).replace(/[\r\n"]/g, "");
-    } catch {
-      // ignore malformed path segment
-    }
-    return { buffer, contentType, ...(fileNameFromUrl ? { fileNameFromUrl } : {}) };
   }
 
   /**
@@ -418,18 +450,28 @@ export class QqApiClient {
     scene: Scene,
     targetId: string,
     fileType: 1 | 2 | 3 | 4,
-    buffer: Uint8Array,
+    source: QqUploadSource,
     fileName: string,
   ): Promise<string> {
     const basePath = scene === "group"
       ? `/v2/groups/${encodeURIComponent(targetId)}`
       : `/v2/users/${encodeURIComponent(targetId)}`;
 
-    const md5 = createHash("md5").update(buffer).digest("hex");
-    const sha1 = createHash("sha1").update(buffer).digest("hex");
-    const md5_10m = createHash("md5")
-      .update(buffer.subarray(0, Math.min(buffer.byteLength, MD5_10M_PREFIX_BYTES)))
-      .digest("hex");
+    const size = source instanceof Uint8Array ? source.byteLength : source.size;
+    const md5 = createHash("md5");
+    const sha1 = createHash("sha1");
+    const prefixMd5 = createHash("md5");
+    let prefixRemaining = MD5_10M_PREFIX_BYTES;
+    const scratch = source instanceof Uint8Array ? undefined : Buffer.allocUnsafe(FILE_CHUNK_BYTES);
+    for await (const chunk of readUploadRange(source, 0, size, scratch)) {
+      md5.update(chunk);
+      sha1.update(chunk);
+      if (prefixRemaining > 0) {
+        const prefixSize = Math.min(prefixRemaining, chunk.byteLength);
+        prefixMd5.update(chunk.subarray(0, prefixSize));
+        prefixRemaining -= prefixSize;
+      }
+    }
 
     const prepare = await this.request<{
       upload_id?: string;
@@ -438,11 +480,11 @@ export class QqApiClient {
       upload_config?: { concurrency?: number; retry_timeout?: number; retry_delay?: number };
     } & QqErrorBody>(creds, `${basePath}/upload_prepare`, {
       file_type: fileType,
-      file_size: String(buffer.byteLength),
+      file_size: String(size),
       file_name: fileName,
-      md5,
-      sha1,
-      md5_10m,
+      md5: md5.digest("hex"),
+      sha1: sha1.digest("hex"),
+      md5_10m: prefixMd5.digest("hex"),
     }, { isUpload: true });
 
     if (!prepare.upload_id || !Array.isArray(prepare.parts) || prepare.parts.length === 0) {
@@ -476,9 +518,8 @@ export class QqApiClient {
     const parts: Array<{
       index: number;
       presignedUrl: string;
-      blockSize: number;
-      slice: Uint8Array;
-      md5: string;
+      start: number;
+      size: number;
     }> = [];
     for (let i = 0; i < sortedParts.length; i++) {
       const p = sortedParts[i]!;
@@ -505,7 +546,7 @@ export class QqApiClient {
         });
       }
       const blockSize = parsePositiveInt(p.block_size, defaultBlockSize);
-      if (cursor >= buffer.byteLength) {
+      if (cursor >= size) {
         throw new PlatformApiError({
           platform: "qq",
           message: `QQ upload_prepare returned more parts than file size requires (no message sent)`,
@@ -514,23 +555,21 @@ export class QqApiClient {
           deliveryState: "rejected",
         });
       }
-      const end = Math.min(buffer.byteLength, cursor + blockSize);
-      const slice = buffer.subarray(cursor, end);
+      const end = Math.min(size, cursor + blockSize);
       parts.push({
         index,
         presignedUrl: p.presigned_url,
-        blockSize: slice.byteLength,
-        slice,
-        md5: createHash("md5").update(slice).digest("hex"),
+        start: cursor,
+        size: end - cursor,
       });
       cursor = end;
     }
 
     // Full file must be covered exactly once (e.g. reject [0,1] part manifest for a 13MiB file that only slices 10MiB).
-    if (cursor !== buffer.byteLength) {
+    if (cursor !== size) {
       throw new PlatformApiError({
         platform: "qq",
-        message: `QQ upload_prepare parts do not cover full file (${cursor}/${buffer.byteLength} bytes) (no message sent)`,
+        message: `QQ upload_prepare parts do not cover full file (${cursor}/${size} bytes) (no message sent)`,
         status: 200,
         retryable: false,
         deliveryState: "rejected",
@@ -555,13 +594,13 @@ export class QqApiClient {
         if (fatalError) return;
         const part = parts[nextPart++]!;
         try {
-          await this.uploadPartWithRetry(part.presignedUrl, part.index, part.slice, maxRetries, retryDelayMs, retryDeadline);
+          const partMd5 = await this.uploadPartWithRetry(source, part, maxRetries, retryDelayMs, retryDeadline);
           await this.runUploadStepWithRetry(
             () => this.request(creds, `${basePath}/upload_part_finish`, {
               upload_id: uploadId,
               part_index: part.index,
-              block_size: String(part.blockSize),
-              md5: part.md5,
+              block_size: String(part.size),
+              md5: partMd5,
             }, { isUpload: true }),
             maxRetries,
             retryDelayMs,
@@ -629,37 +668,56 @@ export class QqApiClient {
   }
 
   private async uploadPartWithRetry(
-    presignedUrl: string,
-    partIndex: number,
-    slice: Uint8Array,
+    source: QqUploadSource,
+    part: { index: number; presignedUrl: string; start: number; size: number },
     maxRetries: number,
     retryDelayMs: number,
     retryDeadline: number,
-  ): Promise<void> {
+  ): Promise<string> {
     let lastErr: unknown;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (attempt > 0) {
         if (Date.now() >= retryDeadline) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(retryDelayMs * attempt, Math.max(0, retryDeadline - Date.now()))));
       }
+      const md5 = createHash("md5");
+      let readBytes = 0;
+      async function* readPart() {
+        for await (const chunk of readUploadRange(source, part.start, part.size)) {
+          md5.update(chunk);
+          readBytes += chunk.byteLength;
+          yield chunk;
+        }
+      }
+      const stream = Readable.from(readPart(), { objectMode: false, highWaterMark: 1 });
+      const settled = finished(stream, { cleanup: true }).catch(() => {});
       try {
-        const response = await this.fetchImpl(presignedUrl, {
+        const response = await this.fetchImpl(part.presignedUrl, {
           method: "PUT",
-          headers: { "content-length": String(slice.byteLength) },
-          body: slice as Uint8Array<ArrayBuffer>,
+          headers: { "content-length": String(part.size) },
+          body: Readable.toWeb(stream, { strategy: { highWaterMark: 0 } }) as ReadableStream<Uint8Array>,
+          duplex: "half",
+          redirect: "error",
           signal: AbortSignal.timeout(COS_PUT_TIMEOUT_MS),
         });
-        if (response.ok) return;
+        if (response.ok) {
+          await response.body?.cancel().catch(() => {});
+          if (readBytes !== part.size) throw new Error("COS PUT finished before the full part was read");
+          return md5.digest("hex");
+        }
         const text = await response.text().catch(() => "");
         lastErr = new Error(`COS PUT HTTP ${response.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
       } catch (error) {
         lastErr = error;
+      } finally {
+        stream.destroy();
+        await settled;
       }
     }
 
     throw new PlatformApiError({
       platform: "qq",
-      message: `QQ chunked upload part ${partIndex} failed after retries (no message sent): ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+      message: `QQ chunked upload part ${part.index} failed after retries (no message sent): ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
       retryable: true,
       deliveryState: "rejected",
       cause: lastErr,
