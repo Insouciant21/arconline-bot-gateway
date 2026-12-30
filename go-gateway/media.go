@@ -22,6 +22,8 @@ var (
 	errMissingMedia  = errors.New("media not found or expired")
 	mimePattern      = regexp.MustCompile(`^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$`)
 	unsafeFileName   = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
+	legacyMediaFile  = regexp.MustCompile(`^med_[a-f0-9]{32}$`)
+	staleMediaDir    = regexp.MustCompile(`^gateway-go-media-[0-9]{1,10}$`)
 )
 
 type mediaEntry struct {
@@ -31,10 +33,10 @@ type mediaEntry struct {
 }
 
 type fileSource struct {
-	file                    *os.File
-	size                    int64
-	name, contentType, path string
-	digests                 fileDigests
+	file                              *os.File
+	size                              int64
+	name, contentType, path, workerID string
+	digests                           fileDigests
 }
 
 func (s fileSource) close() {
@@ -67,6 +69,31 @@ func newMediaStore(parent string, maxBytes, maxTotal int64, ttl time.Duration) (
 }
 
 func (s *mediaStore) close() { _ = os.RemoveAll(s.dir) }
+
+func (s *mediaStore) reclaimOrphans() error {
+	parent := filepath.Dir(s.dir)
+	current := filepath.Base(s.dir)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		path := filepath.Join(parent, name)
+		switch {
+		case name != current && entry.IsDir() && staleMediaDir.MatchString(name):
+			err = os.RemoveAll(path)
+		case entry.Type().IsRegular() && legacyMediaFile.MatchString(name):
+			err = os.Remove(path)
+		default:
+			continue
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
 
 func mediaContentType(raw string) (string, bool) {
 	value, _, _ := strings.Cut(strings.ToLower(raw), ";")
@@ -132,11 +159,15 @@ func (s *mediaStore) put(workerID, contentType, name string, body io.Reader) (me
 }
 
 func (s *mediaStore) open(workerID, id string) (fileSource, error) {
+	return s.openMedia(workerID, id, false)
+}
+
+func (s *mediaStore) openMedia(workerID, id string, public bool) (fileSource, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prune(time.Now())
 	element := s.entries[id]
-	if element == nil || element.Value.(mediaEntry).workerID != workerID {
+	if element == nil || (!public && element.Value.(mediaEntry).workerID != workerID) {
 		return fileSource{}, errMissingMedia
 	}
 	entry := element.Value.(mediaEntry)
@@ -145,7 +176,7 @@ func (s *mediaStore) open(workerID, id string) (fileSource, error) {
 		s.remove(element)
 		return fileSource{}, errMissingMedia
 	}
-	return fileSource{file: file, size: entry.size, name: entry.name, contentType: entry.contentType}, err
+	return fileSource{file: file, size: entry.size, name: entry.name, contentType: entry.contentType, workerID: entry.workerID}, err
 }
 
 func (s *mediaStore) remove(element *list.Element) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ type qqTokenEntry struct {
 }
 
 type qqResponse struct {
+	Raw        json.RawMessage `json:"-"`
 	Code       json.RawMessage `json:"code"`
 	ErrCode    json.RawMessage `json:"err_code"`
 	TraceID    string          `json:"trace_id"`
@@ -66,12 +68,12 @@ func (q *qqClient) accessToken(ctx context.Context, creds qqCredentials, invalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	body, _ := json.Marshal(creds)
+	body, _ := json.Marshal(map[string]string{"appId": creds.AppID, "clientSecret": creds.ClientSecret})
 	var payload struct {
 		Token   string          `json:"access_token"`
 		Expires json.RawMessage `json:"expires_in"`
 	}
-	status, _, err := q.postJSON(ctx, qqTokenURL, "", body, &payload)
+	status, _, err := q.requestJSON(ctx, http.MethodPost, qqTokenURL, "", body, &payload, false)
 	if err != nil || status != http.StatusOK || payload.Token == "" {
 		return "", fmt.Errorf("QQ access token request failed (HTTP %d)", status)
 	}
@@ -81,8 +83,8 @@ func (q *qqClient) accessToken(ctx context.Context, creds qqCredentials, invalid
 	return entry.token, nil
 }
 
-func (q *qqClient) postJSON(ctx context.Context, endpoint, token string, body []byte, payload any) (int, http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+func (q *qqClient) requestJSON(ctx context.Context, method, endpoint, token string, body []byte, payload any, allowEmpty bool) (int, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -100,26 +102,44 @@ func (q *qqClient) postJSON(ctx context.Context, endpoint, token string, body []
 		return res.StatusCode, res.Header, err
 	}
 	data = bytes.TrimSpace(data)
+	if len(data) == 0 && allowEmpty && (res.StatusCode == 200 || res.StatusCode == 204) {
+		data = []byte("{}")
+	}
+	if raw, ok := payload.(*qqResponse); ok {
+		raw.Raw = data
+		if len(data) != 0 && len(data) <= maxQQResponseBytes && data[0] == '[' && method == http.MethodGet && json.Valid(data) {
+			return res.StatusCode, res.Header, nil
+		}
+	}
 	if len(data) == 0 || len(data) > maxQQResponseBytes || data[0] != '{' {
 		return res.StatusCode, res.Header, fmt.Errorf("invalid QQ response body")
 	}
 	return res.StatusCode, res.Header, json.Unmarshal(data, payload)
 }
 
-func (q *qqClient) post(ctx context.Context, creds qqCredentials, path string, body map[string]any, upload bool, timeout time.Duration) (qqResponse, *deliveryError) {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return qqResponse{}, rejected("Could not encode QQ request", false)
+func (q *qqClient) post(ctx context.Context, creds qqCredentials, path string, body map[string]any, upload bool, timeout time.Duration, allowEmpty ...bool) (qqResponse, *deliveryError) {
+	return q.request(ctx, creds, http.MethodPost, path, body, upload, timeout, len(allowEmpty) != 0 && allowEmpty[0])
+}
+
+func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, path string, body map[string]any, upload bool, timeout time.Duration, allowEmpty bool) (qqResponse, *deliveryError) {
+	var data []byte
+	if body != nil {
+		var err error
+		data, err = json.Marshal(body)
+		if err != nil {
+			return qqResponse{}, rejected("Could not encode QQ request", false)
+		}
 	}
 	var invalidToken string
-	for attempt := 0; ; attempt++ {
+	authRetried, serverRetries := false, 0
+	for {
 		token, err := q.accessToken(ctx, creds, invalidToken)
 		if err != nil {
 			return qqResponse{}, rejected(err.Error(), true)
 		}
 		var payload qqResponse
 		deadline, cancel := context.WithTimeout(ctx, timeout)
-		status, headers, err := q.postJSON(deadline, qqAPI+path, token, data, &payload)
+		status, headers, err := q.requestJSON(deadline, method, qqAPI+path, token, data, &payload, allowEmpty)
 		cancel()
 		code := qqInt(payload.ErrCode)
 		if payload.ErrCode == nil {
@@ -130,7 +150,8 @@ func (q *qqClient) post(ctx context.Context, creds qqCredentials, path string, b
 			traceID = headers.Get("X-Tps-Trace-Id")
 		}
 		if status == http.StatusUnauthorized || code == qqTokenInvalid {
-			if attempt == 0 {
+			if !authRetried {
+				authRetried = true
 				invalidToken = token
 				continue
 			}
@@ -142,22 +163,39 @@ func (q *qqClient) post(ctx context.Context, creds qqCredentials, path string, b
 				retryAfter: positiveQQInt(json.RawMessage(headers.Get("Retry-After")), 5),
 			}
 		}
+		officialServerError := code >= 50_000_000 && code <= 59_999_999
+		// A passive retry reuses QQ's event/message ID and sequence. A proactive
+		// push has no upstream deduplication token and may have been delivered.
+		passive := method == http.MethodPost && strings.HasSuffix(path, "/messages") &&
+			body["msg_seq"] != nil && (body["msg_id"] != nil || body["event_id"] != nil)
+		canRetryServer := method == http.MethodGet || upload || passive
+		if officialServerError && status != 201 && status != 202 && canRetryServer && serverRetries < 2 {
+			delay := time.Duration(400<<serverRetries+rand.IntN(200)) * time.Millisecond
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+				serverRetries++
+				continue
+			}
+		}
 		success := status >= 200 && status < 300
 		if status == 0 || status >= 500 || (status >= 300 && status < 400) || status == 201 || status == 202 ||
-			(success && err != nil) || (code >= 50_000_000 && code <= 59_999_999) {
+			(success && err != nil) || officialServerError {
 			message := "QQ delivery could not be confirmed"
 			if upload {
 				message = "QQ media upload did not complete"
 			}
 			return payload, &deliveryError{
-				message: message, unknown: !upload, retryable: upload, platformCode: code, traceID: traceID,
+				message: message, unknown: !upload, retryable: upload, platformCode: code, traceID: traceID, upstreamStatus: status,
 			}
 		}
 		if !success || code != 0 {
 			retryable := upload && (code == 40093001 || code == 850027 || code == 850012)
 			return payload, &deliveryError{
-				message:   fmt.Sprintf("QQ OpenAPI %s rejected the request (HTTP %d)", path[strings.LastIndex(path, "/")+1:], status),
-				retryable: retryable, platformCode: code, traceID: traceID,
+				message:   fmt.Sprintf("QQ OpenAPI request rejected (HTTP %d)", status),
+				retryable: retryable, platformCode: code, traceID: traceID, upstreamStatus: status,
 			}
 		}
 		payload.TraceID = traceID
@@ -170,8 +208,12 @@ func (q *qqClient) send(ctx context.Context, creds qqCredentials, base, fileInfo
 	if text != "" {
 		body["content"] = text
 	}
-	result, failure := q.post(ctx, creds, base+"/messages", body, false, qqTimeout)
-	if failure == nil && result.ID == "" {
+	return q.sendPayload(ctx, creds, base+"/messages", body, false)
+}
+
+func (q *qqClient) sendPayload(ctx context.Context, creds qqCredentials, path string, body map[string]any, allowEmpty bool) (qqResponse, *deliveryError) {
+	result, failure := q.post(ctx, creds, path, body, false, qqTimeout, allowEmpty)
+	if failure == nil && result.ID == "" && !allowEmpty {
 		failure = &deliveryError{message: "QQ message response did not include a message ID", unknown: true, traceID: result.TraceID}
 	}
 	return result, failure

@@ -100,7 +100,7 @@ func (h *qqFileHasher) sum() fileDigests {
 	}
 }
 
-func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name string, source fileSource) (string, *deliveryError) {
+func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name string, source fileSource, fileType int) (string, *deliveryError) {
 	if source.size <= 0 || source.size > 200<<20 {
 		return "", rejected("QQ requires a nonempty file of at most 200 MiB", false)
 	}
@@ -114,7 +114,7 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 		digests = hashes.sum()
 	}
 	prepare, failure := q.post(ctx, creds, base+"/upload_prepare", map[string]any{
-		"file_type": qqFileType, "file_size": fmt.Sprint(source.size), "file_name": name,
+		"file_type": fileType, "file_size": fmt.Sprint(source.size), "file_name": name,
 		"md5": digests.md5, "sha1": digests.sha1, "md5_10m": digests.prefixMD5,
 	}, true, qqTimeout)
 	if failure != nil {
@@ -164,7 +164,7 @@ func (q *qqClient) upload(ctx context.Context, creds qqCredentials, base, name s
 	var fileInfo string
 	failure = retryUpload(ctx, delay, func() *deliveryError {
 		merged, failure := q.post(ctx, creds, base+"/files", map[string]any{
-			"file_type": qqFileType, "file_name": name, "upload_id": prepare.UploadID, "srv_send_msg": false,
+			"file_type": fileType, "file_name": name, "upload_id": prepare.UploadID, "srv_send_msg": false,
 		}, true, time.Minute)
 		if failure == nil && merged.FileInfo == "" {
 			return &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: merged.TraceID}
