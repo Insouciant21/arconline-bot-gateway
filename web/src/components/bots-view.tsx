@@ -171,11 +171,7 @@ export const BotsView = React.memo(function BotsView({
                       name={bot.platform === "qq" ? "4-sided-cookie" : "pill"}
                     >
                       <span className="gw-shape-inner">
-                        <M3eIcon
-                          variant="rounded"
-                          name={bot.platform === "qq" ? "forum" : "send"}
-                          filled
-                        />
+                        <M3eIcon variant="rounded" name={bot.platform} />
                       </span>
                     </M3eShape>
                     <div className="gw-entity-names">
@@ -206,7 +202,7 @@ export const BotsView = React.memo(function BotsView({
                   <div className="gw-meta-chips">
                     <M3eChipSet>
                       <M3eChip variant="elevated">
-                        <M3eIcon slot="icon" variant="rounded" name="smart_toy" />
+                        <M3eIcon slot="icon" variant="rounded" name={bot.platform} />
                         {PLATFORM_LABELS[bot.platform]}
                       </M3eChip>
                       {bot.meta.appId ? (

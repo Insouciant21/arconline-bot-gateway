@@ -1681,6 +1681,7 @@ samp,
   .gw-shell {
     grid-template-columns: minmax(0, 1fr);
     padding-bottom: 140px;
+    background: var(--md-sys-color-surface);
   }
 
   .gw-rail-column {
