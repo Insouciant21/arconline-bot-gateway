@@ -29,11 +29,13 @@ export function createWebhookRoutes(deps: WebhookRoutesDeps) {
     const botId = c.req.param("botId");
 
     if (!deps.adapters.has(platform)) {
+      deps.requestMonitor.tag({ code: "WEBHOOK_UNSUPPORTED_PLATFORM" });
       return c.json({ error: "Unsupported platform" }, 404);
     }
 
     const bot = deps.repo.getBot(botId);
     if (!bot || !bot.enabled || bot.platform !== platform) {
+      deps.requestMonitor.tag({ platform, code: "BOT_UNAVAILABLE" });
       return c.json({ error: "Bot not found" }, 404);
     }
     deps.requestMonitor.tag({ botId: bot.id, platform: bot.platform });
@@ -41,6 +43,7 @@ export function createWebhookRoutes(deps: WebhookRoutesDeps) {
     const adapter = deps.adapters.get(platform);
 
     const shutdownResponse = () => {
+      deps.requestMonitor.tag({ code: "GATEWAY_DRAINING" });
       const headers = new Headers({ "content-type": "application/json", "retry-after": "10" });
       return new Response(JSON.stringify({ error: "Gateway is shutting down, please retry shortly" }), {
         status: 503,
@@ -63,9 +66,19 @@ export function createWebhookRoutes(deps: WebhookRoutesDeps) {
       }
 
       if (result.inbound) {
+        const { scene, attachments } = result.inbound;
         if (deps.repo.recordWebhookEvent(bot.id, result.inbound.eventId)) {
+          deps.requestMonitor.tag({ scene, attachmentCount: attachments.length, code: "WEBHOOK_ACCEPTED" });
           schedule(deps.router.handleInboundMessage(bot, result.inbound));
+        } else {
+          deps.requestMonitor.tag({ scene, code: "WEBHOOK_DUPLICATE", outcome: "skipped" });
         }
+      } else if (result.response.status === 401) {
+        deps.requestMonitor.tag({ code: "WEBHOOK_AUTH_FAILED" });
+      } else if (result.response.status === 400) {
+        deps.requestMonitor.tag({ code: "WEBHOOK_INVALID_PAYLOAD" });
+      } else if (result.response.ok) {
+        deps.requestMonitor.tag({ code: "WEBHOOK_ACK_ONLY", outcome: "skipped" });
       }
 
       return result.response;

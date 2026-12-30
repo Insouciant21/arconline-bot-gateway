@@ -572,7 +572,7 @@ export function AdminApp() {
           </div>
         ) : null}
 
-        {activeTab === "monitor" ? <MonitorView /> : null}
+        {activeTab === "monitor" ? <MonitorView bots={bots} workers={workers} /> : null}
 
         {visitedTabs.has("bots") ? (
           <div className="gw-tab-panel" hidden={activeTab !== "bots"}>

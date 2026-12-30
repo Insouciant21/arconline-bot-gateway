@@ -64,7 +64,9 @@ export class ReplyTokenSigner {
         typeof parsed.replyToMessageId !== "string" || !parsed.replyToMessageId ||
         typeof parsed.exp !== "number" || !Number.isFinite(parsed.exp) || parsed.exp <= now ||
         typeof parsed.maxMessages !== "number" || !Number.isSafeInteger(parsed.maxMessages) || parsed.maxMessages < 1 ||
-        (parsed.threadId !== undefined && (typeof parsed.threadId !== "number" || !Number.isSafeInteger(parsed.threadId) || parsed.threadId <= 0))
+        (parsed.threadId !== undefined && (typeof parsed.threadId !== "number" || !Number.isSafeInteger(parsed.threadId) || parsed.threadId <= 0)) ||
+        (parsed.traceId !== undefined && (typeof parsed.traceId !== "string" ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(parsed.traceId)))
       ) {
         return null;
       }

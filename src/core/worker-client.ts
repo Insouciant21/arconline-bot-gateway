@@ -8,7 +8,7 @@ import {
   type WorkerEventResponse,
   type WorkerManifest,
 } from "../protocol/types.js";
-import type { RequestMonitor } from "./request-monitor.js";
+import type { RequestMonitor, RequestRecord } from "./request-monitor.js";
 
 export function isAllowedWorkerUrl(rawUrl: string, allowPrivate = false): boolean {
   let url: URL;
@@ -71,17 +71,19 @@ export class WorkerClient {
       type: "ping",
       workerId: worker.id,
       timestamp: new Date().toISOString(),
-    }, async (response, latencyMs) => {
+    }, async (response, latencyMs, record) => {
       const parsed: unknown = await response.json().catch(() => undefined);
       const payload = parsed && typeof parsed === "object" && !Array.isArray(parsed)
         ? parsed as Record<string, unknown>
         : undefined;
 
       if (!response.ok) {
+        record.code = "WORKER_HTTP_ERROR";
         const msg = typeof payload?.error === "string" ? payload.error : `Worker ping failed (HTTP ${response.status})`;
         throw new WorkerClientError(msg, response.status);
       }
       if (!payload || payload.ok === false) {
+        record.code = "WORKER_PROTOCOL_ERROR";
         throw new WorkerClientError("Worker ping returned an invalid JSON response", response.status);
       }
 
@@ -106,11 +108,15 @@ export class WorkerClient {
   }
 
   async dispatchEvent(worker: WorkerRecord, envelope: CanonicalEventEnvelope): Promise<WorkerEventResponse> {
-    return this.post<WorkerEventResponse>(worker, "event", envelope, async (response) => {
-      if (response.status === 204) return { action: "ignore" };
+    return this.post<WorkerEventResponse>(worker, "event", envelope, async (response, _latencyMs, record) => {
+      if (response.status === 204) {
+        record.code = "WORKER_IGNORED";
+        return { action: "ignore" };
+      }
 
       const payload: unknown = await response.json().catch(() => undefined);
       if (!response.ok) {
+        record.code = "WORKER_HTTP_ERROR";
         const errMsg = payload && typeof payload === "object" && typeof (payload as { error?: unknown }).error === "string"
           ? (payload as { error: string }).error
           : `Worker "${worker.id}" returned HTTP ${response.status}`;
@@ -119,8 +125,12 @@ export class WorkerClient {
 
       const parsed = validateWorkerEventResponse(response.status, payload, envelope.reply.maxMessages);
       if (!parsed) {
+        record.code = "WORKER_PROTOCOL_ERROR";
         throw new WorkerClientError(`Worker "${worker.id}" returned an invalid protocol response`, response.status);
       }
+      record.code = parsed.action === "reply" ? "WORKER_REPLIED"
+        : parsed.action === "defer" ? "WORKER_DEFERRED" : "WORKER_IGNORED";
+      if (parsed.action === "reply") record.messageCount = parsed.messages.length;
       return parsed;
     });
   }
@@ -129,34 +139,44 @@ export class WorkerClient {
     worker: WorkerRecord,
     action: "ping" | "event",
     body: CanonicalEventEnvelope | { version: 1; type: "ping"; workerId: string; timestamp: string },
-    parse: (response: Response, latencyMs: number) => Promise<T>,
+    parse: (response: Response, latencyMs: number, record: RequestRecord) => Promise<T>,
   ): Promise<T> {
-    const endpoint = worker.endpointUrl;
-    if (!endpoint) {
-      throw new WorkerClientError(action === "ping"
-        ? "Worker has no endpointUrl configured (outbound-only worker)"
-        : `Worker "${worker.id}" has no endpointUrl configured`);
-    }
-    const rawBody = JSON.stringify(body);
-    const ts = String(this.nowSeconds());
-    const signature = signGatewayBody(worker.signingSecret, ts, rawBody);
-
     return this.options.requestMonitor.observe({ kind: "worker", operation: `POST ${action}`, workerId: worker.id }, async (record) => {
+      const endpoint = worker.endpointUrl;
+      if (!endpoint) {
+        record.code = "WORKER_ENDPOINT_MISSING";
+        throw new WorkerClientError(action === "ping"
+          ? "Worker has no endpointUrl configured (outbound-only worker)"
+          : `Worker "${worker.id}" has no endpointUrl configured`);
+      }
+      const rawBody = JSON.stringify(body);
+      const ts = String(this.nowSeconds());
+      const signature = signGatewayBody(worker.signingSecret, ts, rawBody);
       const started = Date.now();
-      const response = await this.fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "x-gateway-action": action,
-          "x-gateway-timestamp": ts,
-          "x-gateway-delivery-id": "deliveryId" in body ? body.deliveryId : `ping_${ts}`,
-          "x-gateway-signature": signature,
-        },
-        body: rawBody,
-        signal: AbortSignal.timeout(this.options.timeoutMs),
-      });
-      record.httpStatus = response.status;
-      return parse(response, Date.now() - started);
+      const signal = AbortSignal.timeout(this.options.timeoutMs);
+      try {
+        const response = await this.fetchImpl(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "x-gateway-action": action,
+            "x-gateway-timestamp": ts,
+            "x-gateway-delivery-id": "deliveryId" in body ? body.deliveryId : `ping_${ts}`,
+            "x-gateway-signature": signature,
+          },
+          body: rawBody,
+          signal,
+        });
+        record.httpStatus = response.status;
+        return await parse(response, Date.now() - started, record);
+      } catch (error) {
+        if (signal.aborted || (error instanceof Error && error.name === "TimeoutError")) {
+          record.code = "WORKER_TIMEOUT";
+        } else if (record.httpStatus === null) {
+          record.code = "WORKER_NETWORK_ERROR";
+        }
+        throw error;
+      }
     });
   }
 }

@@ -1,30 +1,144 @@
 import * as React from "react";
 import { M3eButton } from "@m3e/react/button";
 import { M3eCard } from "@m3e/react/card";
-import { apiFetch, PLATFORM_LABELS } from "@/lib/api";
+import { apiFetch, copyToClipboard, PLATFORM_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
 import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "../../../src/core/request-monitor.js";
 
 const KIND_LABELS: Record<RequestKind, string> = {
-  incoming: "进入网关", worker: "调用 Worker", platform: "平台投递",
+  incoming: "网关入口", routing: "消息路由", worker: "调用 Worker", platform: "平台投递",
 };
 const OUTCOMES: Record<RequestRecord["outcome"], [label: string, style: string]> = {
-  running: ["进行中", "primary"], ok: ["完成", "on"], error: ["失败", "error"],
-  fallback: ["已降级", "warn"], partial: ["部分完成", "warn"],
+  running: ["进行中", "primary"], ok: ["完成", "on"], error: ["失败", "error"], skipped: ["已跳过", "off"],
+  fallback: ["已降级", "warn"], partial: ["部分完成", "warn"], interrupted: ["已中断", "warn"],
 };
-const time = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const REASONS: Record<string, string> = {
+  WEBHOOK_ACCEPTED: "已接收消息",
+  WEBHOOK_ACK_ONLY: "平台校验或无需分发的事件",
+  WEBHOOK_DUPLICATE: "重复事件已跳过",
+  WEBHOOK_AUTH_FAILED: "Webhook 签名或密钥校验失败",
+  WEBHOOK_INVALID_PAYLOAD: "Webhook 格式无效",
+  WEBHOOK_UNSUPPORTED_PLATFORM: "平台未接入",
+  BOT_UNAVAILABLE: "Bot 不存在、停用或平台不匹配",
+  BOT_NOT_FOUND: "Bot 不存在或已停用",
+  ROUTE_BOT_HELP: "网关直接回复指令列表",
+  ROUTE_WORKER_HELP: "网关直接回复 Worker 指令帮助",
+  ROUTE_NO_WORKER: "当前场景没有可接收的 Worker",
+  ROUTE_SCENE_BLOCKED: "指令在当前场景禁用",
+  ROUTE_ALIAS_DISABLED: "该别名只支持通过指令前缀调用",
+  ROUTE_START_LINK: "命中 Telegram 深链接",
+  ROUTE_PREFIX: "命中指令前缀",
+  ROUTE_ALIAS: "命中指令别名",
+  ROUTE_DEFAULT: "命中默认 Worker",
+  ROUTE_EXCLUSIVE: "命中独占 Worker",
+  ROUTE_GRANT_CHANGED: "投递前授权或场景发生变化",
+  ROUTE_DELIVERY_FAILED: "路由处理失败，详见后续调用",
+  WORKER_ENDPOINT_MISSING: "Worker 未配置接收地址",
+  WORKER_TIMEOUT: "Worker 响应超时",
+  WORKER_NETWORK_ERROR: "连接 Worker 失败",
+  WORKER_HTTP_ERROR: "Worker 返回 HTTP 错误",
+  WORKER_PROTOCOL_ERROR: "Worker 响应不符合协议",
+  WORKER_REPLIED: "Worker 返回同步回复",
+  WORKER_DEFERRED: "Worker 接收后异步处理",
+  WORKER_IGNORED: "Worker 忽略事件",
+  UNAUTHORIZED: "Worker 认证未通过",
+  FORBIDDEN: "当前 Worker 无权执行操作",
+  GRANT_REVOKED: "Worker 授权已撤销",
+  SCENE_FORBIDDEN: "授权未覆盖当前场景",
+  REPLY_LIMIT_EXCEEDED: "回复次数超过额度",
+  INVALID_REPLY_TOKEN: "回复令牌无效或已过期",
+  IDEMPOTENCY_HIT: "复用已有投递结果",
+  IDEMPOTENCY_REPLAY_ERROR: "复用已有投递错误",
+  IDEMPOTENCY_CONFLICT: "幂等键对应的请求内容不同",
+  INVALID_JSON: "请求不是有效 JSON",
+  INVALID_MESSAGE: "消息字段无效",
+  INVALID_PAYLOAD: "请求字段无效",
+  DELIVERY_REJECTED: "投递已被拒绝",
+  DELIVERY_RETRYABLE: "投递被拒绝，可以重试",
+  DELIVERY_UNKNOWN: "平台送达状态未知",
+  MEDIA_TOKEN_INVALID: "媒体链接无效或已过期",
+  MEDIA_NOT_FOUND: "媒体已过期或已从缓存移除",
+  MEDIA_TOO_LARGE: "媒体超出体积限制",
+  UNSUPPORTED_MEDIA_TYPE: "媒体类型不受支持",
+  GATEWAY_DRAINING: "网关正在关闭",
+  GATEWAY_INTERNAL_ERROR: "网关内部错误",
+  GATEWAY_RESTARTED: "网关重启时操作仍在进行",
+};
+const time = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+const initialFilters = { hours: "24", kind: "", platform: "", botId: "", workerId: "", outcome: "" };
 
-export function MonitorView() {
-  const [kind, setKind] = React.useState<RequestKind | "">("");
+function RecordTime({ value }: { value: number }) {
+  const iso = new Date(value).toISOString();
+  return <time dateTime={iso} title={iso}>{time.format(value)}</time>;
+}
+
+function RecordStatus({ record }: { record: RequestRecord }) {
+  const [label, style] = OUTCOMES[record.outcome];
+  return <>
+    <span className={`gw-status-pill ${style}`}>{label}</span>
+    {record.httpStatus !== null && <span>{record.kind === "platform" ? "平台状态" : "HTTP"} {record.httpStatus}</span>}
+    {record.code && <span title={record.code}>{REASONS[record.code] ?? record.code}</span>}
+    {record.platformCode !== undefined && <span>平台错误码 {record.platformCode}</span>}
+  </>;
+}
+
+function RecordTarget({ record }: { record: RequestRecord }) {
+  return <>
+    {record.botId && <span>{record.platform ? PLATFORM_LABELS[record.platform] : "Bot"} · {record.botId}</span>}
+    {record.workerId && <span>Worker · {record.workerId}</span>}
+    {record.scene && <span>{record.scene === "group" ? "群聊" : "私聊"}</span>}
+    {!record.botId && !record.workerId && !record.scene && "—"}
+  </>;
+}
+
+function RequestTimeline({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
+  return <ol className="gw-monitor-timeline" aria-label="请求处理时间线">
+    {snapshot.records.map((record) => (
+      <li key={record.id} data-child={Boolean(record.parentId)}>
+        <div className="gw-monitor-step">
+          <strong>{KIND_LABELS[record.kind]}</strong>
+          <code>{record.operation}</code>
+          <RecordTime value={record.startedAt} />
+          {record.durationMs !== null && <span>{record.durationMs} ms</span>}
+        </div>
+        <div className="gw-monitor-step">
+          <RecordStatus record={record} />
+          {(record.botId || record.workerId || record.scene) && <RecordTarget record={record} />}
+        </div>
+        <div className="gw-monitor-step gw-entity-sub">
+          {record.code && REASONS[record.code] && <code>{record.code}</code>}
+          {record.command && <span>指令 <code>{record.command}</code></span>}
+          {!!record.messageCount && <span>{record.messageCount} 条消息</span>}
+          {!!record.attachmentCount && <span>{record.attachmentCount} 个附件</span>}
+          {record.mediaType && <span>{record.mediaType}</span>}
+          {record.mediaBytes !== undefined && <span>{record.mediaBytes.toLocaleString("zh-CN")} B</span>}
+          {record.deliveryState === "unknown" && <span>送达待确认</span>}
+          {record.deliveryState === "rejected" && <span>平台未接受</span>}
+          {record.retryAfterSeconds !== undefined
+            ? <span>{record.retryAfterSeconds} 秒后可重试</span>
+            : record.retryable && <span>可重试</span>}
+          {record.kind === "incoming" && record.requestId !== snapshot.traceId &&
+            <span>回调请求 <code>{record.requestId}</code></span>}
+        </div>
+      </li>
+    ))}
+  </ol>;
+}
+
+export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: WorkerItem[] }) {
+  const [filters, setFilters] = React.useState(initialFilters);
   const [requestId, setRequestId] = React.useState("");
   const [search, setSearch] = React.useState("");
-  const [errorsOnly, setErrorsOnly] = React.useState(false);
+  const [cursors, setCursors] = React.useState<string[]>([]);
   const [refresh, setRefresh] = React.useState(0);
   const [data, setData] = React.useState<{ url: string; snapshot: RequestMonitorSnapshot }>();
   const [error, setError] = React.useState<{ url: string; message: string }>();
   const query = new URLSearchParams();
-  if (kind) query.set("kind", kind);
   if (requestId) query.set("requestId", requestId);
-  if (errorsOnly) query.set("errorsOnly", "1");
+  else for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
+  const cursor = cursors.at(-1);
+  if (cursor) query.set("cursor", cursor);
   const url = `/admin/requests?${query}`;
   const snapshot = data?.url === url ? data.snapshot : undefined;
   const message = error?.url === url ? error.message : undefined;
@@ -33,93 +147,129 @@ export function MonitorView() {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function load() {
-      if (!document.hidden) {
-        try {
+      try {
+        if (!document.hidden || cursor) {
           const result = await apiFetch<RequestMonitorSnapshot>(url, { signal: controller.signal });
           if (controller.signal.aborted) return;
           if (!Array.isArray(result?.records)) throw new Error("请求记录响应不完整");
           setData({ url, snapshot: result });
           setError(undefined);
-        } catch (err) {
-          if (controller.signal.aborted) return;
-          setError({ url, message: err instanceof Error ? err.message : "无法读取请求记录" });
         }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setError({ url, message: err instanceof Error ? err.message : "无法读取请求记录" });
       }
-      if (!controller.signal.aborted) timer = setTimeout(load, 5_000);
+      if (!controller.signal.aborted && !cursor) timer = setTimeout(load, requestId ? 5_000 : 10_000);
     }
     void load();
     return () => {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [url, refresh]);
+  }, [url, cursor, refresh, requestId]);
 
-  const showRequest = (id: string) => {
+  function filterBy(key: keyof typeof initialFilters, value: string) {
+    setFilters((current) => ({ ...current, ...(key === "platform" ? { botId: "" } : {}), [key]: value }));
+    setCursors([]);
+  }
+
+  function showRequest(id: string) {
     setSearch(id);
-    setKind("");
-    setErrorsOnly(false);
     setRequestId(id);
-  };
+    setCursors([]);
+  }
 
+  function refreshRequests() {
+    setCursors([]);
+    setRefresh((current) => current + 1);
+  }
+
+  const traceId = snapshot?.traceId ?? requestId;
   return (
     <M3eCard className="gw-entity-card" variant="outlined">
       <section className="gw-entity-body gw-monitor" aria-label="请求监控">
-        <div className="gw-monitor-filters">
-          <label>方向 <select value={kind} onChange={(e) => setKind(e.target.value as RequestKind | "")}>
-            <option value="">全部</option>
-            {Object.entries(KIND_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select></label>
-          <label><input type="checkbox" checked={errorsOnly} onChange={(e) => setErrorsOnly(e.target.checked)} /> 只看失败</label>
-          <form className="gw-monitor-search" onSubmit={(event) => { event.preventDefault(); showRequest(search.trim()); }}>
-            <input type="search" aria-label="完整请求 ID" placeholder="完整请求 ID" maxLength={36} value={search}
-              onChange={(event) => setSearch(event.target.value)} />
-            <button className="gw-monitor-trace" type="submit">查找</button>
-          </form>
-          <M3eButton variant="outlined" size="small" onClick={() => setRefresh((n) => n + 1)}>刷新</M3eButton>
-        </div>
-        {requestId && <div className="gw-monitor-filters">
-          <span>请求 ID <code>{requestId}</code></span>
-          <M3eButton variant="text" size="small" onClick={() => showRequest("")}>清除请求 ID</M3eButton>
-        </div>}
-        {snapshot && <dl className="gw-monitor-metrics">
-          <div><dt>记录数</dt><dd>{snapshot.count.toLocaleString("zh-CN")}</dd></div>
+        {requestId ? <div className="gw-monitor-filters">
+          <M3eButton variant="text" size="small" onClick={() => showRequest("")}>返回请求列表</M3eButton>
+          <strong>请求链路</strong><code>{traceId}</code>
+          <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(traceId)}>复制 ID</M3eButton>
+          <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
+        </div> : <>
+          <div className="gw-monitor-filters">
+            <label>时间 <select value={filters.hours} onChange={(e) => filterBy("hours", e.target.value)}>
+              <option value="0.25">最近 15 分钟</option>
+              <option value="1">最近 1 小时</option>
+              <option value="24">最近 24 小时</option>
+              <option value="168">最近 7 天</option>
+            </select></label>
+            <label>平台 <select value={filters.platform} onChange={(e) => filterBy("platform", e.target.value)}>
+              <option value="">全部</option>
+              {Object.entries(PLATFORM_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>
+            <label>Bot <select value={filters.botId} onChange={(e) => filterBy("botId", e.target.value)}>
+              <option value="">全部</option>
+              {bots.filter((bot) => !filters.platform || bot.platform === filters.platform)
+                .map((bot) => <option key={bot.id} value={bot.id}>{bot.label || bot.id}</option>)}
+            </select></label>
+            <label>Worker <select value={filters.workerId} onChange={(e) => filterBy("workerId", e.target.value)}>
+              <option value="">全部</option>
+              {workers.map((worker) => <option key={worker.id} value={worker.id}>{worker.name || worker.id}</option>)}
+            </select></label>
+            <label>方向 <select value={filters.kind} onChange={(e) => filterBy("kind", e.target.value)}>
+              <option value="">全部</option>
+              {Object.entries(KIND_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>
+            <label>结果 <select value={filters.outcome} onChange={(e) => filterBy("outcome", e.target.value)}>
+              <option value="">全部</option>
+              {Object.entries(OUTCOMES).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}
+            </select></label>
+          </div>
+          <div className="gw-monitor-filters">
+            <form className="gw-monitor-search" onSubmit={(event) => { event.preventDefault(); showRequest(search.trim()); }}>
+              <input type="search" aria-label="完整请求 ID" placeholder="完整请求 ID" maxLength={36}
+                required value={search} onChange={(event) => setSearch(event.target.value)} />
+              <button className="gw-monitor-trace" type="submit">查找</button>
+            </form>
+            <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
+          </div>
+        </>}
+        {snapshot && !requestId && <dl className="gw-monitor-metrics">
+          <div><dt>操作记录</dt><dd>{snapshot.count.toLocaleString("zh-CN")}</dd></div>
           <div><dt>进行中</dt><dd>{snapshot.inProgress}</dd></div>
           <div><dt>失败</dt><dd>{snapshot.errors}</dd></div>
           <div><dt>P95 耗时</dt><dd>{snapshot.p95Ms === null ? "—" : `${snapshot.p95Ms} ms`}</dd></div>
         </dl>}
-        {message && <p role="alert" className="gw-monitor-error">刷新失败 · {message}</p>}
+        {message && <p role="alert" className="gw-monitor-error">读取失败 · {message}</p>}
         {!snapshot && !message && <p role="status">正在加载请求记录…</p>}
-        {snapshot && <small className="gw-entity-sub">
-          查询最近 {snapshot.windowMs / 60_000} 分钟，内存上限 {snapshot.capacity.toLocaleString("zh-CN")} 条，当前显示 {snapshot.records.length} 条。进程重启后重新记录。
-        </small>}
-        {snapshot?.records.length ? <div className="gw-monitor-scroll" tabIndex={0} aria-label="请求记录列表">
-          <table className="gw-monitor-table">
-            <thead><tr><th>时间</th><th>方向与操作</th><th>Bot / Worker</th><th>结果</th><th title="入口记录到响应就绪，出站记录到操作结束">耗时</th><th>请求 ID</th></tr></thead>
-            <tbody>{snapshot.records.map((record) => {
-              const [label, style] = OUTCOMES[record.outcome];
-              return <tr key={record.id}>
-                <td><time dateTime={new Date(record.startedAt).toISOString()}>{time.format(record.startedAt)}</time></td>
+        {!!snapshot?.writePending && <p role="status">有 {snapshot.writePending} 条记录等待写入。</p>}
+        {!!snapshot?.droppedUpdates && <p role="status">写入缓冲区已丢弃 {snapshot.droppedUpdates} 次更新。</p>}
+        {snapshot?.records.length ? requestId ? <RequestTimeline snapshot={snapshot} />
+          : <div className="gw-monitor-scroll" tabIndex={0} aria-label="请求记录列表">
+            <table className="gw-monitor-table">
+              <thead><tr><th>开始时间</th><th>方向与操作</th><th>Bot / Worker</th><th>结果</th>
+                <th title="入口记录到响应就绪，各调用记录到操作结束">耗时</th><th>请求 ID</th></tr></thead>
+              <tbody>{snapshot.records.map((record) => <tr key={record.id}>
+                <td><RecordTime value={record.startedAt} /></td>
                 <td><strong>{KIND_LABELS[record.kind]}</strong><code>{record.operation}</code></td>
-                <td>
-                  {record.botId && <span>{record.platform ? PLATFORM_LABELS[record.platform] : "Bot"} · {record.botId}</span>}
-                  {record.workerId && <span>Worker · {record.workerId}</span>}
-                  {!record.botId && !record.workerId && "—"}
-                </td>
-                <td>
-                  <span className={`gw-status-pill ${style}`}>{label}</span>
-                  {record.httpStatus !== null && <span>{record.kind === "platform" ? "平台状态" : "HTTP"} {record.httpStatus}</span>}
-                  {record.platformCode !== undefined && <span>平台错误码 {record.platformCode}</span>}
-                  {record.deliveryState === "unknown" && <span>送达状态未知</span>}
-                </td>
+                <td><RecordTarget record={record} /></td>
+                <td><RecordStatus record={record} /></td>
                 <td>{record.durationMs === null ? "—" : `${record.durationMs} ms`}</td>
                 <td><button type="button" className="gw-monitor-trace" title={record.requestId}
-                  aria-label={`查看请求 ${record.requestId}`} onClick={() => showRequest(record.requestId)}>
+                  aria-label={`查看请求 ${record.requestId}`} onClick={() => showRequest(record.traceId)}>
                   {record.requestId.slice(0, 8)}
                 </button></td>
-              </tr>;
-            })}</tbody>
-          </table>
-        </div> : snapshot && <p className="gw-empty-state">当前没有符合条件的请求</p>}
+              </tr>)}</tbody>
+            </table>
+          </div> : snapshot && <p className="gw-empty-state">当前没有符合条件的记录</p>}
+        {snapshot && <div className="gw-monitor-filters gw-monitor-footer">
+          <small className="gw-entity-sub">
+            共 {snapshot.count.toLocaleString("zh-CN")} 条，当前显示 {snapshot.records.length} 条。
+            {!requestId && `历史最多保留 ${snapshot.retentionMs / 86_400_000} 天、${snapshot.capacity.toLocaleString("zh-CN")} 条。`}
+          </small>
+          {cursor && <M3eButton variant="text" size="small"
+            onClick={() => setCursors((current) => current.slice(0, -1))}>上一页</M3eButton>}
+          {snapshot.nextCursor && <M3eButton variant="text" size="small"
+            onClick={() => setCursors((current) => [...current, snapshot.nextCursor!])}>下一页</M3eButton>}
+        </div>}
       </section>
     </M3eCard>
   );
