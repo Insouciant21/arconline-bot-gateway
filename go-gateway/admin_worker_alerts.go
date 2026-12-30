@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -69,20 +72,53 @@ func (g *gateway) adminPutWorkerAlertGrant(w http.ResponseWriter, r *http.Reques
 	}
 	target := body.object("alertTarget")
 	scene, targetID := target.text("scene"), jsTrim(target.text("targetId"))
-	if !oneOf(scene, "c2c", "group") || !validWorkerAlertChat(bot.platform, scene, targetID) {
+	bindWithCode := body.has("bindingCode")
+	code := strings.ToLower(jsTrim(body.text("bindingCode")))
+	if bindWithCode && (!workerAlertBindCode.MatchString(code) || body.has("alertTarget")) {
+		adminError(w, 400, "请使用有效的配对码")
+		return
+	}
+	if !bindWithCode && !validWorkerAlertChat(bot.platform, scene, targetID) {
 		adminError(w, 400, "请选择私聊或群聊，并填写对应的 QQ OpenID 或 Telegram Chat ID")
 		return
 	}
-	now := time.Now().UTC().Format(apiTimeLayout)
-	grant, err := scanWorkerAlertGrant(g.repo.db.QueryRowContext(r.Context(), `INSERT INTO worker_alert_grants
+	ctx := r.Context()
+	tx, err := g.repo.db.BeginTx(ctx, nil)
+	if err != nil {
+		adminDBError(w, err, "")
+		return
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	if bindWithCode {
+		err := tx.QueryRowContext(ctx, `DELETE FROM worker_alert_bind_codes
+			WHERE bot_id = ? AND code_hash = ? AND credentials_hash = ? AND target_id IS NOT NULL AND expires_at > ?
+				AND EXISTS (SELECT 1 FROM bots WHERE id = ? AND enabled = 1 AND created_at = ? AND credentials_enc = ?)
+			RETURNING scene, target_id`, bot.id, sha256Hex(code), sha256Hex(bot.credentials), now.UnixMilli(),
+			bot.id, bot.createdAt, bot.credentials).Scan(&scene, &targetID)
+		if errors.Is(err, sql.ErrNoRows) {
+			adminError(w, 409, "请在目标会话发送当前绑定指令并收到确认，过期后可重新生成")
+			return
+		}
+		if err != nil {
+			adminDBError(w, err, "")
+			return
+		}
+	}
+	stamp := now.Format(apiTimeLayout)
+	grant, err := scanWorkerAlertGrant(tx.QueryRowContext(ctx, `INSERT INTO worker_alert_grants
 		(bot_id, scene, target_id, enabled, allow_proactive, created_at, updated_at)
 		SELECT id, ?, ?, ?, ?, ?, ? FROM bots WHERE id = ? AND created_at = ?
 		ON CONFLICT(bot_id) DO UPDATE SET
 			scene = excluded.scene, target_id = excluded.target_id, enabled = excluded.enabled,
 			allow_proactive = excluded.allow_proactive, updated_at = excluded.updated_at
-		RETURNING `+workerAlertGrantColumns, scene, targetID, boolOr(body, "enabled", true), body.flag("allowProactive"), now, now, bot.id, bot.createdAt))
+		RETURNING `+workerAlertGrantColumns, scene, targetID, boolOr(body, "enabled", true), body.flag("allowProactive"), stamp, stamp, bot.id, bot.createdAt))
 	if err != nil {
 		adminDBError(w, err, "Bot not found")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		adminDBError(w, err, "")
 		return
 	}
 	g.adminChanged("grants")
@@ -90,6 +126,9 @@ func (g *gateway) adminPutWorkerAlertGrant(w http.ResponseWriter, r *http.Reques
 }
 
 func validWorkerAlertChat(platform, scene, targetID string) bool {
+	if !workerAlertScene(scene) {
+		return false
+	}
 	if platform == "qq" {
 		return qqGroupID.MatchString(targetID)
 	}

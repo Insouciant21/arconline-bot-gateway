@@ -547,6 +547,10 @@ export function GrantEditorDialog({
   const [grantPriority, setGrantPriority] = React.useState<number | null>(initialMatched?.priority ?? 100);
   const [grantEnabled, setGrantEnabled] = React.useState(initialMatched?.enabled ?? true);
   const [alertTarget, setAlertTarget] = React.useState<WorkerAlertTarget>(initialMatched?.alertTarget ?? { scene: "c2c", targetId: "" });
+  const [alertBindMode, setAlertBindMode] = React.useState<"code" | "manual">(initialMatched?.alertTarget ? "manual" : "code");
+  const [alertBindCode, setAlertBindCode] = React.useState<{ code: string; expiresAt: string } | null>(null);
+  const [issuingBindCode, setIssuingBindCode] = React.useState(false);
+  const bindRequestRef = React.useRef(0);
   const [saving, setSaving] = React.useState(false);
   const [errorText, setErrorText] = React.useState("");
   const platform = bots.find((bot) => bot.id === grantBotId)?.platform ?? "telegram";
@@ -560,6 +564,12 @@ export function GrantEditorDialog({
         setValues(selected ? [...new Set([...values, scene])] : values.filter((value) => value !== scene));
       }}>{SCENE_LABELS[scene]}</M3eFilterChip>)}
     </M3eFilterChipSet>;
+  }
+
+  function resetBindCode() {
+    bindRequestRef.current += 1;
+    setAlertBindCode(null);
+    setIssuingBindCode(false);
   }
 
   function applyPair(targetBotId: string, targetWorkerId: string) {
@@ -576,7 +586,39 @@ export function GrantEditorDialog({
     setGrantPriority(matched?.priority ?? 100);
     setGrantEnabled(matched?.enabled ?? true);
     setAlertTarget(matched?.alertTarget ?? { scene: "c2c", targetId: "" });
+    setAlertBindMode(matched?.alertTarget ? "manual" : "code");
+    resetBindCode();
     setErrorText("");
+  }
+
+  async function handleIssueAlertBindCode() {
+    if (issuingBindCode || saving) return;
+    if (!grantBotId) {
+      setErrorText("请先选择 Bot");
+      return;
+    }
+    const requestId = ++bindRequestRef.current;
+    setIssuingBindCode(true);
+    setErrorText("");
+    try {
+      const issued = await apiFetch<{ code: string; expiresAt: string }>(
+        `/admin/bots/${encodeURIComponent(grantBotId)}/alert-bind-code`,
+        {
+          method: "POST",
+          body: JSON.stringify({ scene: alertTarget.scene }),
+        },
+      );
+      if (bindRequestRef.current !== requestId) return;
+      setAlertBindCode(issued);
+      setAlertBindMode("code");
+    } catch (error) {
+      if (bindRequestRef.current !== requestId) return;
+      setErrorText(error instanceof Error ? error.message : "生成绑定指令失败");
+    } finally {
+      if (bindRequestRef.current === requestId) {
+        setIssuingBindCode(false);
+      }
+    }
   }
 
   async function handleSubmit(event: React.SubmitEvent<HTMLFormElement>) {
@@ -587,7 +629,11 @@ export function GrantEditorDialog({
       setErrorText("请先选择 Bot 与 Worker");
       return;
     }
-    if (isAlert && !alertTarget.targetId.trim()) {
+    if (isAlert && alertBindMode === "code" && !alertBindCode) {
+      setErrorText("请先生成绑定指令并在目标会话发送确认，或改为手动填写 ID");
+      return;
+    }
+    if (isAlert && alertBindMode === "manual" && !alertTarget.targetId.trim()) {
       setErrorText("请填写接收告警的会话 ID");
       return;
     }
@@ -611,11 +657,15 @@ export function GrantEditorDialog({
         `/admin/grants/${encodeURIComponent(grantBotId)}/${encodeURIComponent(grantWorkerId)}`,
         {
           method: "PUT",
-          body: JSON.stringify(isAlert ? {
+          body: JSON.stringify(isAlert ? (alertBindMode === "code" && alertBindCode ? {
+            enabled: grantEnabled,
+            allowProactive: grantProactive,
+            bindingCode: alertBindCode.code,
+          } : {
             enabled: grantEnabled,
             allowProactive: grantProactive,
             alertTarget: { ...alertTarget, targetId: alertTarget.targetId.trim() },
-          } : {
+          }) : {
             enabled: grantEnabled,
             inboundMode: grantMode,
             commandPrefix: grantPrefix.trim() || null,
@@ -689,21 +739,86 @@ export function GrantEditorDialog({
           </div>
 
           {isAlert ? (
-            <div className="gw-form-row-2">
-              <M3eDropdown label="接收场景" value={alertTarget.scene} onChange={(e) => {
-                const scene = (e.currentTarget as unknown as { value: string }).value;
-                if (scene === "c2c" || scene === "group") setAlertTarget({ ...alertTarget, scene });
-              }}>
-                <M3eOption value="c2c">私聊</M3eOption>
-                <M3eOption value="group">群聊</M3eOption>
-              </M3eDropdown>
-              <M3eTextField
-                label={platform === "qq" ? (alertTarget.scene === "c2c" ? "用户 OpenID" : "群 OpenID") : "Telegram Chat ID"}
-                hintText={platform === "qq" ? "填写此 Bot 收到的会话 OpenID" : "私聊为正数，群聊为负数"}
-                hideSubscript="never"
-                value={alertTarget.targetId}
-                onInput={(e) => setAlertTarget({ ...alertTarget, targetId: (e.currentTarget as unknown as { value: string }).value })}
-              />
+            <div className="gw-field-group" style={{ gap: 12 }}>
+              <div className="gw-form-row-2">
+                <M3eDropdown label="接收场景" value={alertTarget.scene} onChange={(e) => {
+                  const scene = (e.currentTarget as unknown as { value: string }).value;
+                  if ((scene === "c2c" || scene === "group") && scene !== alertTarget.scene) {
+                    setAlertTarget({ ...alertTarget, scene });
+                    resetBindCode();
+                    setErrorText("");
+                  }
+                }}>
+                  <M3eOption value="c2c">私聊</M3eOption>
+                  <M3eOption value="group">群聊</M3eOption>
+                </M3eDropdown>
+
+                {alertBindMode === "manual" ? (
+                  <M3eTextField
+                    label={platform === "qq" ? (alertTarget.scene === "c2c" ? "用户 OpenID" : "群 OpenID") : "Telegram Chat ID"}
+                    hintText={platform === "qq" ? "填写此 Bot 收到的会话 OpenID" : "私聊为正数，群聊为负数"}
+                    hideSubscript="never"
+                    value={alertTarget.targetId}
+                    onInput={(e) => setAlertTarget({ ...alertTarget, targetId: (e.currentTarget as unknown as { value: string }).value })}
+                  />
+                ) : (
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <M3eButton
+                      type="button"
+                      variant="tonal"
+                      loading={issuingBindCode}
+                      disabled={issuingBindCode || saving}
+                      onClick={() => void handleIssueAlertBindCode()}
+                    >
+                      <M3eIcon slot="icon" variant="rounded" name="link" />
+                      {alertBindCode ? "重新生成指令" : "生成绑定指令"}
+                    </M3eButton>
+                  </div>
+                )}
+              </div>
+
+              {alertBindMode === "code" && alertBindCode ? (
+                <div className="gw-field-group" style={{ gap: 6 }}>
+                  <div className="gw-code-pill">
+                    <span className="gw-code-pill-text">{`/bind_alerts ${alertBindCode.code}`}</span>
+                    <M3eButton
+                      type="button"
+                      variant="text"
+                      onClick={() => void copyToClipboard(`/bind_alerts ${alertBindCode.code}`, "已复制绑定指令")}
+                    >
+                      复制
+                    </M3eButton>
+                  </div>
+                  <small style={{ opacity: 0.8 }}>
+                    {alertTarget.scene === "group"
+                      ? platform === "qq"
+                        ? "请在目标群聊 @ 机器人并发送上方指令"
+                        : "请在目标群聊发送上方指令（多 Bot 可加 @用户名）"
+                      : "请向该 Bot 私聊发送上方指令"}
+                    ，收到确认回复后开启「允许主动推送」并点击「保存规则」。有效期至{" "}
+                    {new Date(alertBindCode.expiresAt).toLocaleTimeString()}。
+                  </small>
+                </div>
+              ) : null}
+
+              <div style={{ display: "flex", justifyContent: "flex-start" }}>
+                <M3eButton
+                  type="button"
+                  variant="text"
+                  disabled={saving || issuingBindCode}
+                  onClick={() => {
+                    if (alertBindMode === "code") {
+                      setAlertBindMode("manual");
+                      resetBindCode();
+                    } else {
+                      setAlertBindMode("code");
+                    }
+                    setErrorText("");
+                  }}
+                >
+                  {alertBindMode === "code" ? "改为手动填写 ID" : "通过聊天发起绑定"}
+                </M3eButton>
+              </div>
             </div>
           ) : (
             <>
@@ -840,7 +955,7 @@ export function GrantEditorDialog({
           type="button"
           variant="filled"
           loading={saving}
-          disabled={saving}
+          disabled={saving || issuingBindCode}
           onClick={() => formRef.current?.requestSubmit()}
         >
           {saving ? "保存中…" : "保存规则"}

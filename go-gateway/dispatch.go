@@ -50,7 +50,9 @@ func (g *gateway) routeInbound(ctx context.Context, bot botRecord, event inbound
 	}
 	decision := matchMessageRoute(table, bot, event.scene, event.text)
 	tagCode(ctx, decision.code, decision.outcome)
-	if decision.worker.id != "" {
+	if decision.code == "ROUTE_ALERT_BIND" {
+		g.confirmWorkerAlertCode(ctx, bot, event)
+	} else if decision.worker.id != "" {
 		g.dispatchInbound(ctx, table, bot, decision.worker, event, decision.command)
 	} else if decision.reply != "" {
 		g.directReply(ctx, bot, event, decision.reply)
@@ -66,6 +68,9 @@ type messageRouteDecision struct {
 func matchMessageRoute(table routeTable, bot botRecord, scene, text string) messageRouteDecision {
 	head, rest := splitToken(text)
 	head = strings.ToLower(head)
+	if head == workerAlertBindCommand && workerAlertScene(scene) {
+		return messageRouteDecision{code: "ROUTE_ALERT_BIND", reply: "确认当前会话用于网关告警配对。"}
+	}
 	routes, fallback, _ := table.sceneRoutes(scene)
 	if bot.platform == "telegram" && startHead.MatchString(head) && rest != "" {
 		if worker := table.startOwner(scene, rest); worker.id != "" {

@@ -123,7 +123,7 @@ func (t routeTable) sceneRoutes(scene string) (routes []commandRoute, fallback s
 		}
 		add := func(route commandRoute) {
 			winner := claimed[route.Trigger]
-			if winner == worker.id || oneOf(route.Trigger, "/help", "/start") {
+			if winner == worker.id || reservedRoute(route.Trigger, scene) {
 				return
 			}
 			if winner != "" {
@@ -155,6 +155,10 @@ func (t routeTable) sceneRoutes(scene string) (routes []commandRoute, fallback s
 		}
 	}
 	return routes, fallback, conflicts
+}
+
+func reservedRoute(trigger, scene string) bool {
+	return oneOf(trigger, "/help", "/start") || trigger == workerAlertBindCommand && workerAlertScene(scene)
 }
 
 func startPrefixesFor(worker workerRecord, scene string) []string {
@@ -241,8 +245,8 @@ func (t routeTable) warnings(platform, scene string, routes []commandRoute, conf
 		switch {
 		case shadowed[grant.workerID]:
 			message = "配置的前缀或别名在本场景中已被更高优先级 Worker 占用（详见 conflicts），当前无独立可用路由"
-		case oneOf(prefix, "/help", "/start") && !grant.exposeAliases:
-			message = prefix + " 是网关保留指令（帮助菜单），无法作为触发前缀；请设置其他 commandPrefix 或开启 exposeAliases"
+		case reservedRoute(prefix, scene) && !grant.exposeAliases:
+			message = prefix + " 是网关保留指令，请设置其他 commandPrefix 或开启 exposeAliases"
 		case prefix == "" && grant.exposeAliases:
 			message = "未配置 commandPrefix / namespace 且当前场景无可暴露别名，该 Worker 无法通过指令触发"
 		case prefix == "":

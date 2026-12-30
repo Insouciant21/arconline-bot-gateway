@@ -202,6 +202,7 @@ func (r *repository) pruneState(ctx context.Context) {
 			_, _ = r.db.ExecContext(ctx, "DELETE FROM outbound_idempotency WHERE created_at < ?", cutoff)
 			_, _ = r.db.ExecContext(ctx, "DELETE FROM reply_sessions WHERE expires_at <= ?", millis)
 			_, _ = r.db.ExecContext(ctx, "DELETE FROM callback_routes WHERE expires_at <= ?", millis)
+			_, _ = r.db.ExecContext(ctx, "DELETE FROM worker_alert_bind_codes WHERE expires_at <= ?", millis)
 			_, _ = r.db.ExecContext(ctx, "DELETE FROM admin_sessions WHERE expires_at <= ?", millis)
 			_, _ = r.db.ExecContext(ctx, "UPDATE workers SET previous_signing_secret_enc = NULL, previous_signing_until = 0 WHERE previous_signing_until > 0 AND previous_signing_until <= ?", millis)
 		}
