@@ -48,6 +48,16 @@ CREATE TABLE IF NOT EXISTS grants (
 CREATE INDEX IF NOT EXISTS grants_bot_idx ON grants(bot_id, priority, worker_id);
 CREATE INDEX IF NOT EXISTS grants_worker_idx ON grants(worker_id);
 
+CREATE TABLE IF NOT EXISTS worker_alert_grants (
+  bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+  scene TEXT NOT NULL CHECK (scene IN ('c2c', 'group')),
+  target_id TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  allow_proactive INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS callback_routes (
   token TEXT PRIMARY KEY,
   bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,

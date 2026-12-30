@@ -116,6 +116,7 @@ docker compose up -d --build
 
 Go 网关默认每 5 分钟对已启用且有 Endpoint 的 Worker 做一次签名探测，管理台显示最近状态。可用 `WORKER_HEALTH_INTERVAL_MS` 调整间隔（最短 30 秒，设为 `0` 停止定时探测）。自动探测只检查健康状态；「探测 / 同步」也会同步 Manifest。
 
+- 在管理台「可见性」中将内置「网关告警」Worker 与 QQ 或 Telegram Bot 配对，开启主动推送并填入接收会话。每个 Bot 可设置一个私聊或群聊，QQ 填该 Bot 对应的 `user_openid` / `group_openid`，Telegram 填数字 `chat.id`。Worker 连续三次巡检失败时发送故障通知，恢复后通知收到故障消息的会话。关闭推送、停用规则或移除配对即可停止通知，发送结果可在「监控」中查询。
 - 设置 `GATEWAY_METRICS_TOKEN` 开启 Prometheus `GET /metrics`，采集器用 `Authorization: Bearer <token>` 请求。指标包含请求阶段、耗时、SQLite 队列与写入失败量、QQ WebSocket 和 Worker 状态。请求阶段指标按类型、平台及结果聚合。
 - 设置 `GATEWAY_ALERT_WEBHOOK_URL` 通过公网 HTTPS 接收 JSON 故障与恢复通知，可配 `GATEWAY_ALERT_WEBHOOK_TOKEN`。通知覆盖 QQ WebSocket 断连、Worker 持续探测或投递失败、平台 HTTP 401 及 SQLite 监控写入失败。接收方应把 `kind`、`target`、`state`、`code` 用于告警关联，网关会对未确认的通知短暂退避重发。
 

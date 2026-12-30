@@ -45,10 +45,16 @@ export interface WorkerItem {
   endpointUrl: string | null;
   manifest: WorkerManifest | null;
   enabled: boolean;
+  builtIn?: boolean;
   health?: RuntimeStatus<"healthy" | "degraded" | "unreachable">;
   signingOverlapUntil?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface WorkerAlertTarget {
+  scene: "c2c" | "group";
+  targetId: string;
 }
 
 export interface GrantItem {
@@ -62,6 +68,7 @@ export interface GrantItem {
   allowProactive: boolean;
   allowManage: boolean;
   proactiveScenes: Scene[];
+  alertTarget?: WorkerAlertTarget;
   priority: number;
   createdAt: string;
   updatedAt: string;

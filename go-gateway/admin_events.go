@@ -114,7 +114,7 @@ func (g *gateway) adminSnapshot(ctx context.Context, version int64, reason strin
 	if err != nil {
 		return nil, err
 	}
-	grants, err := queryGrants(ctx, tx)
+	grants, err := queryAdminGrants(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func (g *gateway) adminSnapshot(ctx context.Context, version int64, reason strin
 		return nil, err
 	}
 	return json.Marshal(map[string]any{"type": "snapshot", "version": version, "reason": reason,
-		"bots": publicRecords(bots, g.adminBotView), "workers": publicRecords(workers, g.adminWorkerView), "grants": publicRecords(grants, publicGrant)})
+		"bots": publicRecords(bots, g.adminBotView), "workers": g.adminWorkerViews(workers), "grants": grants})
 }
 
 func (g *gateway) adminStillAuthorized(ctx context.Context, auth adminAuth) bool {

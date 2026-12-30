@@ -87,6 +87,7 @@ func run(qq *qqClient) error {
 	maintenance.Go(func() { g.monitor.run(ctx) })
 	maintenance.Go(func() { g.runQQSockets(ctx) })
 	maintenance.Go(func() { g.runWorkerHealth(ctx) })
+	maintenance.Go(func() { g.runWorkerAlerts(ctx) })
 	maintenance.Go(func() { g.alerts.run(ctx) })
 	maintenance.Go(func() {
 		tick := time.NewTicker(time.Minute)

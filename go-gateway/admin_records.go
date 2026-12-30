@@ -141,16 +141,16 @@ func (g *gateway) adminListWorkers(w http.ResponseWriter, r *http.Request) {
 		adminDBError(w, err, "")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"workers": publicRecords(workers, g.adminWorkerView)})
+	writeJSON(w, 200, map[string]any{"workers": g.adminWorkerViews(workers)})
 }
 
 func (g *gateway) adminListGrants(w http.ResponseWriter, r *http.Request) {
-	grants, err := queryGrants(r.Context(), g.repo.db)
+	grants, err := queryAdminGrants(r.Context(), g.repo.db)
 	if err != nil {
 		adminDBError(w, err, "")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"grants": publicRecords(grants, publicGrant)})
+	writeJSON(w, 200, map[string]any{"grants": grants})
 }
 
 func (g *gateway) adminRoutesPreview(w http.ResponseWriter, r *http.Request) {
@@ -234,6 +234,10 @@ func (g *gateway) adminPutGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workerID := r.PathValue("workerId")
+	if workerID == workerAlertID {
+		g.adminPutWorkerAlertGrant(w, r, bot)
+		return
+	}
 	if _, err := g.repo.workerByID(ctx, workerID); err != nil {
 		adminDBError(w, err, "Worker not found")
 		return

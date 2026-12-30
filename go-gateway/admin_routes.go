@@ -38,6 +38,10 @@ func (g *gateway) registerAdmin(mux *http.ServeMux) {
 		g.adminDelete(w, r, "workers", "DELETE FROM workers WHERE id = ?", "Worker not found", r.PathValue("id"))
 	}))
 	mux.HandleFunc("DELETE /admin/grants/{botId}/{workerId}", g.adminGuard(true, func(w http.ResponseWriter, r *http.Request, _ adminAuth) {
+		if r.PathValue("workerId") == workerAlertID {
+			g.adminDelete(w, r, "grants", "DELETE FROM worker_alert_grants WHERE bot_id = ?", "Grant not found", r.PathValue("botId"))
+			return
+		}
 		g.adminDelete(w, r, "grants", "DELETE FROM grants WHERE bot_id = ? AND worker_id = ?", "Grant not found", r.PathValue("botId"), r.PathValue("workerId"))
 	}))
 	for pattern, handler := range map[string]http.HandlerFunc{

@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const workerHealthFailureThreshold = 3
+
 type runtimeStatus struct {
 	State     string `json:"state"`
 	Code      string `json:"code,omitempty"`
@@ -19,6 +21,8 @@ type workerHealth struct {
 	workerProbe
 	failures int
 	status   runtimeStatus
+	outageAt time.Time
+	name     string
 }
 
 type workerProbe struct{ createdAt, signing, endpoint string }
@@ -83,13 +87,17 @@ func (g *gateway) recordWorkerCheck(ctx context.Context, worker workerRecord, la
 	if problem != nil {
 		state = "degraded"
 		entry.failures++
-		if entry.failures >= 3 {
+		if entry.failures == workerHealthFailureThreshold {
+			entry.outageAt = time.Now()
+		}
+		if entry.failures >= workerHealthFailureThreshold {
 			state = "unreachable"
 		}
 	} else {
 		entry.failures = 0
 	}
 	changed := entry.status.State != state || entry.status.Code != code
+	entry.name = current.name
 	entry.status = runtimeStatus{State: state, Code: code, LatencyMS: &latency, CheckedAt: time.Now().UTC().Format(apiTimeLayout)}
 	g.health.workers[worker.id] = entry
 	if changed {
