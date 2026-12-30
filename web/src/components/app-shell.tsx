@@ -296,31 +296,29 @@ export const AppShell = React.memo(function AppShell({
         </div>
       </div>
 
-      {/* Mobile Floating FAB Menu */}
-      <div className="gw-mobile-fab-wrap">
-        <M3eFab variant="primary" size="small" aria-label="快速新建">
-          <M3eFabMenuTrigger htmlFor="gw-mobile-fab-menu">
-            <M3eIcon variant="rounded" name="add" />
-          </M3eFabMenuTrigger>
-        </M3eFab>
-        <M3eFabMenu id="gw-mobile-fab-menu" variant="primary">
-          <M3eFabMenuItem onClick={onCreateBot}>
-            <M3eIcon slot="icon" variant="rounded" name="smart_toy" filled />
-            新增 Bot
-          </M3eFabMenuItem>
-          <M3eFabMenuItem onClick={onCreateWorker}>
-            <M3eIcon slot="icon" variant="rounded" name="dns" filled />
-            新增 Worker
-          </M3eFabMenuItem>
-          <M3eFabMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
-            <M3eIcon slot="icon" variant="rounded" name="add_link" filled />
-            配置授权
-          </M3eFabMenuItem>
-        </M3eFabMenu>
-      </div>
-
-      {/* Mobile Bottom Navigation Bar */}
+      {/* Mobile Bottom Navigation and FAB Menu */}
       <div className="gw-mobile-nav-wrap">
+        <div className="gw-mobile-fab-wrap">
+          <M3eFab variant="primary" size="small" aria-label="快速新建">
+            <M3eFabMenuTrigger htmlFor="gw-mobile-fab-menu">
+              <M3eIcon variant="rounded" name="add" />
+            </M3eFabMenuTrigger>
+          </M3eFab>
+          <M3eFabMenu id="gw-mobile-fab-menu" variant="primary">
+            <M3eFabMenuItem onClick={onCreateBot}>
+              <M3eIcon slot="icon" variant="rounded" name="smart_toy" filled />
+              新增 Bot
+            </M3eFabMenuItem>
+            <M3eFabMenuItem onClick={onCreateWorker}>
+              <M3eIcon slot="icon" variant="rounded" name="dns" filled />
+              新增 Worker
+            </M3eFabMenuItem>
+            <M3eFabMenuItem disabled={!canCreateGrant} onClick={onCreateGrant}>
+              <M3eIcon slot="icon" variant="rounded" name="add_link" filled />
+              配置授权
+            </M3eFabMenuItem>
+          </M3eFabMenu>
+        </div>
         <M3eNavBar mode="compact">
           {NAV_ORDER.map((tab) => {
             const meta = TAB_META[tab];

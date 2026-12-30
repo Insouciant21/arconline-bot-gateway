@@ -541,10 +541,6 @@ samp,
   display: none;
 }
 
-.gw-mobile-fab-wrap {
-  display: none;
-}
-
 /* ==========================================================================
    Overview Bento Grid & KPI Cards
    ========================================================================== */
@@ -1752,15 +1748,15 @@ samp,
   }
 
   .gw-mobile-nav-wrap m3e-nav-bar {
-    --m3e-nav-bar-vertical-item-width: min(92px, 24vw);
+    /* Let the flex items share the bar without a per-item minimum. */
+    --m3e-nav-bar-vertical-item-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .gw-mobile-fab-wrap {
-    display: block;
-    position: fixed;
+    position: absolute;
     right: 16px;
-    bottom: 80px;
-    z-index: 35;
+    bottom: calc(100% + 12px);
   }
 }
 
