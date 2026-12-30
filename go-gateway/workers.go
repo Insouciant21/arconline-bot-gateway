@@ -258,7 +258,7 @@ func workerSignature(secret []byte, timestamp string, body []byte) string {
 }
 
 func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, deliveryID string, envelope any, validate func(wireObject) bool) (value wireObject, httpStatus int, latencyMS int64, problem error) {
-	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "worker", Operation: "POST " + action, WorkerID: worker.id})
+	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "worker", Operation: "POST " + action, alertInstance: worker.createdAt, WorkerID: worker.id})
 	defer func() {
 		if problem != nil {
 			code := "WORKER_FAILED"

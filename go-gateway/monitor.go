@@ -14,6 +14,7 @@ import (
 )
 
 type requestRecord struct {
+	alertInstance   string
 	ID              string   `json:"id"`
 	RequestID       string   `json:"requestId"`
 	TraceID         string   `json:"traceId"`
@@ -224,11 +225,11 @@ func (s *requestSpan) finishWithStatus(status int, failed bool) {
 		if s.monitor.metrics != nil {
 			s.monitor.metrics.record(*r)
 		}
-		if r.Kind == "worker" && r.Operation == "POST event" {
-			s.monitor.alerts.observe("worker_delivery", r.WorkerID, r.Code, failed || r.Outcome == "error", 3)
+		if r.Kind == "worker" && r.Operation == "POST event" && r.alertInstance != "" {
+			s.monitor.alerts.observeKey(alertKey{kind: "worker_delivery", target: r.WorkerID, instance: r.alertInstance}, r.Code, failed || r.Outcome == "error", 3)
 		}
-		if r.Kind == "platform" && r.BotID != "" && (status == 401 || !failed && r.Outcome == "ok") {
-			s.monitor.alerts.observe("platform_auth", r.BotID, "PLATFORM_UNAUTHORIZED", status == 401, 1)
+		if r.Kind == "platform" && r.BotID != "" && r.alertInstance != "" && (status == 401 || !failed && r.Outcome == "ok") {
+			s.monitor.alerts.observeKey(alertKey{kind: "platform_auth", target: r.BotID, instance: r.alertInstance}, "PLATFORM_UNAUTHORIZED", status == 401, 1)
 		}
 	})
 }

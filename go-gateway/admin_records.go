@@ -168,6 +168,27 @@ func (g *gateway) adminRoutesPreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *gateway) adminDelete(w http.ResponseWriter, r *http.Request, reason, query, notFound string, args ...any) {
+	if oneOf(reason, "workers", "bots") {
+		var createdAt string
+		id := args[0].(string)
+		g.health.mu.Lock()
+		err := g.repo.db.QueryRowContext(r.Context(), query+" RETURNING created_at", args...).Scan(&createdAt)
+		if err == nil && reason == "workers" {
+			delete(g.health.workers, id)
+			g.alerts.forget(alertKey{kind: "worker_health", target: id, instance: createdAt})
+			g.alerts.forget(alertKey{kind: "worker_delivery", target: id, instance: createdAt})
+		} else if err == nil {
+			g.alerts.forget(alertKey{kind: "platform_auth", target: id, instance: createdAt})
+		}
+		g.health.mu.Unlock()
+		if err != nil {
+			adminDBError(w, err, notFound)
+			return
+		}
+		g.adminChanged(reason)
+		adminOK(w)
+		return
+	}
 	resp, err := g.repo.db.ExecContext(r.Context(), query, args...)
 	if err != nil {
 		adminDBError(w, err, notFound)

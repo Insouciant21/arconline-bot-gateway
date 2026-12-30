@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -12,7 +13,7 @@ import (
 	"time"
 )
 
-type alertKey struct{ kind, target string }
+type alertKey struct{ kind, target, instance string }
 
 type alertNotice struct {
 	Source string `json:"source"`
@@ -28,6 +29,7 @@ type alertIncident struct {
 	active   bool
 	sent     bool
 	code     string
+	sentCode string
 	next     time.Time
 }
 
@@ -37,9 +39,10 @@ type gatewayAlerts struct {
 	endpoint  string
 	token     string
 	client    *http.Client
+	db        *sql.DB
 }
 
-func newGatewayAlerts(client *http.Client) (*gatewayAlerts, error) {
+func newGatewayAlerts(client *http.Client, db *sql.DB) (*gatewayAlerts, error) {
 	target := envOr("GATEWAY_ALERT_WEBHOOK_URL", "")
 	if target == "" {
 		return nil, nil
@@ -49,14 +52,17 @@ func newGatewayAlerts(client *http.Client) (*gatewayAlerts, error) {
 		return nil, errors.New("GATEWAY_ALERT_WEBHOOK_URL requires a public HTTPS URL")
 	}
 	return &gatewayAlerts{incidents: make(map[alertKey]*alertIncident), endpoint: u.String(),
-		token: envOr("GATEWAY_ALERT_WEBHOOK_TOKEN", ""), client: client}, nil
+		token: envOr("GATEWAY_ALERT_WEBHOOK_TOKEN", ""), client: client, db: db}, nil
 }
 
 func (a *gatewayAlerts) observe(kind, target, code string, failed bool, threshold int) {
+	a.observeKey(alertKey{kind: kind, target: target}, code, failed, threshold)
+}
+
+func (a *gatewayAlerts) observeKey(key alertKey, code string, failed bool, threshold int) {
 	if a == nil {
 		return
 	}
-	key := alertKey{kind, target}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	incident := a.incidents[key]
@@ -79,6 +85,15 @@ func (a *gatewayAlerts) observe(kind, target, code string, failed bool, threshol
 	}
 }
 
+func (a *gatewayAlerts) forget(key alertKey) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	delete(a.incidents, key)
+	a.mu.Unlock()
+}
+
 func (a *gatewayAlerts) run(ctx context.Context) {
 	if a == nil {
 		return
@@ -97,7 +112,11 @@ func (a *gatewayAlerts) run(ctx context.Context) {
 
 func (a *gatewayAlerts) flush(ctx context.Context, now time.Time) {
 	a.mu.Lock()
-	pending := make(map[alertKey]alertNotice)
+	type queuedAlert struct {
+		alertNotice
+		incident *alertIncident
+	}
+	pending := make(map[alertKey]queuedAlert)
 	for key, incident := range a.incidents {
 		if incident.active == incident.sent {
 			if !incident.active && incident.failures == 0 {
@@ -108,26 +127,55 @@ func (a *gatewayAlerts) flush(ctx context.Context, now time.Time) {
 		if now.Before(incident.next) || len(pending) >= 8 {
 			continue
 		}
-		state := "recovered"
+		state, code := "recovered", incident.sentCode
 		if incident.active {
-			state = "firing"
+			state, code = "firing", incident.code
 		}
 		incident.next = now.Add(time.Minute)
-		pending[key] = alertNotice{"bot-gateway", key.kind, key.target, state, incident.code, now.UTC().Format(apiTimeLayout)}
+		pending[key] = queuedAlert{alertNotice{"bot-gateway", key.kind, key.target, state, code, now.UTC().Format(apiTimeLayout)}, incident}
 	}
 	a.mu.Unlock()
 	for key, notice := range pending {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := a.send(ctx, notice); err != nil {
+		table := ""
+		switch key.kind {
+		case "worker_delivery", "worker_health":
+			table = "workers"
+		case "platform_auth":
+			table = "bots"
+		}
+		if table != "" {
+			var exists bool
+			if err := a.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM "+table+" WHERE id = ? AND created_at = ?)", key.target, key.instance).Scan(&exists); err != nil {
+				continue
+			}
+			if !exists {
+				a.forget(key)
+				continue
+			}
+		}
+		a.mu.Lock()
+		incident := a.incidents[key]
+		current := incident == notice.incident && incident.active == (notice.State == "firing")
+		if incident == notice.incident && !current {
+			incident.next = time.Time{}
+		}
+		a.mu.Unlock()
+		if !current {
+			continue
+		}
+		if err := a.send(ctx, notice.alertNotice); err != nil {
 			log.Printf("gateway alert delivery failed for %s", notice.Kind)
 			continue
 		}
 		a.mu.Lock()
-		incident := a.incidents[key]
-		incident.sent = notice.State == "firing"
-		incident.next = time.Time{}
+		if incident := a.incidents[key]; incident == notice.incident {
+			incident.sent = notice.State == "firing"
+			incident.sentCode = notice.Code
+			incident.next = time.Time{}
+		}
 		a.mu.Unlock()
 	}
 }

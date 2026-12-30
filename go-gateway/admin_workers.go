@@ -112,6 +112,7 @@ func (g *gateway) adminEditWorker(w http.ResponseWriter, r *http.Request) {
 	if flag, ok := body.get("enabled").(bool); ok {
 		enabled = flag
 	}
+	g.health.mu.Lock()
 	worker, err := scanWorker(g.repo.db.QueryRowContext(r.Context(), `UPDATE workers SET
 		name = COALESCE(?, name), description = CASE WHEN ? THEN ? ELSE description END,
 		endpoint_url = CASE WHEN ? THEN ? ELSE endpoint_url END,
@@ -122,6 +123,10 @@ func (g *gateway) adminEditWorker(w http.ResponseWriter, r *http.Request) {
 		WHERE id = ? AND (? = 0 OR previous_signing_until <= ?) RETURNING `+workerColumns,
 		nullString(jsTrim(body.text("name"))), body.has("description"), nullString(jsTrim(body.text("description"))), body.has("endpointUrl"), endpoint,
 		signing, until, signing, until, signing, body.has("manifest"), manifest, enabled, now.Format(apiTimeLayout), r.PathValue("id"), until, now.UnixMilli()))
+	if err == nil {
+		g.invalidateWorkerCheck(worker.id, worker)
+	}
+	g.health.mu.Unlock()
 	if errors.Is(err, sql.ErrNoRows) && until != 0 {
 		if _, lookupErr := g.repo.workerByID(r.Context(), r.PathValue("id")); lookupErr == nil {
 			adminError(w, 409, "A signing secret overlap is already active")

@@ -37,7 +37,7 @@ func (g *gateway) downloadTelegram(w http.ResponseWriter, r *http.Request, worke
 	}
 	tagRequest(r.Context(), bot.id, worker.id, bot.platform, token.Scene)
 	tagTrace(r.Context(), token.TraceID)
-	ctx, span := g.beginSpan(r.Context(), requestRecord{Kind: "platform", Operation: "getFile"})
+	ctx, span := g.beginSpan(r.Context(), requestRecord{Kind: "platform", Operation: "getFile", alertInstance: bot.createdAt})
 	observed := &observedResponse{ResponseWriter: w, span: span}
 	w = observed
 	upstreamStatus := 0

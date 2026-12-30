@@ -64,7 +64,7 @@ func run(qq *qqClient) error {
 	defer repo.db.Close()
 	g := newGatewayService(repo, store, qq)
 	g.admin.access = access
-	g.alerts, err = newGatewayAlerts(qq.api)
+	g.alerts, err = newGatewayAlerts(qq.api, repo.db)
 	if err != nil {
 		return err
 	}
