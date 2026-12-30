@@ -511,6 +511,9 @@ export class TelegramAdapter implements ChannelAdapter {
       return {};
     }
     if (message.type !== "media") throw unsupportedCapability("telegram", "This message type requires a QQ bot");
+    if (message.mediaType === "videoNote" && "url" in message.media) {
+      throw unsupportedCapability("telegram", "Telegram video notes require an upload or a fileId");
+    }
 
     let sent: { messageId?: string; partial?: boolean };
     try {
@@ -673,9 +676,6 @@ export class TelegramAdapter implements ChannelAdapter {
     let sentId: string | undefined;
 
     if (!("mediaId" in message.media)) {
-      if ("url" in message.media && message.mediaType === "videoNote") {
-        throw unsupportedCapability("telegram", "Telegram video notes require an upload or a fileId");
-      }
       const res = await this.callJson<{ message_id?: number }>(creds.botToken, method, {
         ...extra,
         chat_id: target.conversationId,
