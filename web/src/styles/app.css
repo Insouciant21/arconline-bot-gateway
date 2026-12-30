@@ -23,6 +23,7 @@
   --gw-radius-pill: 9999px;
 
   /* Fallbacks before <m3e-theme> hydrates */
+  --gw-boot-bg: light-dark(#f4f2fc, #191821);
   --gw-spring-fast: var(--md-sys-motion-spring-fast-spatial, 350ms cubic-bezier(0.42, 1.67, 0.21, 0.9));
   --gw-spring-default: var(--md-sys-motion-spring-default-spatial, 500ms cubic-bezier(0.38, 1.21, 0.22, 1));
   --gw-effects-fast: var(--md-sys-motion-spring-fast-effects, 150ms cubic-bezier(0.31, 0.94, 0.34, 1));
@@ -38,6 +39,7 @@ html {
   margin: 0;
   padding: 0;
   min-height: 100%;
+  background-color: var(--md-sys-color-background, var(--gw-boot-bg));
   font-family: var(--gw-font-sans);
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
@@ -61,8 +63,8 @@ m3e-heading[emphasized] {
 m3e-theme {
   display: block;
   min-height: 100dvh;
-  background-color: var(--md-sys-color-surface-container-low, #f4f2fc);
-  color: var(--md-sys-color-on-surface, #1b1b21);
+  background-color: var(--md-sys-color-surface-container-low, var(--gw-boot-bg));
+  color: var(--md-sys-color-on-surface, light-dark(#1b1b21, #e6e2ee));
 }
 
 code,
@@ -94,7 +96,7 @@ samp,
   align-items: center;
   justify-content: center;
   gap: 16px;
-  color: var(--md-sys-color-on-surface-variant, #464652);
+  color: var(--md-sys-color-on-surface-variant, light-dark(#464652, #c6c4d0));
   font-size: 14px;
 }
 
@@ -102,7 +104,7 @@ samp,
   width: 44px;
   height: 44px;
   border-radius: 16px;
-  background: var(--md-sys-color-primary-container, #e2dfff);
+  background: var(--md-sys-color-primary-container, light-dark(#e2dfff, #494572));
   animation: gw-boot-pulse 1.3s ease-in-out infinite;
 }
 
@@ -128,6 +130,7 @@ samp,
   width: 100%;
   height: 100%;
   display: block;
+  color: var(--md-sys-color-on-primary);
 }
 
 /* Center icons cleanly inside <m3e-shape> (whose .wrapper is block-level) */

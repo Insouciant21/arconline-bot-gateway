@@ -73,6 +73,8 @@ export function loadThemeSettings(): ThemeSettings {
 export function applyThemeToRoot(settings: ThemeSettings): void {
   const el = document.getElementById("gw-m3e-theme");
   if (el) {
+    // M3e reads the inline color-scheme when computing the automatic palette.
+    document.documentElement.style.colorScheme = settings.scheme === "auto" ? "" : settings.scheme;
     el.setAttribute("color", settings.color);
     el.setAttribute("scheme", settings.scheme);
     el.setAttribute("variant", settings.variant);
