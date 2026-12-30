@@ -286,7 +286,8 @@ Worker 返回 `HTTP 200` 合法 JSON：
 - `media` 支持以下来源。
   - `{ "mediaId": "med_..." }`：先通过 `POST /v1/media` 上传后返回的临时媒体 ID（推荐，无需暴露公网图床）；
   - `{ "url": "https://..." }`：公网 `https://` 直链（协议 v1 入口仅接受 `https:`；QQ 大文件/视频/语音/文件类型会先由网关下载再分片上传至 COS，因此需确保该 URL 从网关服务器可访问且返回完整 `200` 响应）。
-  - `{ "fileId": "telegram_file_id" }`：使用同一个 Telegram Bot 已收到或发送的文件 ID 直接重发。Telegram 视频便笺必须用 `mediaId` 或 `fileId`。
+  - `{ "fileId": "telegram_file_id" }`：使用同一个 Telegram Bot 已收到或发送的文件 ID 直接重发。
+  - [Telegram 视频便笺](https://core.telegram.org/bots/api#sendvideonote)须使用 `mediaId` 或 `fileId`。传 `media.url` 会返回 `422 DELIVERY_REJECTED`，即使提供了 `fallbackText`。
 - **QQ 与 Telegram 的 `fallbackText` 差异**：QQ 只在媒体**准备阶段**（`/files` URL 拉取 / base64 直传，或 `upload_prepare` / COS PUT / `upload_part_finish` / 分片合并 `/files` 分片上传，均保持 `srv_send_msg=false`，确定没有任何消息发给用户）失败时发送 `fallbackText`；一旦进入 `/messages` 发媒体消息阶段，任何超时、5xx、429 或 202 异步审核结果都会原样向上抛出，绝不追加 `fallbackText`。Telegram 在 `sendPhoto`/`sendDocument` 返回明确的非 403/429 `4xx` 参数错误（如图片尺寸非法 `PHOTO_INVALID_DIMENSIONS`）时会补发 `fallbackText`，但在超时、5xx、429 或 403（机器人被封禁/踢出）时不会补发。
 - **Telegram 长说明行为**：当 `text` 超过 Telegram 1024 字符的 caption 上限时，网关先发图片再补发一条纯文本；若图片已成功送达但补发长文本失败，网关返回 `200 { "ok": true, "messageId": "...", "partial": true }`（不触发 `fallbackText`，也不会让同 `Idempotency-Key` 重试重发图片）。
 - 平台明确拒绝媒体且符合降级条件时，网关可发 `fallbackText`。发送阶段超时、5xx 或 429 时，返回结构化的 `deliveryState`（见 5.7）。
