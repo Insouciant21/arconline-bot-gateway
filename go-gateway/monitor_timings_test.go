@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -272,4 +273,41 @@ func mustJSON(v any) []byte {
 		panic(err)
 	}
 	return b
+}
+
+func TestConcurrentTimingsAndFlush(t *testing.T) {
+	repo, err := openRepository(":memory:", "test-master-key-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.db.Close()
+	g := newGatewayService(repo, nil, mockQQClient(t, "http://127.0.0.1:1"))
+	ctx, span := g.beginSpan(t.Context(), requestRecord{Kind: "platform", Operation: "sendMessage (image)"})
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				g.monitor.flush(ctx)
+			}
+		}
+	}()
+	var group sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		group.Go(func() {
+			for j := 0; j < 200; j++ {
+				addTiming(ctx, "upload_parts", time.Millisecond)
+			}
+		})
+	}
+	group.Wait()
+	close(stop)
+	<-done
+	span.finish(200)
+	g.monitor.flush(t.Context())
 }
