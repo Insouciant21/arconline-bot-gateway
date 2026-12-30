@@ -120,9 +120,9 @@ Go 网关默认每 5 分钟对已启用且有 Endpoint 的 Worker 做一次签�
 - 设置 `GATEWAY_METRICS_TOKEN` 开启 Prometheus `GET /metrics`，采集器用 `Authorization: Bearer <token>` 请求。指标包含请求阶段、耗时、SQLite 队列与写入失败量、QQ WebSocket 和 Worker 状态。请求阶段指标按类型、平台及结果聚合。
 - 设置 `GATEWAY_ALERT_WEBHOOK_URL` 通过公网 HTTPS 接收 JSON 故障与恢复通知，可配 `GATEWAY_ALERT_WEBHOOK_TOKEN`。通知覆盖 QQ WebSocket 断连、Worker 持续探测或投递失败、平台 HTTP 401 及 SQLite 监控写入失败。接收方应把 `kind`、`target`、`state`、`code` 用于告警关联，网关会对未确认的通知短暂退避重发。
 
-管理台「监控」默认查询最近 24 小时，可按时间、平台、Bot、Worker、方向和结果筛选。点击请求 ID 可查看 Webhook 验证、消息路由、Worker 响应和平台投递的时间线。使用已签发回复令牌的异步回调带有自己的 `X-Request-Id`，也会出现在原消息的时间线里。入口耗时计到响应就绪，各后台调用计到操作结束。
+管理台「监控」默认查询最近 24 小时，可按时间、平台、Bot、Worker、方向、结果和操作（如 `POST /v1/replies` 或 `sendMessage (image)`）筛选。顶部同时给出当前筛选的整体 P50/P95，以及按「网关入口 / 消息路由 / 调用 Worker / 平台投递」拆分的 P50/P95 卡片（卡片不受「方向」筛选影响，点击即可切换方向筛选）。点击请求 ID 可查看 Webhook 验证、消息路由、Worker 响应和平台投递的时间线，包含相对链路起点偏移和横条、各阶段耗时标签。使用已签发回复令牌的异步回调带有自己的 `X-Request-Id`，也会出现在原消息的时间线里。入口耗时计到响应就绪，各后台调用计到操作结束。
 
-监控记录批量写入 `DB_PATH` 指定的 SQLite 数据库。Compose 将其保存在挂载的 `./data` 目录，重启和重建容器后可以继续查询历史。最多保留 7 天和 50,000 条操作记录，每页返回最多 100 条。已写入的进行中记录会在重启后标为「已中断」。历史仅向通过后台认证的管理员开放，字段包括脱敏路由和操作、Bot/Worker ID、错误码、场景、耗时、消息或媒体计数及送达状态。
+监控记录批量写入 `DB_PATH` 指定的 SQLite 数据库。Compose 将其保存在挂载的 `./data` 目录，重启和重建容器后可以继续查询历史。最多保留 7 天和 50,000 条操作记录，每页返回最多 100 条。已写入的进行中记录会在重启后标为「已中断」。历史仅向通过后台认证的管理员开放，字段包括脱敏路由和操作、Bot/Worker ID、错误码与平台错误码、平台状态码、QQ `platformTraceId`、场景、耗时、消息或媒体计数、媒体大小/MIME/投递路径 `mediaPath`/回退原因 `mediaFallback`、分片数与上传并发度、重试次数，以及 `timings` 分阶段耗时（毫秒，仅记录本次请求实际经过的阶段，包含会话锁等待 `session_lock`、传输并发等待 `transfer_wait`、URL 直传尝试 `gateway_url`/`direct_url`/`base64`、外链下载 `download_external`、分片上传各步 `upload_prepare`/`upload_parts`/`cos_put`/`upload_part_finish`/`upload_merge`、发送消息 `send_message`、重试退避 `retry_wait`、Worker HTTP `worker_http` 及 Telegram `tg_<方法名>` 等；阶段间存在嵌套或并行累计时不可直接相加）。
 
 `/admin` 提供两种**互斥**的认证模式（配置不完整时启动即报错，绝不静默降级）：
 

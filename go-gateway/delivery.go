@@ -82,8 +82,10 @@ func (g *gateway) idempotent(r *http.Request, worker workerIdentity, fingerprint
 		if active.hash != hash {
 			return errorResult(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "Idempotency-Key was already used with a different operation or payload")
 		}
+		waitStart := time.Now()
 		select {
 		case <-active.done:
+			addTiming(ctx, "idempotent_wait", time.Since(waitStart))
 			tagCode(ctx, "IDEMPOTENCY_HIT", "")
 			return active.response
 		case <-ctx.Done():

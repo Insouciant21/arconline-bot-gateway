@@ -44,6 +44,24 @@ export interface RequestRecord extends RequestDescription {
   retryAfterSeconds?: number;
   mediaBytes?: number;
   mediaType?: string;
+  upstreamStatus?: number;
+  platformTraceId?: string;
+  retries?: number;
+  mediaPath?: string;
+  mediaFallback?: string;
+  uploadParts?: number;
+  uploadConcurrency?: number;
+  timings?: Record<string, number>;
+}
+
+export interface RequestKindStats {
+  kind: RequestKind;
+  count: number;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  avgMs: number | null;
+  maxMs: number | null;
+  errors: number;
 }
 
 export interface RequestFilter {
@@ -53,6 +71,7 @@ export interface RequestFilter {
   botId?: string;
   workerId?: string;
   outcome?: RequestOutcome;
+  operation?: string;
   errorsOnly?: boolean;
   hours?: number;
   cursor?: string;
@@ -63,7 +82,10 @@ export interface RequestMonitorSnapshot {
   count: number;
   errors: number;
   inProgress: number;
+  p50Ms: number | null;
   p95Ms: number | null;
+  byKind: RequestKindStats[];
+  operations: string[];
   windowMs: number;
   capacity: number;
   retentionMs: number;

@@ -94,7 +94,9 @@ func (g *gateway) reply(w http.ResponseWriter, r *http.Request, worker workerIde
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)
 	defer cancel()
 	r = r.WithContext(ctx)
+	stopBody := timeStage(r.Context(), "read_body")
 	body, result := readWireBody(w, r)
+	stopBody()
 	if result.status != 0 {
 		result.write(w)
 		return
@@ -161,7 +163,9 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 	if realReply {
 		done = g.replies.startRealReply(p, message.text("type") != "typing")
 	}
+	stopLock := timeStage(ctx, "session_lock")
 	release, ok := g.replies.acquire(ctx, p.SessionID)
+	stopLock()
 	if !ok {
 		response = rejected("Reply could not start before its deadline", true).response(p.Platform)
 		if done != nil {
@@ -205,10 +209,13 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 	if bot.platform == "qq" && kind == "mediaGroup" {
 		return rejected("Photo albums require a Telegram bot", false).response("qq")
 	}
+	stopState := timeStage(ctx, "reply_state")
 	if err := g.flushReplyState(ctx, p.SessionID); err != nil {
+		stopState()
 		return rejected("Could not persist the previous reply state", true).response(bot.platform)
 	}
 	state, err := g.repo.loadReplyState(ctx, p.SessionID)
+	stopState()
 	if err != nil {
 		return rejected("Could not read reply session", true).response(bot.platform)
 	}

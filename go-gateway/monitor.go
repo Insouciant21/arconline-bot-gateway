@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"log"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,31 +15,38 @@ import (
 )
 
 type requestRecord struct {
-	alertInstance   string
-	ID              string   `json:"id"`
-	RequestID       string   `json:"requestId"`
-	TraceID         string   `json:"traceId"`
-	ParentID        string   `json:"parentId,omitempty"`
-	Kind            string   `json:"kind"`
-	Operation       string   `json:"operation"`
-	BotID           string   `json:"botId,omitempty"`
-	WorkerID        string   `json:"workerId,omitempty"`
-	Platform        string   `json:"platform,omitempty"`
-	Scene           string   `json:"scene,omitempty"`
-	StartedAt       int64    `json:"startedAt"`
-	DurationMS      *float64 `json:"durationMs"`
-	HTTPStatus      *int     `json:"httpStatus"`
-	Outcome         string   `json:"outcome"`
-	Code            string   `json:"code,omitempty"`
-	Command         string   `json:"command,omitempty"`
-	PlatformCode    int64    `json:"platformCode,omitempty"`
-	DeliveryState   string   `json:"deliveryState,omitempty"`
-	Retryable       *bool    `json:"retryable,omitempty"`
-	RetryAfter      int64    `json:"retryAfterSeconds,omitempty"`
-	MessageCount    int      `json:"messageCount,omitempty"`
-	AttachmentCount int      `json:"attachmentCount,omitempty"`
-	MediaType       string   `json:"mediaType,omitempty"`
-	MediaBytes      int64    `json:"mediaBytes,omitempty"`
+	alertInstance     string
+	ID                string             `json:"id"`
+	RequestID         string             `json:"requestId"`
+	TraceID           string             `json:"traceId"`
+	ParentID          string             `json:"parentId,omitempty"`
+	Kind              string             `json:"kind"`
+	Operation         string             `json:"operation"`
+	BotID             string             `json:"botId,omitempty"`
+	WorkerID          string             `json:"workerId,omitempty"`
+	Platform          string             `json:"platform,omitempty"`
+	Scene             string             `json:"scene,omitempty"`
+	StartedAt         int64              `json:"startedAt"`
+	DurationMS        *float64           `json:"durationMs"`
+	HTTPStatus        *int               `json:"httpStatus"`
+	Outcome           string             `json:"outcome"`
+	Code              string             `json:"code,omitempty"`
+	Command           string             `json:"command,omitempty"`
+	PlatformCode      int64              `json:"platformCode,omitempty"`
+	PlatformTraceID   string             `json:"platformTraceId,omitempty"`
+	DeliveryState     string             `json:"deliveryState,omitempty"`
+	Retryable         *bool              `json:"retryable,omitempty"`
+	RetryAfter        int64              `json:"retryAfterSeconds,omitempty"`
+	Retries           int                `json:"retries,omitempty"`
+	MessageCount      int                `json:"messageCount,omitempty"`
+	AttachmentCount   int                `json:"attachmentCount,omitempty"`
+	MediaType         string             `json:"mediaType,omitempty"`
+	MediaBytes        int64              `json:"mediaBytes,omitempty"`
+	MediaPath         string             `json:"mediaPath,omitempty"`
+	MediaFallback     string             `json:"mediaFallback,omitempty"`
+	UploadParts       int                `json:"uploadParts,omitempty"`
+	UploadConcurrency int                `json:"uploadConcurrency,omitempty"`
+	Timings           map[string]float64 `json:"timings,omitempty"`
 }
 
 const maxPendingRequests = 2000
@@ -193,13 +201,60 @@ func tagCode(ctx context.Context, code, outcome string) {
 	})
 }
 
+// AddTiming adds to a named stage duration on the current span (accumulating repeated calls).
+func addTiming(ctx context.Context, name string, elapsed time.Duration) {
+	if elapsed <= 0 {
+		return
+	}
+	contextSpan(ctx).update(func(r *requestRecord) {
+		if r.Timings == nil {
+			r.Timings = make(map[string]float64)
+		}
+		r.Timings[name] = math.Round((r.Timings[name]+float64(elapsed.Microseconds())/1000)*10) / 10
+	})
+}
+
+func timeStage(ctx context.Context, name string) func() {
+	started := time.Now()
+	return func() { addTiming(ctx, name, time.Since(started)) }
+}
+
+func intPtrOrNil(v int) *int {
+	if v <= 0 {
+		return nil
+	}
+	return &v
+}
+
+func tagMediaInfo(ctx context.Context, size int64, mediaType string) {
+	contextSpan(ctx).update(func(r *requestRecord) {
+		if r.MediaBytes == 0 {
+			r.MediaBytes = size
+		}
+		if r.MediaType == "" {
+			r.MediaType = mediaType
+		}
+	})
+}
+
 func (s *requestSpan) finish(status int) {
 	s.finishWithStatus(status, status >= 400)
 }
 
 func (s *requestSpan) finishPlatform(result apiResponse) {
 	s.delivery(result.body)
-	s.finishWithStatus(result.upstreamStatus, result.status >= 400)
+	s.update(func(r *requestRecord) {
+		if r.HTTPStatus == nil {
+			status := result.upstreamStatus
+			if status == 0 {
+				status = result.status
+			}
+			if status > 0 {
+				r.HTTPStatus = &status
+			}
+		}
+	})
+	s.finishWithStatus(0, result.status >= 400)
 }
 
 func (s *requestSpan) finishWithStatus(status int, failed bool) {
@@ -249,6 +304,9 @@ func (s *requestSpan) delivery(body any) {
 		}
 		r.PlatformCode, _ = data["platformCode"].(int64)
 		r.RetryAfter, _ = data["retryAfter"].(int64)
+		if trace, ok := data["traceId"].(string); ok && len(trace) <= 128 {
+			r.PlatformTraceID = trace
+		}
 		if data["partial"] == true {
 			r.Outcome = "partial"
 		}

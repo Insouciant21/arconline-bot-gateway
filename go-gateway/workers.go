@@ -323,6 +323,7 @@ func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, d
 	started := time.Now()
 	resp, err := g.workerAPI.Do(req)
 	latency := time.Since(started).Milliseconds()
+	addTiming(ctx, "worker_http", time.Since(started))
 	if err != nil {
 		code, message := "WORKER_NETWORK_ERROR", "Worker request failed"
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -332,6 +333,7 @@ func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, d
 	}
 	defer resp.Body.Close()
 	status := resp.StatusCode
+	contextSpan(ctx).update(func(r *requestRecord) { r.HTTPStatus = intPtrOrNil(status) })
 	var payload wireObject
 	if status == http.StatusNoContent && action == "event" {
 		payload = wireObject{property("action", "ignore")}

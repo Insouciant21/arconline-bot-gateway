@@ -64,15 +64,20 @@ func (g *gateway) downloadInbound(w http.ResponseWriter, r *http.Request, worker
 	reference := fileID
 	if adapter.signedFileURLs {
 		reference = token.AttachmentURLs[fileID]
+		stopWait := timeStage(ctx, "transfer_wait")
 		select {
 		case g.transfers <- struct{}{}:
+			stopWait()
 			defer func() { <-g.transfers }()
 		default:
+			stopWait()
 			rejected("QQ media transfers are busy", true).response(bot.platform).write(w)
 			return
 		}
 	}
+	stopOpen := timeStage(ctx, "open_file")
 	resp, failure := adapter.openFile(ctx, bot, reference)
+	stopOpen()
 	if failure.status != 0 {
 		upstreamStatus = failure.upstreamStatus
 		failure.write(w)

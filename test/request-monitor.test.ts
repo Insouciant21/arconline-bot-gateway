@@ -242,3 +242,34 @@ it("retries buffered writes after a storage failure without changing the gateway
     db.close();
   }
 });
+
+it("computes P50, P95 and per-kind latency stats with operation filtering", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const history = new RequestHistory(db);
+    const now = Date.now();
+    const record = (id: string, kind: RequestRecord["kind"], operation: string, durationMs: number | null): RequestRecord => ({
+      id, requestId: id, traceId: "t1", kind, operation, startedAt: now - 1_000, durationMs, httpStatus: 200, outcome: "ok",
+    });
+    history.write([
+      record("1", "incoming", "POST /webhooks/qq/:botId", 10),
+      record("2", "worker", "POST event", 20),
+      record("3", "platform", "sendMessage (image)", 5_000),
+      record("4", "platform", "sendMessage (image)", 7_000),
+    ]);
+    const base = new RequestMonitor(history).snapshot({ hours: 1 });
+    expect(base.p50Ms).toBe(20);
+    expect(base.p95Ms).toBe(7_000);
+    expect(base.byKind.map((row) => [row.kind, row.p95Ms])).toEqual([
+      ["incoming", 10], ["routing", null], ["worker", 20], ["platform", 7_000],
+    ]);
+    const onlyPlatform = new RequestMonitor(history).snapshot({ hours: 1, kind: "platform" });
+    expect(onlyPlatform.count).toBe(2);
+    expect(onlyPlatform.byKind.find((row) => row.kind === "worker")?.count).toBe(1);
+    const byOp = new RequestMonitor(history).snapshot({ hours: 1, operation: "sendMessage (image)" });
+    expect(byOp).toMatchObject({ count: 2, p50Ms: 5_000, p95Ms: 7_000 });
+    expect(byOp.operations).toContain("sendMessage (image)");
+  } finally {
+    db.close();
+  }
+});

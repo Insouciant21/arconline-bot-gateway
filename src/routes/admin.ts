@@ -504,7 +504,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
 
   api.get("/requests", (c) => {
     c.header("cache-control", "no-store");
-    const { kind, requestId, platform, botId, workerId, outcome, errorsOnly, hours, cursor } = c.req.query();
+    const { kind, requestId, platform, botId, workerId, outcome, operation, errorsOnly, hours, cursor } = c.req.query();
     if (requestId && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(requestId)) {
       return c.json({ error: "Invalid request ID" }, 400);
     }
@@ -516,6 +516,7 @@ export function createAdminRoutes(deps: AdminRoutesDeps) {
         botId: botId || undefined,
         workerId: workerId || undefined,
         outcome: REQUEST_OUTCOMES.find((value) => value === outcome),
+        operation: operation || undefined,
         errorsOnly: errorsOnly === "1",
         hours: Number(hours),
         cursor,
