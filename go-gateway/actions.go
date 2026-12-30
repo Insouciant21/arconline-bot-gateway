@@ -115,6 +115,8 @@ func normalizeAction(body wireObject) wireObject {
 		return nil
 	case "groupMembers", "groupJoinRequests", "groupMuteStatus", "groupMember", "setGroupMute", "decideGroupJoinRequest":
 		return normalizeGroupAction(chat, body, kind, cursor)
+	case "getChatMember", "banChatMember", "unbanChatMember", "approveChatJoinRequest", "declineChatJoinRequest":
+		return normalizeTelegramMemberAction(chat, body, kind)
 	}
 	id := actionID(body.get("messageId"))
 	if id == "" {
@@ -123,6 +125,21 @@ func normalizeAction(body wireObject) wireObject {
 	chat.set("messageId", id)
 	chat.set("action", kind)
 	switch kind {
+	case "setMessageReaction":
+		emoji, custom := body.text("emoji"), body.text("customEmojiId")
+		if body.has("emoji") && (!textField(body, "emoji", false, 32) || body.has("customEmojiId")) ||
+			body.has("customEmojiId") && (len(custom) > 40 || !telegramNumericID.MatchString(custom) || custom[0] == '-') || !booleanField(body, "isBig") {
+			return nil
+		}
+		if emoji != "" {
+			chat.set("emoji", emoji)
+		}
+		if custom != "" {
+			chat.set("customEmojiId", custom)
+		}
+		if body.flag("isBig") {
+			chat.set("isBig", true)
+		}
 	case "pin", "unpin":
 		if !booleanField(body, "silent") {
 			return nil
@@ -158,6 +175,32 @@ func normalizeAction(body wireObject) wireObject {
 		}
 	default:
 		return nil
+	}
+	return chat
+}
+
+func normalizeTelegramMemberAction(chat, body wireObject, kind string) wireObject {
+	member := actionID(body.get("memberId"))
+	if _, valid := telegramID(member); !valid || kind != "getChatMember" && !oneOf(chat.text("scene"), "group", "channel") {
+		return nil
+	}
+	chat.set("action", kind)
+	chat.set("memberId", member)
+	if kind == "banChatMember" {
+		if !booleanField(body, "revokeMessages") {
+			return nil
+		}
+		if body.has("revokeMessages") {
+			chat.set("revokeMessages", body.flag("revokeMessages"))
+		}
+		if body.has("until") {
+			until := body.text("until")
+			expiry, err := time.Parse(time.RFC3339Nano, until)
+			if err != nil || !actionExpiryPattern.MatchString(until) {
+				return nil
+			}
+			chat.set("until", expiry.UTC().Format(apiTimeLayout))
+		}
 	}
 	return chat
 }

@@ -40,6 +40,7 @@ type inboundEvent struct {
 	expiresAt                                                                              time.Time
 	ttl                                                                                    time.Duration
 	ack                                                                                    func(context.Context) *deliveryError
+	callbackFeedback                                                                       chan callbackAnswer
 }
 
 func firstText(values ...string) string {
@@ -136,6 +137,9 @@ func (g *gateway) acceptInbound(ctx context.Context, bot botRecord, event *inbou
 			})
 		}
 		g.routeInbound(ctx, bot, *event)
+		if event.callbackFeedback != nil {
+			close(event.callbackFeedback)
+		}
 		acknowledgements.Wait()
 	}()
 	return "WEBHOOK_ACCEPTED", true

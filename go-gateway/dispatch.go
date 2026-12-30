@@ -258,9 +258,13 @@ func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot bot
 	envelope := map[string]any{"version": 1, "deliveryId": event.id, "timestamp": now.UTC().Format(apiTimeLayout),
 		"bot": map[string]string{"id": bot.id, "platform": bot.platform}, "event": body, "reply": reply}
 	var outcome workerOutcome
+	var answer callbackAnswer
 	_, _, _, err = g.postWorker(ctx, worker, "event", event.id, envelope, func(payload wireObject) bool {
 		var valid bool
 		outcome, valid = parseWorkerOutcome(payload, event.maxMessages)
+		if event.callbackFeedback != nil {
+			answer = telegramCallbackAnswer(payload.object("callbackAnswer"))
+		}
 		return valid
 	})
 	if err != nil {
@@ -269,6 +273,17 @@ func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot bot
 			g.failureNotice(ctx, identity, p, worker.name)
 		}
 		return
+	}
+	if event.callbackFeedback != nil {
+		if answer.text != "" {
+			allowed := func(current workerGrant) bool {
+				return current.inboundMode != "disabled" && oneOf(event.scene, current.allowedScenes...)
+			}
+			if g.authorizeDelivery(ctx, identity, bot, allowed).status != 0 {
+				answer = callbackAnswer{}
+			}
+		}
+		event.callbackFeedback <- answer
 	}
 	if !canReply {
 		return
