@@ -1,16 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="currentColor">
   <style>
     :root {
       color: #fcf7ff;
       --primary: #5c5a8b;
-      --left: #cac6ff;
-      --right: #f8ccf7;
     }
     @media (prefers-color-scheme: dark) {
       :root {
         color: #3e3c60;
         --primary: #c6c2ee;
-        --left: #504e74;
       }
     }
   </style>
@@ -36,7 +33,6 @@
     C13.15 3.4 14.29 2.99 15.66 1.9Z" />
   <g
     stroke="currentColor"
-    stroke-opacity="0.82"
     stroke-width="2.3"
     stroke-linecap="round"
     fill="none"
@@ -46,9 +42,9 @@
     <path d="M20 20 C23 20, 23.5 14, 27.5 14" />
     <path d="M20 20 C23 20, 23.5 26, 27.5 26" />
   </g>
-  <circle cx="12" cy="14" r="2.8" fill="var(--left)" />
-  <circle cx="12" cy="26" r="2.8" fill="var(--left)" />
-  <circle cx="28" cy="14" r="2.8" fill="var(--right)" />
-  <circle cx="28" cy="26" r="2.8" fill="var(--right)" />
-  <rect x="16.4" y="16.4" width="7.2" height="7.2" rx="2.6" fill="currentColor" />
+  <circle cx="12" cy="14" r="2.8" />
+  <circle cx="12" cy="26" r="2.8" />
+  <circle cx="28" cy="14" r="2.8" />
+  <circle cx="28" cy="26" r="2.8" />
+  <rect x="16.4" y="16.4" width="7.2" height="7.2" rx="2.6" />
 </svg>
