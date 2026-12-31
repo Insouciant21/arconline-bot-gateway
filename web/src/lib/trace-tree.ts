@@ -49,6 +49,20 @@ export function buildSpanTree(records: RequestRecord[]): { roots: SpanNode[]; or
   return { roots: rootNodes, orphans, byId, totalNodes };
 }
 
+export function groupCollapsibleStages(roots: SpanNode[]): Map<string, Set<string>> {
+  const groups = new Map<string, Set<string>>();
+  const visit = (node: SpanNode): boolean => {
+    const collapsible = node.children.filter(visit);
+    if (collapsible.length) {
+      groups.set(node.record.id, new Set(collapsible.map((child) => child.record.id)));
+    }
+    const { kind, outcome, durationMs } = node.record;
+    return kind === "stage" && outcome === "ok" && durationMs !== null && collapsible.length === node.children.length;
+  };
+  roots.forEach(visit);
+  return groups;
+}
+
 export function formatDuration(value: number): string {
   if (!Number.isFinite(value) || value < 0) return "0 ms";
   if (value >= 1000) {

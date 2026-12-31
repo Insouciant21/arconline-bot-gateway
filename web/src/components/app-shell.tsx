@@ -298,7 +298,7 @@ export const AppShell = React.memo(function AppShell({
 
       {/* Mobile Bottom Navigation and FAB Menu */}
       <div className="gw-mobile-nav-wrap">
-        <div className="gw-mobile-fab-wrap">
+        {activeTab !== "monitor" && <div className="gw-mobile-fab-wrap">
           <M3eFab variant="primary" size="small" aria-label="快速新建">
             <M3eFabMenuTrigger htmlFor="gw-mobile-fab-menu">
               <M3eIcon variant="rounded" name="add" />
@@ -318,7 +318,7 @@ export const AppShell = React.memo(function AppShell({
               配置授权
             </M3eFabMenuItem>
           </M3eFabMenu>
-        </div>
+        </div>}
         <M3eNavBar mode="compact">
           {NAV_ORDER.map((tab) => {
             const meta = TAB_META[tab];
