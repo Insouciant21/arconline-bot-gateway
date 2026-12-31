@@ -120,11 +120,21 @@ func (q *qqClient) uploadWithTTL(ctx context.Context, creds qqCredentials, base,
 		digests = hashes.sum()
 	}
 	stopHash()
+	var prepare qqResponse
+	var failure *deliveryError
 	stopPrepare := timeStage(ctx, "upload_prepare")
-	prepare, failure := q.post(ctx, creds, base+"/upload_prepare", map[string]any{
-		"file_type": fileType, "file_size": fmt.Sprint(source.size), "file_name": name,
-		"md5": digests.md5, "sha1": digests.sha1, "md5_10m": digests.prefixMD5,
-	}, true, qqTimeout)
+	enterSpan(ctx, "upload_prepare", map[string]any{"file.type": fileType, "media.bytes": source.size}, func(sctx context.Context, s *requestSpan) {
+		prepare, failure = q.post(sctx, creds, base+"/upload_prepare", map[string]any{
+			"file_type": fileType, "file_size": fmt.Sprint(source.size), "file_name": name,
+			"md5": digests.md5, "sha1": digests.sha1, "md5_10m": digests.prefixMD5,
+		}, true, qqTimeout)
+		if s != nil {
+			s.setAttributes(map[string]any{"qq.upload.part_count": len(prepare.Parts), "qq.upload.concurrency": prepare.UploadConf.Concurrency})
+			if prepare.TraceID != "" {
+				s.update(func(r *requestRecord) { r.PlatformTraceID = prepare.TraceID })
+			}
+		}
+	})
 	stopPrepare()
 	if failure != nil {
 		return "", 0, failure
@@ -142,7 +152,7 @@ func (q *qqClient) uploadWithTTL(ctx context.Context, creds qqCredentials, base,
 	partCtx, stopParts := context.WithCancel(ctx)
 	defer stopParts()
 	concurrency := min(int64(len(parts)), 4, positiveQQInt(conf.Concurrency, 1))
-	contextSpan(ctx).update(func(r *requestRecord) {
+	timingSpan(ctx).update(func(r *requestRecord) {
 		r.UploadParts = len(parts)
 		r.UploadConcurrency = int(concurrency)
 	})
@@ -182,16 +192,18 @@ func (q *qqClient) uploadWithTTL(ctx context.Context, creds qqCredentials, base,
 	defer stopMerge()
 	var fileInfo string
 	var lastMergeTTL int64
-	failure = retryUpload(ctx, delay, func() *deliveryError {
-		merged, failure := q.post(ctx, creds, base+"/files", map[string]any{
-			"file_type": fileType, "file_name": name, "upload_id": prepare.UploadID, "srv_send_msg": false,
-		}, true, time.Minute)
-		if failure == nil && merged.FileInfo == "" {
-			return &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: merged.TraceID, upstreamStatus: merged.HTTPStatus}
-		}
-		fileInfo = merged.FileInfo
-		lastMergeTTL = merged.TTLSeconds()
-		return failure
+	enterSpan(ctx, "upload_merge", map[string]any{"file.type": fileType}, func(sctx context.Context, s *requestSpan) {
+		failure = retryUpload(sctx, delay, func() *deliveryError {
+			merged, mergeFailure := q.post(sctx, creds, base+"/files", map[string]any{
+				"file_type": fileType, "file_name": name, "upload_id": prepare.UploadID, "srv_send_msg": false,
+			}, true, time.Minute)
+			if mergeFailure == nil && merged.FileInfo == "" {
+				return &deliveryError{message: "QQ file upload did not return file_info", retryable: true, traceID: merged.TraceID, upstreamStatus: merged.HTTPStatus}
+			}
+			fileInfo = merged.FileInfo
+			lastMergeTTL = merged.TTLSeconds()
+			return mergeFailure
+		})
 	})
 	if failure != nil {
 		return "", 0, failure
@@ -199,30 +211,40 @@ func (q *qqClient) uploadWithTTL(ctx context.Context, creds qqCredentials, base,
 	return fileInfo, lastMergeTTL, nil
 }
 
-func (q *qqClient) uploadPart(ctx context.Context, creds qqCredentials, base, uploadID string, source fileSource, part uploadPart, delay time.Duration) *deliveryError {
+func (q *qqClient) uploadPart(ctx context.Context, creds qqCredentials, base, uploadID string, source fileSource, part uploadPart, delay time.Duration) (failure *deliveryError) {
+	partAttrs := map[string]any{"qq.part.index": part.index, "qq.part.bytes": part.size}
+	enterSpan(ctx, fmt.Sprintf("part %d", part.index), partAttrs, func(partSpanCtx context.Context, s *requestSpan) {
+		failure = q.uploadPartSteps(partSpanCtx, creds, base, uploadID, source, part, delay)
+	})
+	return failure
+}
+
+func (q *qqClient) uploadPartSteps(ctx context.Context, creds qqCredentials, base, uploadID string, source fileSource, part uploadPart, delay time.Duration) *deliveryError {
 	var digest string
-	// Measure concurrent part work by summing each part's elapsed span on the parent span's context.
-	partCtx := context.WithoutCancel(ctx)
 	failure := retryUpload(ctx, delay, func() *deliveryError {
-		stopCOS := timeStage(partCtx, "cos_put")
+		stopCOS := timeStage(ctx, "cos_put")
 		var failure *deliveryError
-		digest, failure = q.putCOS(ctx, source, part)
+		enterSpan(ctx, "cos_put", map[string]any{"qq.part.index": part.index, "qq.part.bytes": part.size}, func(sctx context.Context, s *requestSpan) {
+			digest, failure = q.putCOS(sctx, source, part)
+		})
 		stopCOS()
 		return failure
 	})
 	if failure != nil {
 		return failure
 	}
-	// upload_part_finish drives server-side BDH ingestion: 40093001 means the part is not ingested yet
-	// and must be polled/retried (bounded by partCtx's deadline) until it succeeds, like qqbot-agent-sdk.
-	return retryPartFinish(ctx, delay, func() *deliveryError {
-		stopFinish := timeStage(partCtx, "upload_part_finish")
-		_, failure := q.post(ctx, creds, base+"/upload_part_finish", map[string]any{
-			"upload_id": uploadID, "part_index": part.index, "block_size": fmt.Sprint(part.size), "md5": digest,
-		}, true, qqTimeout)
-		stopFinish()
-		return failure
+	// upload_part_finish drives server-side BDH ingestion: 40093001 retries until retry_timeout.
+	enterSpan(ctx, "upload_part_finish", map[string]any{"qq.part.index": part.index, "qq.part.bytes": part.size}, func(sctx context.Context, s *requestSpan) {
+		failure = retryPartFinish(sctx, delay, func() *deliveryError {
+			stopFinish := timeStage(ctx, "upload_part_finish")
+			_, failure := q.post(sctx, creds, base+"/upload_part_finish", map[string]any{
+				"upload_id": uploadID, "part_index": part.index, "block_size": fmt.Sprint(part.size), "md5": digest,
+			}, true, qqTimeout)
+			stopFinish()
+			return failure
+		})
 	})
+	return failure
 }
 
 const qqPartFinishRetryableCode = 40093001
@@ -233,7 +255,7 @@ func retryPartFinish(ctx context.Context, delay time.Duration, step func() *deli
 	var last *deliveryError
 	for ctx.Err() == nil {
 		if !first {
-			contextSpan(ctx).update(func(r *requestRecord) { r.Retries++ })
+			timingSpan(ctx).update(func(r *requestRecord) { r.Retries++ })
 			wait := delay
 			if last != nil && last.platformCode != qqPartFinishRetryableCode {
 				wait = delay * time.Duration(otherAttempts)
@@ -279,7 +301,7 @@ func retryUpload(ctx context.Context, delay time.Duration, step func() *delivery
 			return failure
 		}
 		if attempt > 0 {
-			contextSpan(ctx).update(func(r *requestRecord) { r.Retries++ })
+			timingSpan(ctx).update(func(r *requestRecord) { r.Retries++ })
 			wait := delay * time.Duration(attempt)
 			wait = max(wait, time.Duration(min(failure.retryAfter, 240))*time.Second)
 			timer := time.NewTimer(wait)

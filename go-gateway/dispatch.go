@@ -221,6 +221,11 @@ func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot bot
 		BotID: bot.id, Platform: bot.platform, WorkerID: worker.id, Scene: event.scene, ConversationID: event.conversation,
 		SenderID: event.sender.ID, ReplyTo: event.messageID, EventID: event.replyEvent, PrivateReplyUser: event.privateUser,
 		ExpiresAt: expiry.UnixMilli(), MaxMessages: event.maxMessages, TraceID: inboundTrace(ctx), ThreadID: event.thread}
+	if cs := contextSpan(ctx); cs != nil {
+		cs.mu.Lock()
+		p.ParentSpanID = cs.record.ID
+		cs.mu.Unlock()
+	}
 	p.AttachmentURLs = event.attachmentURLs
 	for _, attachment := range event.attachments {
 		if id, ok := attachment["fileId"].(string); ok && id != "" && !oneOf(id, p.FileIDs...) {

@@ -7,8 +7,8 @@ import { M3eTextField } from "@m3e/react/text-field";
 import { apiFetch, copyToClipboard, PLATFORM_LABELS, SCENE_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
 import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "../../../src/core/request-monitor.js";
 
-const KIND_LABELS: Record<RequestKind, string> = {
-  incoming: "网关入口", routing: "消息路由", worker: "调用 Worker", platform: "平台投递",
+const KIND_LABELS: Record<string, string> = {
+  incoming: "网关入口", routing: "消息路由", worker: "调用 Worker", platform: "平台投递", stage: "执行阶段",
 };
 const OUTCOMES: Record<RequestRecord["outcome"], [label: string, style: string]> = {
   running: ["进行中", "primary"], ok: ["完成", "on"], error: ["失败", "error"], skipped: ["已跳过", "off"],
@@ -173,7 +173,7 @@ function RequestTimeline({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
         return (
           <li key={record.id} data-child={Boolean(record.parentId)}>
             <div className="gw-monitor-step">
-              <strong>{KIND_LABELS[record.kind]}</strong>
+              <strong>{KIND_LABELS[record.kind] ?? record.kind}</strong>
               <code>{record.operation}</code>
               <RecordTime value={record.startedAt} />
               <span>{record.durationMs !== null ? formatDuration(record.durationMs) : "进行中"}</span>
@@ -396,7 +396,7 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
                 <th title="入口记录到响应就绪，各调用记录到操作结束；下方显示最耗时的阶段">耗时</th><th>请求 ID</th></tr></thead>
               <tbody>{snapshot.records.map((record) => <tr key={record.id}>
                 <td><RecordTime value={record.startedAt} /></td>
-                <td><strong>{KIND_LABELS[record.kind]}</strong><code>{record.operation}</code>
+                <td><strong>{KIND_LABELS[record.kind] ?? record.kind}</strong><code>{record.operation}</code>
                   {(record.mediaBytes || record.mediaPath) && <span className="gw-entity-sub">
                     {[record.mediaBytes ? formatBytes(record.mediaBytes) : "", record.mediaPath ?? ""].filter(Boolean).join(" · ")}
                   </span>}

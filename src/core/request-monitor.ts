@@ -10,6 +10,7 @@ const FLUSH_MS = 250;
 
 export const REQUEST_KINDS = ["incoming", "routing", "worker", "platform"] as const;
 export type RequestKind = typeof REQUEST_KINDS[number];
+export type TraceSpanKind = RequestKind | "stage";
 export const REQUEST_OUTCOMES = ["running", "ok", "error", "skipped", "fallback", "partial", "interrupted"] as const;
 export type RequestOutcome = typeof REQUEST_OUTCOMES[number];
 
@@ -21,7 +22,7 @@ interface RequestTarget {
 }
 
 interface RequestDescription extends RequestTarget {
-  kind: RequestKind;
+  kind: TraceSpanKind;
   operation: string;
   messageCount?: number;
   attachmentCount?: number;
@@ -52,6 +53,10 @@ export interface RequestRecord extends RequestDescription {
   uploadParts?: number;
   uploadConcurrency?: number;
   timings?: Record<string, number>;
+  remoteParentId?: string;
+  attributes?: Record<string, string | number | boolean>;
+  events?: Array<{ name: string; offsetMs: number; attributes?: Record<string, string | number | boolean> }>;
+  links?: Array<{ traceId: string; spanId?: string }>;
 }
 
 export interface RequestKindStats {
@@ -91,6 +96,20 @@ export interface RequestMonitorSnapshot {
   retentionMs: number;
   traceId: string | null;
   nextCursor: string | null;
+  traces?: Array<{
+    traceId: string;
+    rootId: string;
+    rootOperation: string;
+    botId?: string;
+    workerId?: string;
+    platform?: string;
+    startedAt: number;
+    endAt: number;
+    durationMs: number;
+    spanCount: number;
+    errorCount: number;
+    hasFallback: boolean;
+  }>;
   writePending: number;
   droppedUpdates: number;
 }

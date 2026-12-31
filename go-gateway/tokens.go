@@ -28,6 +28,7 @@ type replyToken struct {
 	ExpiresAt        int64             `json:"exp"`
 	MaxMessages      int               `json:"maxMessages"`
 	TraceID          string            `json:"traceId,omitempty"`
+	ParentSpanID     string            `json:"parentSpanId,omitempty"`
 	ThreadID         int64             `json:"threadId,omitempty"`
 }
 
@@ -70,7 +71,7 @@ func verifyReplyToken(key, token string) (replyToken, bool) {
 		p.ConversationID == "" || p.SenderID == "" || p.ReplyTo == "" || !platformScene(p.Platform, p.Scene) ||
 		p.MaxMessages < 1 || p.MaxMessages > (1<<53)-1 || p.ExpiresAt <= time.Now().UnixMilli() ||
 		p.ThreadID < 0 || p.ThreadID > (1<<53)-1 || (p.CanReply != nil && *p.CanReply) ||
-		(p.TraceID != "" && !requestIDPattern.MatchString(p.TraceID)) {
+		(p.TraceID != "" && !requestIDPattern.MatchString(p.TraceID)) || (p.ParentSpanID != "" && !requestIDPattern.MatchString(p.ParentSpanID)) {
 		return replyToken{}, false
 	}
 	for _, fileID := range p.FileIDs {

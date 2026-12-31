@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -58,7 +59,14 @@ func newGatewayService(repo *repository, media *mediaStore, qq *qqClient) *gatew
 	g.admin.staticDir = envOr("ADMIN_UI_DIR", "dist/admin-ui")
 	g.metrics = gatewayMetrics{token: envOr("GATEWAY_METRICS_TOKEN", ""), spans: make(map[spanMetricKey]spanMetric)}
 	g.health = runtimeHealth{sockets: make(map[string]runtimeStatus), workers: make(map[string]workerHealth)}
-	g.monitor = &requestMonitor{db: repo.db, pending: make(map[string]requestRecord), metrics: &g.metrics}
+	sampleRate := 1.0
+	if raw := strings.TrimSpace(envOr("TRACE_SAMPLE_RATE", "1")); raw != "" {
+		if parsed, err := strconv.ParseFloat(raw, 64); err == nil && parsed >= 0 && parsed <= 1 {
+			sampleRate = parsed
+		}
+	}
+	g.monitor = &requestMonitor{db: repo.db, pending: make(map[string]requestRecord), metrics: &g.metrics,
+		sampleRate: sampleRate, sampleSet: true}
 	g.imageHost, _ = loadMarkdownImageHost()
 	g.privateWorkers = strings.EqualFold(envOr("ALLOW_PRIVATE_WORKER_URLS", ""), "true")
 	g.workerTimeout = durationEnv("WORKER_TIMEOUT_MS", 15*time.Second)
