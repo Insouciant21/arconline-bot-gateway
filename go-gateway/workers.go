@@ -308,6 +308,9 @@ func (g *gateway) postWorker(ctx context.Context, worker workerRecord, action, d
 		return nil, 0, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	if tp := traceParentForSpan(span); tp != "" {
+		req.Header.Set("traceparent", tp)
+	}
 	req.Header.Set("X-Gateway-Action", action)
 	req.Header.Set("X-Gateway-Timestamp", ts)
 	req.Header.Set("X-Gateway-Delivery-Id", deliveryID)

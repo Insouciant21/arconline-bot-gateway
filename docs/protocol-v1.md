@@ -41,6 +41,7 @@
 | `X-Gateway-Delivery-Id` | 投递幂等 ID（`event` 对应平台事件 ID，如 QQ `event_id` 或 `tg:<update_id>`） |
 | `X-Gateway-Signature` | `v1=<hex(HMAC-SHA256(signingSecret, "${timestamp}.${rawBody}"))>` |
 | `X-Gateway-Signature-Next` | 签名密钥过渡期间存在，格式相同，以新密钥计算 |
+| `traceparent` | 可选 W3C Trace Context 头（`00-<32位hex traceId>-<16位hex spanId>-01`），携带当前事件分发所在的 trace 上下文；Worker 可不处理，网关签发 replyToken 时也已内嵌 `traceId` 与 `parentSpanId`，回调 `/v1/replies` 会自动归入原链路 |
 
 Go 管理台编辑 Worker 时可选择保留旧签名 30 分钟，管理 API `PATCH /admin/workers/:id` 可用 `signingOverlapSeconds` 指定 0–86400 秒。过渡期间常规签名头沿用旧密钥，Worker 可用新密钥验证 `X-Gateway-Signature-Next`，过渡结束后新密钥接管常规签名头。两个签名使用同一时间戳及原始请求体，原有时间窗口及投递去重规则适用于两种签名。需立即撤销旧密钥时使用 0 秒。
 
@@ -611,3 +612,14 @@ curl -fsS -X POST "https://bot.example.com/v1/bots/tg-main/messages" \
   -H "Idempotency-Key: daily-report-$(date +%F)" \
   -d "{\"scene\":\"c2c\",\"targetId\":\"123456789\",\"message\":{\"type\":\"media\",\"mediaType\":\"image\",\"media\":{\"mediaId\":\"${MEDIA_ID}\"},\"text\":\"每日报告已生成\",\"fallbackText\":\"每日报告已生成（图片发送失败）\"}}"
 ```
+
+### 监控 Trace 模型（OpenTelemetry / Cloudflare Traces 风格）
+
+- **Trace / Span 关系**：每个 Span 的 `id`（`spanId`）与 `traceId` 创建后不再被改写，子 span 通过 `parentId` 指向父 span `id`；跨进程调用（网关 → Worker → `/v1/replies`）通过 `replyToken` 携带的 `traceId` + `parentSpanId`（以及可选的 W3C `traceparent` 请求头）把回复请求归入原 `traceId` 并挂到对应父 span 下。已创建的祖先/兄弟 span 不会被回溯改写 `traceId`；跨 trace 的额外关联记录于 `links` 中，查询链路时后端同时拉取 `parentId` 关联的子树，保证链路完整。
+- **Span 种类**：`incoming`（网关 HTTP / WebSocket 入口）、`routing`（消息路由）、`worker`（调用 Worker）、`platform`（平台投递/准备），以及细粒度的 `stage` 子 span（如 `upload_prepare`、每个分片的 `part N` 下的 `cos_put` 和 `upload_part_finish`、`upload_merge`、`gateway_url`、`base64`、`chunked_upload`、`download_external`、`send_message`）。`stage` span 拥有各自独立的起止时间，瀑布图能直接呈现并行重叠关系，不再只依赖累加 `timings`。顶层 span 仍保留聚合的 `timings` 字段以兼容旧视图。
+- **结构化属性与事件**：`attributes` 只接受字符串、数字、布尔标量，使用点分键名（如 `http.request.method`、`http.response.status_code`、`media.bytes`、`media.path`、`cache.hit`），单 Span 属性总量上限 16KB（超限裁剪并记录 `gateway.warning.type: span_attributes_limit_exceeded`）；`events` 记录带相对偏移毫秒（`offsetMs`）的离散事件（如 `cache.hit`、`media.fallback`、`session.lock.acquired`），单 Span 最多 64 条。
+- **查询参数**（`/admin/requests`）：
+  - 传 `requestId`（span ID 或 trace ID，支持 36 位 UUID 或 32 位 hex）返回整条链路的全部 span（含跨 `traceId` 通过 `parentId` 挂载的后代）。
+  - 默认（Spans 视图）只返回顶层业务 span 并计算其 P50/P95 与 `byKind`（`incoming`/`routing`/`worker`/`platform`），细粒度 `stage` 可通过 `kind=stage` 显式筛选。
+  - 传 `view=traces` 返回 Cloudflare 风格的「Traces 列表」：每个 `trace_id` 一行摘要（根操作名、整条链路墙钟耗时、span 数、错误数、是否发生降级），默认过滤纯巡检 `POST ping`，`includePings=1` 可查看全部。
+- **头采样**：环境变量 `TRACE_SAMPLE_RATE`（0–1，默认 1）控制入口 span 的头采样率；未命中的请求业务逻辑正常执行，但不记录 span。

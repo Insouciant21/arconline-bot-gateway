@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"log"
 	"math"
+	"math/rand/v2"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -14,12 +16,24 @@ import (
 	"github.com/google/uuid"
 )
 
+type spanEvent struct {
+	Name       string         `json:"name"`
+	OffsetMS   float64        `json:"offsetMs"`
+	Attributes map[string]any `json:"attributes,omitempty"`
+}
+
+type spanLink struct {
+	TraceID string `json:"traceId"`
+	SpanID  string `json:"spanId,omitempty"`
+}
+
 type requestRecord struct {
 	alertInstance     string
 	ID                string             `json:"id"`
 	RequestID         string             `json:"requestId"`
 	TraceID           string             `json:"traceId"`
 	ParentID          string             `json:"parentId,omitempty"`
+	RemoteParentID    string             `json:"remoteParentId,omitempty"`
 	Kind              string             `json:"kind"`
 	Operation         string             `json:"operation"`
 	BotID             string             `json:"botId,omitempty"`
@@ -47,9 +61,47 @@ type requestRecord struct {
 	UploadParts       int                `json:"uploadParts,omitempty"`
 	UploadConcurrency int                `json:"uploadConcurrency,omitempty"`
 	Timings           map[string]float64 `json:"timings,omitempty"`
+	Attributes        map[string]any     `json:"attributes,omitempty"`
+	Events            []spanEvent        `json:"events,omitempty"`
+	Links             []spanLink         `json:"links,omitempty"`
 }
 
-const maxPendingRequests = 2000
+const (
+	maxPendingRequests     = 2000
+	maxSpanAttributesBytes = 16 << 10
+	maxSpanEvents          = 64
+)
+
+type traceParentContext struct {
+	traceID string
+	spanID  string
+}
+
+type traceContextKey struct{}
+
+func newTraceID() string { return strings.ReplaceAll(uuid.NewString(), "-", "") }
+
+var traceParentPattern = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$`)
+
+func parseTraceParent(header string) (traceParentContext, bool) {
+	parts := traceParentPattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(header)))
+	if parts == nil || parts[1] == "00000000000000000000000000000000" || parts[2] == "0000000000000000" {
+		return traceParentContext{}, false
+	}
+	return traceParentContext{traceID: parts[1], spanID: parts[2]}, true
+}
+
+func formatTraceParent(traceID, spanID string) string {
+	cleanT := strings.ToLower(strings.ReplaceAll(traceID, "-", ""))
+	cleanS := strings.ToLower(strings.ReplaceAll(spanID, "-", ""))
+	if len(cleanS) > 16 {
+		cleanS = cleanS[:16]
+	}
+	if traceParentPattern.MatchString("00-" + cleanT + "-" + cleanS + "-01") {
+		return "00-" + cleanT + "-" + cleanS + "-01"
+	}
+	return ""
+}
 
 type requestMonitor struct {
 	db            *sql.DB
@@ -62,6 +114,22 @@ type requestMonitor struct {
 	writeFailures uint64
 	metrics       *gatewayMetrics
 	alerts        *gatewayAlerts
+	sampleRate    float64 // head sampling rate in [0,1]; <=0 default handled by sampleTrace
+	sampleSet     bool
+}
+
+func (m *requestMonitor) sampleTrace() bool {
+	rate := 1.0
+	if m != nil && m.sampleSet {
+		rate = m.sampleRate
+	}
+	if rate <= 0 {
+		return false
+	}
+	if rate >= 1 {
+		return true
+	}
+	return rand.Float64() < rate
 }
 
 func (m *requestMonitor) enqueue(record requestRecord) {
@@ -74,12 +142,12 @@ func (m *requestMonitor) enqueue(record requestRecord) {
 		}
 		m.order = append(m.order, record.ID)
 	}
-	if record.Timings != nil {
-		copied := make(map[string]float64, len(record.Timings))
-		for k, v := range record.Timings {
-			copied[k] = v
-		}
-		record.Timings = copied
+	record.Timings = cloneStringFloatMap(record.Timings)
+	record.Attributes = sanitizeSpanAttributes(record.Attributes)
+	if record.Events != nil {
+		events := make([]spanEvent, len(record.Events))
+		copy(events, record.Events)
+		record.Events = events
 	}
 	m.pending[record.ID] = record
 }
@@ -142,11 +210,22 @@ func (m *requestMonitor) run(ctx context.Context) {
 
 type requestSpanKey struct{}
 
+type timingSpanKey struct{}
+
+func timingSpan(ctx context.Context) *requestSpan {
+	if ts, ok := ctx.Value(timingSpanKey{}).(*requestSpan); ok && ts != nil && !ts.sampledOut {
+		return ts
+	}
+	return contextSpan(ctx)
+}
+
 type requestSpan struct {
-	mu      sync.Mutex
-	record  requestRecord
-	started time.Time
-	monitor *requestMonitor
+	mu         sync.Mutex
+	record     requestRecord
+	started    time.Time
+	monitor    *requestMonitor
+	sampledOut bool
+	children   int
 }
 
 func contextSpan(ctx context.Context) *requestSpan {
@@ -154,34 +233,262 @@ func contextSpan(ctx context.Context) *requestSpan {
 	return span
 }
 
-func (g *gateway) beginSpan(ctx context.Context, record requestRecord) (context.Context, *requestSpan) {
-	now := time.Now()
-	record.ID = uuid.NewString()
-	record.RequestID, record.TraceID = record.ID, record.ID
-	if parent := contextSpan(ctx); parent != nil && record.Kind != "incoming" {
-		parent.mu.Lock()
-		p := parent.record
-		parent.mu.Unlock()
-		record.RequestID, record.TraceID, record.ParentID = p.RequestID, p.TraceID, p.ID
-		record.BotID = firstText(record.BotID, p.BotID)
-		record.WorkerID = firstText(record.WorkerID, p.WorkerID)
-		record.Platform = firstText(record.Platform, p.Platform)
-		record.Scene = firstText(record.Scene, p.Scene)
+func cloneStringFloatMap(in map[string]float64) map[string]float64 {
+	if in == nil {
+		return nil
 	}
-	record.StartedAt, record.Outcome = now.UnixMilli(), "running"
-	span := &requestSpan{record: record, started: now, monitor: g.monitor}
-	span.monitor.enqueue(record)
-	return context.WithValue(ctx, requestSpanKey{}, span), span
+	out := make(map[string]float64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
-func (s *requestSpan) update(update func(*requestRecord)) {
-	if s == nil {
+func sanitizeSpanAttributes(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch v.(type) {
+		case string, bool, int, int64, float64:
+			out[k] = v
+		}
+	}
+	raw, err := json.Marshal(out)
+	for err != nil || len(raw) > maxSpanAttributesBytes {
+		removed := false
+		for k := range out {
+			if k != "gateway.warning.type" {
+				delete(out, k)
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			break
+		}
+		out["gateway.warning.type"] = "span_attributes_limit_exceeded"
+		raw, err = json.Marshal(out)
+	}
+	return out
+}
+
+func (s *requestSpan) setAttributes(attrs map[string]any) {
+	if s == nil || s.sampledOut || len(attrs) == 0 {
+		return
+	}
+	s.update(func(r *requestRecord) {
+		if r.Attributes == nil {
+			r.Attributes = make(map[string]any, len(attrs))
+		}
+		for k, v := range attrs {
+			if k == "" || len(r.Attributes) >= 128 {
+				continue
+			}
+			switch val := v.(type) {
+			case string:
+				if len(val) > 1024 {
+					val = val[:1024]
+				}
+				r.Attributes[k] = val
+			case bool, int, int64, float64:
+				r.Attributes[k] = val
+			}
+		}
+	})
+}
+
+func (s *requestSpan) addEvent(name string, attrs map[string]any) {
+	if s == nil || s.sampledOut || name == "" {
+		return
+	}
+	s.mu.Lock()
+	offset := float64(time.Since(s.started).Microseconds()) / 1000
+	s.mu.Unlock()
+	s.update(func(r *requestRecord) {
+		if len(r.Events) >= maxSpanEvents {
+			return
+		}
+		clean := sanitizeSpanAttributes(attrs)
+		r.Events = append(r.Events, spanEvent{Name: name, OffsetMS: math.Round(offset*10) / 10, Attributes: clean})
+	})
+}
+
+func (s *requestSpan) addLink(traceID, spanID string) {
+	if s == nil || s.sampledOut || traceID == "" {
+		return
+	}
+	s.update(func(r *requestRecord) {
+		r.Links = appendUniqueLink(r.Links, spanLink{TraceID: traceID, SpanID: spanID})
+	})
+}
+
+// linkParent binds a root/incoming span to a cross-process parent (from replyToken or traceparent),
+// updating TraceID and ParentID atomically so subsequent child spans inherit the joined trace.
+func (s *requestSpan) linkParent(traceID, spanID string) {
+	if s == nil || s.sampledOut || traceID == "" || len(traceID) > 64 {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	hasChildren := s.children > 0
+	s.updateLocked(func(r *requestRecord) {
+		// Never mutate TraceID once children exist (children already copied the old TraceID).
+		if !hasChildren && r.Kind == "incoming" {
+			r.TraceID = traceID
+		}
+		// ParentID is only set within the same trace to keep tree queries consistent.
+		if !hasChildren && requestIDPattern.MatchString(spanID) && spanID != r.ID && r.TraceID == traceID {
+			r.ParentID = spanID
+			r.RemoteParentID = spanID
+		} else if spanID != "" {
+			s.record.Links = appendUniqueLink(s.record.Links, spanLink{TraceID: traceID, SpanID: spanID})
+		}
+	})
+}
+
+func appendUniqueLink(links []spanLink, link spanLink) []spanLink {
+	for _, l := range links {
+		if l.TraceID == link.TraceID && l.SpanID == link.SpanID {
+			return links
+		}
+	}
+	if len(links) >= 16 {
+		return links
+	}
+	return append(links, link)
+}
+
+func (g *gateway) beginSpan(ctx context.Context, record requestRecord) (context.Context, *requestSpan) {
+	return beginTraceSpan(ctx, record, g.monitor)
+}
+
+func beginTraceSpan(ctx context.Context, record requestRecord, monitor *requestMonitor) (context.Context, *requestSpan) {
+	sampledOut := &requestSpan{monitor: monitor, started: time.Now(), sampledOut: true}
+	if record.Kind == "incoming" {
+		// Head sampling on entry spans: unsampled traces incur zero span overhead (Cloudflare model).
+		if monitor == nil || !monitor.sampleTrace() {
+			return context.WithValue(ctx, requestSpanKey{}, sampledOut), sampledOut
+		}
+	}
+	now := time.Now()
+	record.ID = uuid.NewString()
+	record.TraceID = record.ID
+	record.RequestID = record.ID
+	if parent := contextSpan(ctx); parent != nil {
+		monitor = parent.monitor
+		parent.mu.Lock()
+		isUntraced := parent.sampledOut
+		p := parent.record
+		parent.children++
+		parent.mu.Unlock()
+		if isUntraced {
+			u := &requestSpan{monitor: monitor, started: time.Now(), sampledOut: true}
+			return context.WithValue(ctx, requestSpanKey{}, u), u
+		}
+		record.TraceID = p.TraceID
+		if record.Kind != "incoming" {
+			record.RequestID = p.RequestID
+		}
+		record.ParentID = p.ID
+		record.BotID = firstText(record.BotID, p.BotID)
+		record.WorkerID = firstText(record.WorkerID, p.WorkerID)
+		record.Platform = firstText(record.Platform, p.Platform)
+		record.Scene = firstText(record.Scene, p.Scene)
+	} else if record.Kind == "incoming" {
+		// W3C traceparent support for external callers (e.g. workers or gateways initiating traces).
+		if tp, ok := parseTraceParent(ctxHeader(ctx)); ok {
+			record.TraceID = tp.traceID
+			record.RemoteParentID = tp.spanID
+			record.Links = append(record.Links, spanLink{TraceID: tp.traceID, SpanID: tp.spanID})
+		}
+	}
+	record.StartedAt, record.Outcome = now.UnixMilli(), "running"
+	span := &requestSpan{record: record, started: now, monitor: monitor}
+	span.monitor.enqueue(record)
+	cctx := context.WithValue(ctx, requestSpanKey{}, span)
+	return context.WithValue(cctx, timingSpanKey{}, span), span
+}
+
+type httpHeaderContextKey struct{}
+
+func withHTTPHeaderContext(ctx context.Context, h http.Header) context.Context {
+	return context.WithValue(ctx, httpHeaderContextKey{}, h)
+}
+
+func ctxHeader(ctx context.Context) string {
+	h, _ := ctx.Value(httpHeaderContextKey{}).(http.Header)
+	if h == nil {
+		return ""
+	}
+	return h.Get("traceparent")
+}
+
+func mergeAttrMaps(base, extra map[string]any) map[string]any {
+	if len(extra) == 0 {
+		return base
+	}
+	out := make(map[string]any, len(base)+len(extra))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func traceParentForSpan(s *requestSpan) string {
+	if s == nil || s.sampledOut {
+		return ""
+	}
+	s.mu.Lock()
+	traceID, spanID := s.record.TraceID, s.record.ID
+	s.mu.Unlock()
+	return formatTraceParent(traceID, spanID)
+}
+
+// enterSpan runs fn inside a child span of kind "stage" (defaults to parent platform/target tags),
+// mirroring Cloudflare's tracing.enterSpan: automatic parent from context, automatic finish on return.
+func enterSpan(ctx context.Context, operation string, attrs map[string]any, fn func(context.Context, *requestSpan)) {
+	parent := contextSpan(ctx)
+	if parent == nil || parent.monitor == nil {
+		fn(ctx, nil)
+		return
+	}
+	cctx, s := beginTraceSpan(ctx, requestRecord{Kind: "stage", Operation: operation}, parent.monitor)
+	if ts := timingSpan(ctx); ts != nil {
+		cctx = context.WithValue(cctx, timingSpanKey{}, ts)
+	}
+	if len(attrs) > 0 {
+		s.setAttributes(attrs)
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			s.addEvent("exception", map[string]any{"message": "panic in traced operation"})
+			s.finishWithStatus(500, true)
+			panic(rec)
+		}
+		s.finish(0)
+	}()
+	fn(cctx, s)
+}
+
+func (s *requestSpan) update(update func(*requestRecord)) {
+	if s == nil || s.sampledOut || s.monitor == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.updateLocked(update)
+}
+
+func (s *requestSpan) updateLocked(update func(*requestRecord)) {
 	update(&s.record)
-	s.monitor.enqueue(s.record)
+	if s.monitor != nil {
+		s.monitor.enqueue(s.record)
+	}
 }
 
 func tagRequest(ctx context.Context, botID, workerID, platform, scene string) {
@@ -193,10 +500,14 @@ func tagRequest(ctx context.Context, botID, workerID, platform, scene string) {
 	})
 }
 
-func tagTrace(ctx context.Context, id string) {
-	if requestIDPattern.MatchString(id) {
-		contextSpan(ctx).update(func(r *requestRecord) { r.TraceID = id })
+// linkTrace joins the current span and all subsequently created children into an existing trace
+// under parentSpanID, without rewriting already-created sibling/parent spans.
+func linkTrace(ctx context.Context, traceID, parentSpanID string) {
+	span := contextSpan(ctx)
+	if span == nil || span.sampledOut || traceID == "" || (!requestIDPattern.MatchString(traceID) && len(traceID) != 32) {
+		return
 	}
+	span.linkParent(traceID, parentSpanID)
 }
 
 func tagCode(ctx context.Context, code, outcome string) {
@@ -213,7 +524,7 @@ func addTiming(ctx context.Context, name string, elapsed time.Duration) {
 	if elapsed <= 0 {
 		return
 	}
-	contextSpan(ctx).update(func(r *requestRecord) {
+	timingSpan(ctx).update(func(r *requestRecord) {
 		if r.Timings == nil {
 			r.Timings = make(map[string]float64)
 		}
@@ -234,12 +545,21 @@ func intPtrOrNil(v int) *int {
 }
 
 func tagMediaInfo(ctx context.Context, size int64, mediaType string) {
-	contextSpan(ctx).update(func(r *requestRecord) {
-		if r.MediaBytes == 0 {
+	timingSpan(ctx).update(func(r *requestRecord) {
+		if r.MediaBytes == 0 && size > 0 {
 			r.MediaBytes = size
 		}
 		if r.MediaType == "" {
 			r.MediaType = mediaType
+		}
+		if r.Attributes == nil {
+			r.Attributes = map[string]any{}
+		}
+		if r.MediaType != "" {
+			r.Attributes["media.type"] = r.MediaType
+		}
+		if r.MediaBytes > 0 {
+			r.Attributes["media.bytes"] = r.MediaBytes
 		}
 	})
 }
@@ -284,7 +604,16 @@ func (s *requestSpan) finishWithStatus(status int, failed bool) {
 		}
 		duration := float64(time.Since(s.started).Microseconds()) / 1000
 		r.DurationMS = &duration
-		if s.monitor.metrics != nil {
+		if r.Attributes == nil {
+			r.Attributes = map[string]any{}
+		}
+		if _, ok := r.Attributes["http.response.status_code"]; !ok && r.HTTPStatus != nil {
+			r.Attributes["http.response.status_code"] = *r.HTTPStatus
+		}
+		if len(r.Attributes) == 0 {
+			r.Attributes = nil
+		}
+		if r.Kind != "stage" && s.monitor.metrics != nil {
 			s.monitor.metrics.record(*r)
 		}
 		if r.Kind == "worker" && r.Operation == "POST event" && r.alertInstance != "" {
@@ -360,10 +689,14 @@ func (g *gateway) monitorHTTP(mux *http.ServeMux) http.Handler {
 				path = strings.TrimPrefix(pattern, "GET ")
 			}
 		}
-		ctx, span := g.beginSpan(r.Context(), requestRecord{Kind: "incoming", Operation: r.Method + " " + path})
+		ctx, span := g.beginSpan(withHTTPHeaderContext(r.Context(), r.Header), requestRecord{Kind: "incoming", Operation: r.Method + " " + path,
+			Attributes: map[string]any{"http.request.method": r.Method, "url.path": r.URL.Path, "server.address": r.Host}})
 		w.Header().Set("X-Request-Id", span.record.RequestID)
 		recorded := &observedResponse{ResponseWriter: w, span: span}
-		defer func() { span.finish(recorded.status) }()
+		defer func() {
+			span.setAttributes(map[string]any{"http.response.status_code": recorded.status})
+			span.finish(recorded.status)
+		}()
 		mux.ServeHTTP(recorded, r.WithContext(ctx))
 	})
 }
@@ -371,7 +704,7 @@ func (g *gateway) monitorHTTP(mux *http.ServeMux) http.Handler {
 func (g *gateway) adminRequests(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	filter := r.URL.Query()
-	if id := strings.ToLower(filter.Get("requestId")); id != "" && !requestIDPattern.MatchString(id) {
+	if id := strings.ToLower(filter.Get("requestId")); id != "" && !historyTraceParamPattern.MatchString(id) {
 		writeJSON(w, 400, map[string]string{"error": "Invalid request ID"})
 		return
 	}

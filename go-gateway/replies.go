@@ -111,7 +111,14 @@ func (g *gateway) reply(w http.ResponseWriter, r *http.Request, worker workerIde
 		return
 	}
 	tagRequest(ctx, token.BotID, worker.id, token.Platform, token.Scene)
-	tagTrace(ctx, token.TraceID)
+	if token.TraceID != "" {
+		linkTrace(ctx, token.TraceID, token.ParentSpanID)
+		if tp, ok := parseTraceParent(r.Header.Get("traceparent")); ok {
+			contextSpan(ctx).addLink(tp.traceID, tp.spanID)
+		}
+	} else if tp, ok := parseTraceParent(r.Header.Get("traceparent")); ok {
+		linkTrace(ctx, tp.traceID, tp.spanID)
+	}
 	message := normalizeMessage(body.object("message"))
 	if message == nil {
 		errorResult(400, "INVALID_MESSAGE", "Invalid outbound message payload").write(w)
@@ -168,9 +175,12 @@ func (g *gateway) sendReply(ctx context.Context, worker workerIdentity, p replyT
 			g.preuploadReplyMedia(ctx, worker, p, message, delivery)
 		}
 	}
+	lockStarted := time.Now()
 	stopLock := timeStage(ctx, "session_lock")
 	release, ok := g.replies.acquire(ctx, p.SessionID)
 	stopLock()
+	contextSpan(ctx).setAttributes(map[string]any{"lock.wait_ms": time.Since(lockStarted).Milliseconds()})
+	contextSpan(ctx).addEvent("session.lock.acquired", map[string]any{"waitMs": time.Since(lockStarted).Milliseconds()})
 	if !ok {
 		response = rejected("Reply could not start before its deadline", true).response(p.Platform)
 		if done != nil {
@@ -362,6 +372,17 @@ func (g *gateway) preuploadReplyMedia(ctx context.Context, worker workerIdentity
 	})
 	defer cancel()
 	handle, _, _, failure := g.resolveQQMedia(spanCtx, worker, creds, qqTargetBase(target), message, target.scene, false)
+	if span := contextSpan(spanCtx); span != nil {
+		span.update(func(r *requestRecord) {
+			if r.MediaPath != "" {
+				if r.Attributes == nil {
+					r.Attributes = map[string]any{}
+				}
+				r.Attributes["media.path"] = r.MediaPath
+				r.Attributes["cache.hit"] = r.MediaPath == "cache"
+			}
+		})
+	}
 	if failure.status != 0 {
 		// Preupload failure is advisory only: finish its own span and let the in-lock send retry/report normally.
 		span.finishPlatform(failure)

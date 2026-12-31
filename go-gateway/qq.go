@@ -147,9 +147,14 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 		cancel()
 		attempts++
 		if attempts > 1 {
-			contextSpan(ctx).update(func(r *requestRecord) { r.Retries += 1 })
+			timingSpan(ctx).update(func(r *requestRecord) { r.Retries += 1 })
 		}
 		contextSpan(ctx).update(func(r *requestRecord) { r.HTTPStatus = intPtrOrNil(status) })
+		timingSpan(ctx).update(func(r *requestRecord) {
+			if r.Kind != "stage" {
+				r.HTTPStatus = intPtrOrNil(status)
+			}
+		})
 		payload.HTTPStatus = status
 		code := qqInt(payload.ErrCode)
 		if payload.ErrCode == nil {
@@ -159,11 +164,16 @@ func (q *qqClient) request(ctx context.Context, creds qqCredentials, method, pat
 		if traceID == "" {
 			traceID = headers.Get("X-Tps-Trace-Id")
 		}
+		if traceID != "" {
+			contextSpan(ctx).update(func(r *requestRecord) {
+				r.PlatformTraceID = traceID
+			})
+		}
 		if status == http.StatusUnauthorized || code == qqTokenInvalid {
 			if !authRetried {
 				authRetried = true
 				invalidToken = token
-				contextSpan(ctx).update(func(r *requestRecord) { r.Retries += 1 })
+				timingSpan(ctx).update(func(r *requestRecord) { r.Retries += 1 })
 				continue
 			}
 			return payload, &deliveryError{message: "QQ authentication failed", platformCode: code, traceID: traceID, upstreamStatus: status}
