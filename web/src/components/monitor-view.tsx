@@ -258,7 +258,7 @@ function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
             <span key={i} className="gw-waterfall-tick" style={{ left: `${tick.ratio * 100}%` }}>{tick.label}</span>
           ))}
         </div>
-        <span>耗时</span>
+        <span className="gw-waterfall-head-dur">耗时</span>
       </div>
       {flatRows.map((node) => {
         const r = node.record;
@@ -307,7 +307,7 @@ function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
       <div className="gw-span-detail-head">
         <strong>{spanName(selected)}</strong>
         <span className="gw-entity-sub"><RecordTime value={selected.startedAt} /> · 耗时 {selected.durationMs === null ? "进行中" : formatDuration(selected.durationMs)}</span>
-        <RecordStatus record={selected} />
+        <span className="gw-span-status-line"><RecordStatus record={selected} /></span>
       </div>
       <div className="gw-span-detail-grid">
         <div><small>Span ID</small><code>{selected.id.slice(0, 18)}…</code></div>

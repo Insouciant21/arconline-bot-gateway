@@ -2024,13 +2024,15 @@ samp,
 .gw-waterfall-head,
 .gw-waterfall-row {
   display: grid;
-  grid-template-columns: minmax(220px, 42%) minmax(140px, 1fr) 76px;
+  grid-template-columns: minmax(220px, 42%) minmax(140px, 1fr) 82px;
   align-items: center;
+  column-gap: 16px;
 }
 @media (max-width: 760px) {
   .gw-waterfall-head,
   .gw-waterfall-row {
-    grid-template-columns: minmax(140px, 48%) minmax(90px, 1fr) 60px;
+    grid-template-columns: minmax(140px, 48%) minmax(90px, 1fr) 64px;
+    column-gap: 10px;
   }
   .gw-waterfall-name { font-size: 12px; }
 }
@@ -2105,7 +2107,7 @@ samp,
   position: relative;
   height: 22px;
   background-image: linear-gradient(to right, var(--md-sys-color-outline-variant) 1px, transparent 1px);
-  background-size: 25% 100%;
+  background-size: calc(25% + 0.5px) 100%;
   border-radius: 3px;
   background-color: var(--md-sys-color-surface-container-low, transparent);
 }
@@ -2199,4 +2201,15 @@ samp,
   margin: 4px 0 0;
   padding-inline-start: 20px;
   font-size: 12px;
+}
+
+.gw-waterfall-head-dur {
+  text-align: end;
+  white-space: nowrap;
+}
+.gw-span-status-line {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
 }
