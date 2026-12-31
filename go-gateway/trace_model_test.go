@@ -445,3 +445,38 @@ func TestTracesViewCursorPagination(t *testing.T) {
 		seen[tr.TraceID] = true
 	}
 }
+
+func TestTracesViewOutcomeFilterMatchesSummaryAndSpans(t *testing.T) {
+	repo, err := openRepository(":memory:", "test-master-key-trace-outcome")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.db.Close()
+	base := time.Now().Add(-time.Minute).UnixMilli()
+	mk := func(id, traceID, op string, dur float64, outcome string) requestRecord {
+		return requestRecord{ID: id, RequestID: id, TraceID: traceID, Kind: "incoming", Operation: op,
+			Outcome: outcome, DurationMS: &dur, StartedAt: base, Platform: "qq"}
+	}
+	batch := []requestRecord{
+		mk("t1-root", "trace-ok-1", "POST /webhooks/qq/b", 100, "ok"),
+		mk("t2-root", "trace-err-2", "POST /webhooks/qq/b", 200, "error"),
+	}
+	if err := writeRequestHistory(t.Context(), repo.db, batch); err != nil {
+		t.Fatal(err)
+	}
+	// operation filter must select matching trace and summary cards agree with returned rows.
+	okPage, err := readRequestHistory(t.Context(), repo.db, url.Values{"view": {"traces"}, "hours": {"1"}, "outcome": {"ok"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if okPage.Count != 1 || okPage.Errors != 0 || len(okPage.Traces) != 1 || okPage.Traces[0].TraceID != "trace-ok-1" {
+		t.Fatalf("outcome=ok expected count=1 traces=1 (trace-ok-1), got count=%d errors=%d traces=%d", okPage.Count, okPage.Errors, len(okPage.Traces))
+	}
+	if okPage.P50 == nil || *okPage.P50 != 100 {
+		t.Fatalf("outcome=ok expected wall P50=100 (full trace span), got %v", okPage.P50)
+	}
+	errPage, err := readRequestHistory(t.Context(), repo.db, url.Values{"view": {"traces"}, "hours": {"1"}, "outcome": {"error"}})
+	if err != nil || errPage.Count != 1 || len(errPage.Traces) != 1 || errPage.Traces[0].TraceID != "trace-err-2" {
+		t.Fatalf("outcome=error got count=%d traces=%d err=%v", errPage.Count, len(errPage.Traces), err)
+	}
+}
