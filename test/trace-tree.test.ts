@@ -38,3 +38,16 @@ it("never recurses infinitely on self-parenting or cyclic parent references", ()
   };
   walk(roots);
 });
+
+import { formatDuration } from "../web/src/lib/trace-tree.js";
+
+it("formats durations without stripping meaningful integer trailing zeros", () => {
+  expect(formatDuration(20190)).toBe("20 s");
+  expect(formatDuration(20000)).toBe("20 s");
+  expect(formatDuration(10000)).toBe("10 s");
+  expect(formatDuration(10190)).toBe("10 s");
+  expect(formatDuration(2000)).toBe("2 s");
+  expect(formatDuration(2500)).toBe("2.5 s");
+  expect(formatDuration(2345)).toBe("2.35 s");
+  expect(formatDuration(99)).toBe("99 ms");
+});

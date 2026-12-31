@@ -6,7 +6,7 @@ import { M3eOption } from "@m3e/react/option";
 import { M3eTextField } from "@m3e/react/text-field";
 import { apiFetch, copyToClipboard, PLATFORM_LABELS, SCENE_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
 import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "../../../src/core/request-monitor.js";
-import { buildSpanTree, type SpanNode } from "@/lib/trace-tree";
+import { buildSpanTree, formatDuration, type SpanNode } from "@/lib/trace-tree";
 
 const KIND_LABELS: Record<string, string> = {
   incoming: "网关入口", routing: "消息路由", worker: "调用 Worker", platform: "平台投递", stage: "执行阶段",
@@ -103,11 +103,6 @@ const STAGE_LABELS: Record<string, string> = {
   worker_http: "Worker HTTP 往返",
   open_file: "获取平台文件流",
 };
-
-function formatDuration(value: number): string {
-  if (value >= 1000) return `${(value / 1000).toFixed(value >= 10_000 ? 0 : 2).replace(/\.?0+$/, "")} s`;
-  return `${Math.max(0, Math.round(value))} ms`;
-}
 
 function formatBytes(value: number): string {
   if (value >= 1 << 20) return `${(value / (1 << 20)).toFixed(2)} MiB`;
