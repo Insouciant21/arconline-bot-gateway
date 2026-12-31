@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import type { RequestRecord } from "../src/core/request-monitor.js";
-import { buildSpanTree } from "../web/src/lib/trace-tree.js";
+import type { RequestRecord } from "../src/lib/request-types.js";
+import { buildSpanTree, formatDuration } from "../src/lib/trace-tree.js";
 
 const rec = (id: string, parentId: string | undefined, startedAt: number, durationMs = 10): RequestRecord => ({
   id, requestId: id, traceId: "t1", parentId, kind: "incoming", operation: id,
@@ -38,8 +38,6 @@ it("never recurses infinitely on self-parenting or cyclic parent references", ()
   };
   walk(roots);
 });
-
-import { formatDuration } from "../web/src/lib/trace-tree.js";
 
 it("formats durations without stripping meaningful integer trailing zeros", () => {
   expect(formatDuration(20190)).toBe("20 s");

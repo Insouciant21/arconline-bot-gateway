@@ -1,4 +1,4 @@
-import type { RequestRecord } from "../../../src/core/request-monitor.js";
+import type { RequestRecord } from "./request-types.js";
 
 export interface SpanNode {
   record: RequestRecord;

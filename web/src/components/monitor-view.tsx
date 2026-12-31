@@ -5,7 +5,7 @@ import { M3eDropdown } from "@m3e/react/dropdown";
 import { M3eOption } from "@m3e/react/option";
 import { M3eTextField } from "@m3e/react/text-field";
 import { apiFetch, copyToClipboard, PLATFORM_LABELS, SCENE_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
-import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "../../../src/core/request-monitor.js";
+import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "@/lib/request-types";
 import { buildSpanTree, formatDuration, type SpanNode } from "@/lib/trace-tree";
 
 const KIND_LABELS: Record<string, string> = {
