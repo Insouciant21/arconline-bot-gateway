@@ -62,7 +62,7 @@ func (g *gateway) confirmWorkerAlertCode(ctx context.Context, bot botRecord, eve
 	_, args := splitToken(event.text)
 	code := strings.ToLower(args)
 	if !workerAlertBindCode.MatchString(code) {
-		g.directReply(ctx, bot, event, "请在管理台「可见性」生成告警绑定指令，再在此会话发送 "+workerAlertBindCommand+" <配对码>。")
+		g.directReply(ctx, bot, event, "请在管理台「可见性」生成告警绑定指令，再在此会话发送 "+workerAlertBindCommand+" <配对码>。", nil)
 		return
 	}
 	if !validWorkerAlertChat(bot.platform, event.scene, event.conversation) {
@@ -76,13 +76,13 @@ func (g *gateway) confirmWorkerAlertCode(ctx context.Context, bot botRecord, eve
 		RETURNING target_id`, event.conversation, bot.id, sha256Hex(code), sha256Hex(bot.credentials), event.scene, now.UnixMilli(),
 		event.conversation, bot.id, bot.createdAt, bot.credentials).Scan(&targetID)
 	if errors.Is(err, sql.ErrNoRows) {
-		g.directReply(ctx, bot, event, "配对码无效、已过期或已在其他会话使用。请核对 Bot 与接收场景，再生成指令。")
+		g.directReply(ctx, bot, event, "配对码无效、已过期或已在其他会话使用。请核对 Bot 与接收场景，再生成指令。", nil)
 		return
 	}
 	if err != nil {
 		tagCode(ctx, "ALERT_BIND_DATABASE_FAILURE", "error")
-		g.directReply(ctx, bot, event, "暂时无法确认告警会话，请稍后重试。")
+		g.directReply(ctx, bot, event, "暂时无法确认告警会话，请稍后重试。", nil)
 		return
 	}
-	g.directReply(ctx, bot, event, "已确认当前会话。请回到管理台「可见性」，开启主动推送并保存告警规则。")
+	g.directReply(ctx, bot, event, "已确认当前会话。请回到管理台「可见性」，开启主动推送并保存告警规则。", nil)
 }

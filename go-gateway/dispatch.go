@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -55,12 +56,13 @@ func (g *gateway) routeInbound(ctx context.Context, bot botRecord, event inbound
 	} else if decision.worker.id != "" {
 		g.dispatchInbound(ctx, table, bot, decision.worker, event, decision.command)
 	} else if decision.reply != "" {
-		g.directReply(ctx, bot, event, decision.reply)
+		g.directReply(ctx, bot, event, decision.reply, decision.rich)
 	}
 }
 
 type messageRouteDecision struct {
 	code, outcome, reply string
+	rich                 *helpRenderings
 	worker               workerRecord
 	command              *inboundCommand
 }
@@ -78,7 +80,8 @@ func matchMessageRoute(table routeTable, bot botRecord, scene, text string) mess
 		}
 	}
 	if oneOf(head, "/help", "help", "/start") || bot.platform == "telegram" && strings.HasPrefix(head, "/start@") {
-		return messageRouteDecision{code: "ROUTE_BOT_HELP", reply: table.botHelp(bot, scene, routes, fallback)}
+		plain, rich := botHelpRenderings(table, bot, scene, routes, fallback)
+		return messageRouteDecision{code: "ROUTE_BOT_HELP", reply: plain, rich: rich}
 	}
 	for _, route := range routes {
 		if route.Trigger != head {
@@ -91,7 +94,8 @@ func matchMessageRoute(table routeTable, bot botRecord, scene, text string) mess
 		sub, args := splitToken(rest)
 		name := commandToken(sub)
 		if oneOf(name, "", "help") {
-			return messageRouteDecision{code: "ROUTE_WORKER_HELP", reply: workerHelp(worker, routes, scene)}
+			plain, rich := workerHelpRenderings(worker, routes, scene)
+			return messageRouteDecision{code: "ROUTE_WORKER_HELP", reply: plain, rich: rich}
 		}
 		return matchWorkerCommand(worker, scene, name, args, route.Trigger, route.Trigger+" "+name, "ROUTE_PREFIX")
 	}
@@ -161,20 +165,125 @@ func (g *gateway) boundEventRecipient(ctx context.Context, table routeTable, bot
 	return workerRecord{}
 }
 
-func (g *gateway) directReply(ctx context.Context, bot botRecord, event inboundEvent, text string) {
-	current, err := g.repo.bot(ctx, bot.id)
-	if err != nil || !current.enabled || current.credentials != bot.credentials || !event.expiresAt.IsZero() && !event.expiresAt.After(time.Now()) {
+// qqHelpFallbackCodes are explicit QQ OpenAPI rejections of Markdown content or capability/URL
+// payload shape that were not delivered. Never retry moderation, dedup, quota, or length rejections.
+var qqHelpFallbackCodes = map[int64]bool{
+	40034011: true, // 无效 markdown content
+	40034124: true, // markdown 消息参数错误
+	50055:    true, // 无效的 markdown content
+	50042:    true, // markdown 列表长达最大值
+	40034012: true, // 不允许发送原生 markdown
+	50056:    true, // 不允许发送 markdown content
+	40034028: true, // 请求参数不允许包含 url
+	304003:   true, // URL_NOT_ALLOWED url 未报备
+}
+
+func qqHelpCanFallBack(res apiResponse) bool {
+	return !res.unknown && !res.retryable && qqHelpFallbackCodes[platformCodeFromResult(res)]
+}
+
+func qqHelpPlainText(rich *helpRenderings, fullPlain string) string {
+	plain := fullPlain
+	if !withinQQBudget(plain) {
+		plain = rich.plainCompact
+	}
+	if !withinQQBudget(plain) {
+		plain = boundPlainLines(rich.plainSummary, qqHelpBudgetRunes)
+	}
+	return qqPlainFallback(plain)
+}
+
+// botMarkdownStillAllowed checks that the bot is enabled, credentials are unchanged, and the
+// inbound event (for QQ) has not expired before each message part is sent.
+func botMarkdownStillAllowed(ctx context.Context, repo *repository, bot botRecord, event inboundEvent) func() apiResponse {
+	return func() apiResponse {
+		current, err := repo.bot(ctx, bot.id)
+		if err != nil || !current.enabled || current.credentials != bot.credentials ||
+			!event.expiresAt.IsZero() && !event.expiresAt.After(time.Now()) {
+			return errorResult(403, "SCENE_FORBIDDEN", "Bot disabled or reply window expired")
+		}
+		return apiResponse{}
+	}
+}
+
+func (g *gateway) directReply(ctx context.Context, bot botRecord, event inboundEvent, text string, rich *helpRenderings) {
+	authorize := botMarkdownStillAllowed(ctx, g.repo, bot, event)
+	if denied := authorize(); denied.status != 0 {
 		return
 	}
 	target := deliveryTarget{scene: event.scene, conversation: event.conversation, thread: event.thread, replyTo: event.messageID, seq: 1}
-	message := wireObject{property("type", "text"), property("text", text)}
-	authorize := func() apiResponse { return apiResponse{} }
+	send := g.platforms[bot.platform].send
+
+	// Telegram local help renders Markdown to HTML parts (auto-splitting long menus).
+	if bot.platform == "telegram" && rich != nil {
+		target.textParts = planTelegramHelp(rich.tgFull, rich.tgCompact)
+		ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (text)", alertInstance: bot.createdAt, BotID: bot.id, Platform: bot.platform, Scene: target.scene, MessageCount: max(messageCount(wireObject{property("type", "text")}), len(target.textParts))})
+		defer span.finish(0)
+		if send == nil {
+			span.finishPlatform(deliveryFailed("Unsupported delivery platform"))
+			return
+		}
+		res := send(ctx, workerIdentity{}, bot, target, wireObject{property("type", "text"), property("text", rich.tgFull), property("format", "markdown")}, authorize)
+		span.finishPlatform(res)
+		return
+	}
+
+	// QQ native Markdown is only used for local help in C2C/group chats; fallback is local-only
+	// and reuses the same msg_id and msg_seq on deterministic Markdown/permission/URL rejections.
+	if bot.platform == "qq" && rich != nil && (event.scene == "c2c" || event.scene == "group") {
+		plain := qqHelpPlainText(rich, text)
+		md := rich.qqFull
+		if !withinQQBudget(md) {
+			md = rich.qqCompact
+		}
+		if !withinQQBudget(md) {
+			md = rich.qqSummary
+		}
+		ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (markdown)", alertInstance: bot.createdAt, BotID: bot.id, Platform: bot.platform, Scene: target.scene, MessageCount: 1})
+		defer span.finish(0)
+		if send == nil {
+			span.finishPlatform(deliveryFailed("Unsupported delivery platform"))
+			return
+		}
+		res := send(ctx, workerIdentity{}, bot, target, wireObject{property("type", "text"), property("format", "markdown"), property("text", md)}, authorize)
+		if res.status == 200 || !qqHelpCanFallBack(res) {
+			span.finishPlatform(res)
+			return
+		}
+		originCode := platformCodeFromResult(res)
+		fallback := send(ctx, workerIdentity{}, bot, target, wireObject{property("type", "text"), property("text", plain)}, authorize)
+		span.update(func(r *requestRecord) {
+			r.MediaFallback = "QQ markdown rejected (" + strconv.FormatInt(originCode, 10) + ")"
+			r.Retries += 1
+		})
+		span.finishPlatform(withFallbackMeta(fallback, originCode))
+		return
+	}
+
 	ctx, span := g.beginSpan(ctx, requestRecord{Kind: "platform", Operation: "sendMessage (text)", alertInstance: bot.createdAt, BotID: bot.id, Platform: bot.platform, Scene: target.scene, MessageCount: 1})
-	if send := g.platforms[bot.platform].send; send != nil {
-		span.finishPlatform(send(ctx, workerIdentity{}, bot, target, message, authorize))
+	defer span.finish(0)
+	if send != nil {
+		span.finishPlatform(send(ctx, workerIdentity{}, bot, target, wireObject{property("type", "text"), property("text", text)}, authorize))
 	} else {
 		span.finishPlatform(deliveryFailed("Unsupported delivery platform"))
 	}
+}
+
+func withFallbackMeta(res apiResponse, originCode int64) apiResponse {
+	copyBody := map[string]any{}
+	if body, ok := res.body.(map[string]any); ok {
+		for k, v := range body {
+			copyBody[k] = v
+		}
+	}
+	if res.status == 200 {
+		copyBody["fallbackUsed"] = true
+		copyBody["fallbackFrom"] = originCode
+	} else {
+		copyBody["fallbackAttemptedFrom"] = originCode
+	}
+	res.body = copyBody
+	return res
 }
 
 func (g *gateway) dispatchInbound(ctx context.Context, table routeTable, bot botRecord, worker workerRecord, event inboundEvent, command *inboundCommand) {

@@ -108,7 +108,12 @@ Worker 返回 `HTTP 200` 合法 JSON：
 - **仅健康检查**：如果返回 `{"ok": true}`（不含 `manifest` 和 `commands` 字段），网关会**保留此前已缓存的 Manifest** 而不会将其清空；如果返回非 200、非法 JSON 或 `{"ok": false}` 则视为探测失败。
 
 **深链启动参数（仅限 Telegram `/start <payload>`；QQ `/start` 始终由网关直接回复帮助菜单）**：
-- 无参数的 `/start`（以及 `/help`）仍然由网关直接回复动态帮助菜单。
+- 无参数的 `/start`（以及 `/help`）仍然由网关直接回复动态帮助菜单（Worker 前缀下的 `<前缀>` 或 `<前缀> help` 同理回复该服务的子命令帮助）。
+- **`/help` 与 `<前缀> help` 的展示格式**（仅网关本地帮助，不经过 Worker 回复）：
+  - **Telegram**：使用 Markdown 渲染为 HTML（`**粗体标题**`、`` `命令用法` `` 行内代码、`- ` 列表）；超长菜单按 4096 UTF-16 单位自动拆成多段发送（首段引用原消息、后续段不重复引用；最多 4 段，超长先去掉描述文字精简，仍超长则提示按服务前缀查询详细指令）。
+  - **QQ（仅 `c2c` 单聊和 `group` 群聊）**：发送原生 Markdown（`msg_type: 2`），使用加粗标题和 `- ` 列表（QQ 官方语法清单不含行内代码反引号，因此命令不套反引号）。Worker 的 `name`/`description`/`usage` 会先归一化为纯文本再嵌入（如 `<绑定码>` → `「绑定码」`、`[a|b]` → `（a｜b）`、剥离 `http(s)://` 前缀，命令名中的 `_` 原样保留），Worker 自填内容不会注入 Markdown 语法。`channel`/`channelDm` 仍发纯文本 `msg_type: 0`。
+  - **QQ 纯文本回退**：当原生 Markdown 因明确的 QQ 业务错误码被拒绝（`40034011`/`40034124`/`50055` 无效 Markdown、`50042` 列表超限、`40034012`/`50056` 未开通原生 Markdown 权限、`40034028`/`304003` URL 未报备），网关会在 `directReply` 内用**同一个 `msg_id` 和 `msg_seq`** 自动补发一次纯文本版本（最多一次，不占用新的 `msg_seq`）。超时、网络错误、5xx、202 审核中、内容违规/审核拦截、去重、被动回复额度超限、限流、超长等错误**绝不触发回退重发**，避免重复投递或绕过平台审核。
+  - **Worker 书写建议（非强制校验）**：建议在 manifest 中将 `command.usage` 和 `command.description` 写为简短纯文本，避免链接和 Markdown 标记；网关在 `/help` 中始终按纯文本展示这些字段（不承诺保留 Worker 自定义的 Markdown 排版）。管理台「路由模拟」的 `gatewayReply` 返回未做平台符号替换的纯文本预览。
 - 带参数的 `/start <payload>`（如 `https://t.me/<bot>?start=<payload>` 或群聊 `?startgroup=<payload>`）：网关按 Worker Manifest 中的可选字段 **`startPrefixes: ["arc", ...]`** 匹配。规则：`<payload>` 以 `<prefix>_` 或 `<prefix>-` 开头（如 `arc_token123`），且该 Worker 在当前 Bot 与当前场景下存在生效的 Grant、启用了 `endpointUrl`。
   - 若多个前缀都能匹配，优先选择**最长前缀**（避免 `blog` 与 `blog_auth` 歧义），其次按 Grant `priority`。
   - 匹配成功时投递给该 Worker：`command = { "name": "start", "args": [...], "rawArgs": "<payload>", "matchedRoute": "/start" }`。
