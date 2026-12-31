@@ -48,3 +48,12 @@ export function buildSpanTree(records: RequestRecord[]): { roots: SpanNode[]; or
   count(rootNodes);
   return { roots: rootNodes, orphans, byId, totalNodes };
 }
+
+export function formatDuration(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return "0 ms";
+  if (value >= 1000) {
+    // Number(...) drops trailing zeros without touching integer trailing zeros (e.g. 20s stays "20 s").
+    return `${Number((value / 1000).toFixed(value >= 10_000 ? 0 : 2))} s`;
+  }
+  return `${Math.round(value)} ms`;
+}
