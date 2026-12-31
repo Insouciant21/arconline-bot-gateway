@@ -395,35 +395,57 @@ func readTracesView(ctx context.Context, tx *sql.Tx, filter url.Values, since in
 		conds = append(conds, "json_extract(data, '$.operation') = ?")
 		args = append(args, operation)
 	}
-	having := ""
-	outerArgs := append([]any{}, args...)
+	// Trace selection predicates (applied per candidate trace); outcome filtering applies to the trace as a whole.
 	if outcome == "error" {
-		having = " AND a.error_count > 0"
+		conds = append(conds, `EXISTS (SELECT 1 FROM request_history e WHERE e.trace_id = request_history.trace_id AND e.outcome = 'error')`)
 	} else if outcome != "" {
-		having = " AND EXISTS (SELECT 1 FROM request_history x WHERE x.trace_id = f.trace_id AND x.outcome = ? LIMIT 1)"
-		outerArgs = append(outerArgs, outcome)
+		conds = append(conds, "EXISTS (SELECT 1 FROM request_history e WHERE e.trace_id = request_history.trace_id AND e.outcome = ?)")
+		args = append(args, outcome)
 	}
-	if match := historyTraceCursorPattern.FindStringSubmatch(filter.Get("cursor")); len(match) > 0 {
-		cursorEnd, _ := strconv.ParseInt(match[1], 10, 64)
-		having += " AND (a.max_at < ? OR (a.max_at = ? AND f.trace_id < ?))"
-		outerArgs = append(outerArgs, cursorEnd, cursorEnd, match[2])
-	}
-	query := `WITH filtered AS (
-		SELECT trace_id, id, started_at, duration_ms, outcome, kind, platform, bot_id, worker_id, data,
-			row_number() OVER (PARTITION BY trace_id ORDER BY CASE WHEN kind = 'incoming' THEN 0 WHEN kind = 'stage' THEN 2 ELSE 1 END, started_at, seq) AS rn
-		FROM request_history` + historyWhere(conds) + `
+	traceFilterWhere := historyWhere(conds)
+	aggCte := `WITH matched_traces AS (
+		SELECT DISTINCT trace_id FROM request_history` + traceFilterWhere + `
+	), filtered AS (
+		SELECT r.trace_id, r.id, r.started_at, r.duration_ms, r.outcome, r.kind, r.platform, r.bot_id, r.worker_id, r.data, r.seq,
+			row_number() OVER (PARTITION BY r.trace_id ORDER BY CASE WHEN r.kind = 'incoming' THEN 0 WHEN r.kind = 'stage' THEN 2 ELSE 1 END, r.started_at, r.seq) AS rn
+		FROM request_history r JOIN matched_traces mt ON mt.trace_id = r.trace_id
+		WHERE r.kind != 'stage' OR (SELECT count(*) FROM request_history r2 WHERE r2.trace_id = r.trace_id AND r2.kind != 'stage') = 0
 	), agg AS (
 		SELECT trace_id, count(*) AS span_count,
 			min(started_at) AS min_at, max(CAST(started_at + coalesce(duration_ms, 0) AS INTEGER)) AS max_at,
 			sum(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) AS error_count,
 			max(CASE WHEN outcome = 'fallback' OR json_extract(data, '$.mediaFallback') IS NOT NULL THEN 1 ELSE 0 END) AS has_fallback
 		FROM filtered GROUP BY trace_id
-	) SELECT f.trace_id, f.id, COALESCE(json_extract(f.data, '$.operation'), ''), f.bot_id, f.worker_id, f.platform,
-		f.started_at, CAST(a.max_at AS INTEGER), CAST(max(a.max_at - a.min_at, 0) AS REAL), a.span_count, a.error_count, a.has_fallback
-		FROM filtered f JOIN agg a ON a.trace_id = f.trace_id WHERE f.rn = 1` + having + `
-		ORDER BY a.max_at DESC, f.trace_id DESC LIMIT ?`
-	outerArgs = append(outerArgs, historyPageSize+1)
-	rows, err := tx.QueryContext(ctx, query, outerArgs...)
+	)`
+	// Summary cards reflect the same matched traces as the list (ignoring only the pagination cursor).
+	err := tx.QueryRowContext(ctx, aggCte+`SELECT count(*), COALESCE(sum(CASE WHEN error_count > 0 THEN 1 ELSE 0 END), 0) FROM agg`, args...).Scan(&page.Count, &page.Errors)
+	if err != nil {
+		return page, err
+	}
+	var p50, p95 *float64
+	err = tx.QueryRowContext(ctx, aggCte+`, ranked AS (
+		SELECT max_at - min_at AS d, row_number() OVER (ORDER BY max_at - min_at) AS rn, count(*) OVER () AS n FROM agg
+	)
+	SELECT max(CASE WHEN rn = (n + 1) / 2 THEN d END), max(CASE WHEN rn = (n * 95 + 99) / 100 THEN d END)
+	FROM ranked WHERE rn IN ((n + 1) / 2, (n * 95 + 99) / 100)`, args...).Scan(&p50, &p95)
+	if err != nil {
+		return page, err
+	}
+	page.P50, page.P95 = p50, p95
+
+	cursorHaving := ""
+	pageArgs := append([]any{}, args...)
+	if match := historyTraceCursorPattern.FindStringSubmatch(filter.Get("cursor")); len(match) > 0 {
+		cursorEnd, _ := strconv.ParseInt(match[1], 10, 64)
+		cursorHaving = " AND (a.max_at < ? OR (a.max_at = ? AND a.trace_id < ?))"
+		pageArgs = append(pageArgs, cursorEnd, cursorEnd, match[2])
+	}
+	query := aggCte + `SELECT a.trace_id, f.id, COALESCE(json_extract(f.data, '$.operation'), ''), f.bot_id, f.worker_id, f.platform,
+		a.min_at, a.max_at, max(a.max_at - a.min_at, 0), a.span_count, a.error_count, a.has_fallback
+		FROM agg a JOIN filtered f ON f.trace_id = a.trace_id AND f.rn = 1 WHERE 1 = 1` + cursorHaving + `
+		ORDER BY a.max_at DESC, a.trace_id DESC LIMIT ?`
+	pageArgs = append(pageArgs, historyPageSize+1)
+	rows, err := tx.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
 		return page, err
 	}
@@ -446,6 +468,5 @@ func readTracesView(ctx context.Context, tx *sql.Tx, filter url.Values, since in
 		traces = append(traces, item)
 	}
 	page.Traces = traces
-	page.Count = len(traces)
 	return page, rows.Err()
 }

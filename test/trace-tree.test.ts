@@ -1,0 +1,40 @@
+import { expect, it } from "vitest";
+import type { RequestRecord } from "../src/core/request-monitor.js";
+import { buildSpanTree } from "../web/src/lib/trace-tree.js";
+
+const rec = (id: string, parentId: string | undefined, startedAt: number, durationMs = 10): RequestRecord => ({
+  id, requestId: id, traceId: "t1", parentId, kind: "incoming", operation: id,
+  startedAt, durationMs, httpStatus: 200, outcome: "ok",
+});
+
+it("builds a nested span tree sorted by start time and exposes cross-process orphan roots", () => {
+  const records = [
+    rec("child", "root", 20),
+    rec("root", undefined, 10),
+    rec("grandchild", "child", 25),
+    rec("linked-reply", "external-parent-not-in-set", 40),
+    rec("orphan-stage", undefined, 50),
+  ];
+  const { roots, orphans, byId } = buildSpanTree(records);
+  expect(roots.map((r) => r.record.id)).toEqual(["root", "linked-reply", "orphan-stage"]);
+  expect(roots[0].children.map((r) => r.record.id)).toEqual(["child"]);
+  expect(roots[0].children[0].children.map((r) => r.record.id)).toEqual(["grandchild"]);
+  expect(roots[0].children[0].depth).toBe(1);
+  expect(roots[0].children[0].children[0].depth).toBe(2);
+  expect(orphans).toBe(1);
+  expect(byId.get("grandchild")?.startedAt).toBe(25);
+});
+
+it("never recurses infinitely on self-parenting or cyclic parent references", () => {
+  const records = [rec("a", "b", 1), rec("b", "a", 2), rec("self", "self", 3)];
+  const { roots } = buildSpanTree(records);
+  const seen = new Set<string>();
+  const walk = (nodes: typeof roots) => {
+    for (const node of nodes) {
+      expect(seen.has(node.record.id)).toBe(false);
+      seen.add(node.record.id);
+      walk(node.children);
+    }
+  };
+  walk(roots);
+});

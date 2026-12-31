@@ -6,6 +6,7 @@ import { M3eOption } from "@m3e/react/option";
 import { M3eTextField } from "@m3e/react/text-field";
 import { apiFetch, copyToClipboard, PLATFORM_LABELS, SCENE_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
 import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "../../../src/core/request-monitor.js";
+import { buildSpanTree, type SpanNode } from "@/lib/trace-tree";
 
 const KIND_LABELS: Record<string, string> = {
   incoming: "网关入口", routing: "消息路由", worker: "调用 Worker", platform: "平台投递", stage: "执行阶段",
@@ -105,7 +106,7 @@ const STAGE_LABELS: Record<string, string> = {
 
 function formatDuration(value: number): string {
   if (value >= 1000) return `${(value / 1000).toFixed(value >= 10_000 ? 0 : 2).replace(/\.?0+$/, "")} s`;
-  return `${Math.round(value)} ms`;
+  return `${Math.max(0, Math.round(value))} ms`;
 }
 
 function formatBytes(value: number): string {
@@ -119,12 +120,17 @@ function stageLabel(key: string): string {
   return STAGE_LABELS[key] ?? key;
 }
 
+function spanName(record: RequestRecord): string {
+  if (record.kind === "stage") return stageLabel(record.operation);
+  return `${KIND_LABELS[record.kind] ?? record.kind} · ${record.operation}`;
+}
+
 function topStage(record: RequestRecord): string {
   const entries = Object.entries(record.timings ?? {}).sort((a, b) => b[1] - a[1]);
   return entries.length ? `${stageLabel(entries[0][0])} ${formatDuration(entries[0][1])}` : "";
 }
+
 // M3E treats an empty option value as an empty selection and hides its label, so "all" needs a sentinel.
-// Bot and Worker IDs only allow letters, digits, underscore and hyphen, so "*" cannot collide with an ID.
 const ALL_FILTER_VALUE = "*";
 
 function fieldValue(event: Event): string {
@@ -137,7 +143,7 @@ function RecordTime({ value }: { value: number }) {
 }
 
 function RecordStatus({ record }: { record: RequestRecord }) {
-  const [label, style] = OUTCOMES[record.outcome];
+  const [label, style] = OUTCOMES[record.outcome] ?? [record.outcome, "off"];
   return <>
     <span className={`gw-status-pill ${style}`}>{label}</span>
     {record.httpStatus !== null && <span>{record.kind === "platform" ? "平台状态" : "HTTP"} {record.httpStatus}</span>}
@@ -155,72 +161,239 @@ function RecordTarget({ record }: { record: RequestRecord }) {
   </>;
 }
 
-function RequestTimeline({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
-  const traceStart = Math.min(...snapshot.records.map((r) => r.startedAt));
-  const traceEnd = Math.max(...snapshot.records.map((r) => r.startedAt + (r.durationMs ?? 0)));
+const KIND_BAR_CLASS: Record<string, string> = {
+  incoming: "incoming", routing: "routing", worker: "worker", platform: "platform", stage: "stage",
+};
+
+function formatAxisTick(ms: number): string {
+  if (ms >= 10_000) return `${Math.round(ms / 1000)}s`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)}s`;
+  return `${Math.round(ms)}ms`;
+}
+
+const KIND_PILL_LABELS: Record<string, string> = {
+  incoming: "入口", routing: "路由", worker: "Worker", platform: "平台", stage: "阶段",
+};
+
+function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
+  const records = snapshot.records;
+  const { roots, orphans } = React.useMemo(() => buildSpanTree(records), [records]);
+  const [collapsed, setCollapsed] = React.useState<Set<string>>(new Set());
+  const [selectedId, setSelectedId] = React.useState<string>("");
+  const [showTimingSummary, setShowTimingSummary] = React.useState(false);
+
+  const { traceStart, traceEnd } = React.useMemo(() => {
+    if (!records.length) return { traceStart: 0, traceEnd: 1 };
+    const start = Math.min(...records.map((r) => r.startedAt));
+    const end = Math.max(...records.map((r) => r.startedAt + (r.durationMs ?? 0)));
+    return { traceStart: start, traceEnd: Math.max(end, start + 1) };
+  }, [records]);
   const spanMs = Math.max(traceEnd - traceStart, 1);
-  return <>
+
+  const flatRows = React.useMemo(() => {
+    const out: SpanNode[] = [];
+    const walk = (nodes: SpanNode[]) => {
+      for (const node of nodes) {
+        out.push(node);
+        if (!collapsed.has(node.record.id)) walk(node.children);
+      }
+    };
+    walk(roots);
+    return out;
+  }, [roots, collapsed]);
+
+  React.useEffect(() => {
+    // Auto-select the longest-duration root/error span on first load or trace change.
+    if (!records.length) return;
+    if (selectedId && records.some((r) => r.id === selectedId)) return;
+    const errors = records.filter((r) => r.outcome === "error");
+    const pool = errors.length ? errors : records;
+    const slowest = [...pool].sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0))[0];
+    setSelectedId(slowest.id);
+  }, [records, selectedId]);
+
+  const selected = records.find((r) => r.id === selectedId);
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({ ratio, label: formatAxisTick(spanMs * ratio) }));
+
+  const toggleNode = (id: string) => {
+    setCollapsed((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const expandAll = () => setCollapsed(new Set());
+  const collapseStages = () => {
+    setCollapsed(new Set(records.filter((r) => r.kind !== "stage" && r.durationMs !== null).map((r) => r.id)));
+  };
+
+  return <div className="gw-trace-waterfall">
+    <div className="gw-trace-toolbar">
+      <div className="gw-trace-legend">
+        {(["incoming", "routing", "worker", "platform", "stage"] as const).map((kind) => (
+          <span key={kind} className="gw-trace-legend-item">
+            <i className={`gw-trace-dot ${kind}`} />{KIND_PILL_LABELS[kind]}
+          </span>
+        ))}
+      </div>
+      <div className="gw-trace-actions">
+        <M3eButton variant="text" size="small" onClick={expandAll}>展开全部</M3eButton>
+        <M3eButton variant="text" size="small" onClick={collapseStages}>收起细分子步骤</M3eButton>
+        <M3eButton variant="text" size="small" onClick={() => setShowTimingSummary((v) => !v)}>
+          {showTimingSummary ? "隐藏累计耗时" : "显示顶层累计耗时"}
+        </M3eButton>
+      </div>
+    </div>
     <p className="gw-entity-sub gw-monitor-legend">
-      横条相对本链路起点偏移，长度即该步耗时；下方标签为独立计时的阶段耗时（含嵌套，不相加）。
+      横条按真实起止时间在全链路时间轴上的位置绘制，可直接看出串行/并行重叠；点击任意行查看属性、事件与上游 Trace 关联。
+      {orphans > 0 && <strong>（有 {orphans} 个跨进程入口，其父节点位于更早的关联记录中）</strong>}
     </p>
-    <ol className="gw-monitor-timeline" aria-label="请求处理时间线">
-      {snapshot.records.map((record) => {
-        const offsetMs = record.startedAt - traceStart;
-        const duration = record.durationMs ?? 0;
-        const leftPct = Math.min(100, (offsetMs / spanMs) * 100);
-        const widthPct = Math.max(0.5, Math.min(100 - leftPct, (duration / spanMs) * 100));
-        const stages = Object.entries(record.timings ?? {}).sort((a, b) => b[1] - a[1]);
-        return (
-          <li key={record.id} data-child={Boolean(record.parentId)}>
-            <div className="gw-monitor-step">
-              <strong>{KIND_LABELS[record.kind] ?? record.kind}</strong>
-              <code>{record.operation}</code>
-              <RecordTime value={record.startedAt} />
-              <span>{record.durationMs !== null ? formatDuration(record.durationMs) : "进行中"}</span>
-              {offsetMs > 0 && <span className="gw-entity-sub">起点后 +{formatDuration(offsetMs)}</span>}
+    <div className="gw-waterfall-grid" role="tree" aria-label="请求链路时间线">
+      <div className="gw-waterfall-head">
+        <span>Span 名称</span>
+        <div className="gw-waterfall-axis" aria-hidden="true">
+          {ticks.map((tick, i) => (
+            <span key={i} className="gw-waterfall-tick" style={{ left: `${tick.ratio * 100}%` }}>{tick.label}</span>
+          ))}
+        </div>
+        <span>耗时</span>
+      </div>
+      {flatRows.map((node) => {
+        const r = node.record;
+        const offsetMs = r.startedAt - traceStart;
+        const duration = r.durationMs ?? Math.max(0, traceEnd - r.startedAt);
+        const leftPct = Math.max(0, Math.min(100, (offsetMs / spanMs) * 100));
+        const widthPct = r.durationMs === null
+          ? Math.max(0.4, 100 - leftPct)
+          : Math.max(0.6, Math.min(100 - leftPct, (duration / spanMs) * 100));
+        const hasKids = node.children.length > 0;
+        const isCollapsed = collapsed.has(r.id);
+        const barTone = r.outcome === "error" ? "error"
+          : r.outcome === "fallback" || r.outcome === "partial" ? "warn"
+          : r.mediaPath === "cache" ? "cache" : KIND_BAR_CLASS[r.kind] ?? "stage";
+        return <React.Fragment key={r.id}>
+          <div
+            role="treeitem"
+            aria-selected={selectedId === r.id}
+            aria-expanded={hasKids ? !isCollapsed : undefined}
+            className={`gw-waterfall-row ${selectedId === r.id ? "selected" : ""}`}
+            onClick={() => setSelectedId(r.id)}
+          >
+            <div className="gw-waterfall-label" style={{ paddingInlineStart: `${Math.min(node.depth * 16, 96)}px` }}>
+              {hasKids ? (
+                <button type="button" className="gw-waterfall-toggle" aria-label={isCollapsed ? "展开子 span" : "折叠子 span"}
+                  onClick={(e) => { e.stopPropagation(); toggleNode(r.id); }}>
+                  {isCollapsed ? "▸" : "▾"}
+                </button>
+              ) : <span className="gw-waterfall-toggle-placeholder" />}
+              <i className={`gw-trace-dot ${barTone}`} />
+              <span className="gw-waterfall-name" title={r.operation}>{spanName(r)}</span>
+              {r.kind === "stage" && <small className="gw-waterfall-kind-tag">阶段</small>}
             </div>
-            <div className="gw-monitor-track" title={`相对链路起点 +${Math.round(offsetMs)} ms，耗时 ${Math.round(duration)} ms`}>
-              <div className="gw-monitor-bar" style={{ marginInlineStart: `${leftPct}%`, width: `${widthPct}%` }} />
+            <div className="gw-waterfall-track">
+              <div className={`gw-waterfall-bar ${barTone} ${r.durationMs === null ? "running" : ""}`}
+                style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                title={`${spanName(r)}\n偏移 +${Math.round(offsetMs)} ms，耗时 ${formatDuration(duration)}`} />
             </div>
-            <div className="gw-monitor-step">
-              <RecordStatus record={record} />
-              {(record.botId || record.workerId || record.scene) && <RecordTarget record={record} />}
-            </div>
-            <div className="gw-monitor-step gw-entity-sub">
-              {record.code && REASONS[record.code] && <code>{record.code}</code>}
-              {record.command && <span>指令 <code>{record.command}</code></span>}
-              {!!record.messageCount && <span>{record.messageCount} 条消息</span>}
-              {!!record.attachmentCount && <span>{record.attachmentCount} 个附件</span>}
-              {record.mediaType && <span>{record.mediaType}</span>}
-              {record.mediaBytes !== undefined && record.mediaBytes > 0 && <span>{formatBytes(record.mediaBytes)}</span>}
-              {record.mediaPath && <span>投递方式 {{ cache: "缓存命中", cache_refresh: "缓存过期后重传", chunked: "分片上传", gateway_url: "网关 URL 拉取", base64: "base64 直传", direct_url: "外链直拉" }[record.mediaPath] ?? record.mediaPath}</span>}
-              {record.uploadParts !== undefined && <span>{record.uploadParts} 分片 / 并发 {record.uploadConcurrency}</span>}
-              {record.retries !== undefined && record.retries > 0 && <span>重试 {record.retries} 次</span>}
-              {record.platformTraceId && <span title={record.platformTraceId}>平台 Trace <code>{record.platformTraceId}</code></span>}
-              {record.deliveryState === "unknown" && <span>送达待确认</span>}
-              {record.deliveryState === "rejected" && <span>平台未接受</span>}
-              {record.retryAfterSeconds !== undefined
-                ? <span>{record.retryAfterSeconds} 秒后可重试</span>
-                : record.retryable && <span>可重试</span>}
-              {record.kind === "incoming" && record.requestId !== snapshot.traceId &&
-                <span>回调请求 <code>{record.requestId}</code></span>}
-            </div>
-            {record.mediaFallback && <div className="gw-monitor-step gw-entity-sub">回退原因：<code>{record.mediaFallback}</code></div>}
-            {stages.length > 0 && <div className="gw-monitor-stages">
-              {stages.map(([key, value]) => (
-                <span key={key} className="gw-monitor-stage" title={`${key}: ${value.toFixed(1)} ms`}>
-                  {stageLabel(key)} <strong>{formatDuration(value)}</strong>
-                </span>
-              ))}
-            </div>}
-          </li>
-        );
+            <span className="gw-waterfall-duration">{r.durationMs === null ? "进行中" : formatDuration(r.durationMs)}</span>
+          </div>
+        </React.Fragment>;
       })}
-    </ol>
-  </>;
+    </div>
+
+    {selected && <div className="gw-span-detail" aria-label="Span 详情">
+      <div className="gw-span-detail-head">
+        <strong>{spanName(selected)}</strong>
+        <span className="gw-entity-sub"><RecordTime value={selected.startedAt} /> · 耗时 {selected.durationMs === null ? "进行中" : formatDuration(selected.durationMs)}</span>
+        <RecordStatus record={selected} />
+      </div>
+      <div className="gw-span-detail-grid">
+        <div><small>Span ID</small><code>{selected.id.slice(0, 18)}…</code></div>
+        {selected.parentId && <div><small>父 Span</small>
+          <button type="button" className="gw-monitor-trace" onClick={() => setSelectedId(selected.parentId!)}>
+            {selected.parentId.slice(0, 18)}…
+          </button>
+        </div>}
+        {selected.platformTraceId && <div><small>QQ 平台 Trace ID</small>
+          <span><code>{selected.platformTraceId}</code> <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(selected.platformTraceId!)}>复制</M3eButton></span>
+        </div>}
+        {selected.mediaPath && <div><small>投递路径</small><span>{{ cache: "缓存命中", cache_refresh: "缓存过期后重传", chunked: "分片上传", gateway_url: "网关 URL 拉取", base64: "base64 直传", direct_url: "外链直拉" }[selected.mediaPath] ?? selected.mediaPath}</span></div>}
+        {selected.uploadParts !== undefined && <div><small>分片</small><span>{selected.uploadParts} 片 · 并发 {selected.uploadConcurrency}</span></div>}
+        {selected.mediaBytes !== undefined && selected.mediaBytes > 0 && <div><small>文件大小</small><span>{formatBytes(selected.mediaBytes)}（{selected.mediaType ?? "未知类型"}）</span></div>}
+        {!!selected.retries && <div><small>重试次数</small><span>{selected.retries} 次</span></div>}
+      </div>
+      {selected.mediaFallback && <p className="gw-entity-sub gw-span-fallback">降级原因：<code>{selected.mediaFallback}</code></p>}
+
+      {selected.attributes && Object.keys(selected.attributes).length > 0 && <details className="gw-span-section" open>
+        <summary>属性（{Object.keys(selected.attributes).length}）</summary>
+        <dl className="gw-span-kv">{Object.entries(selected.attributes).map(([k, v]) => (
+          <div key={k}><dt><code>{k}</code></dt><dd>{String(v)}</dd></div>
+        ))}</dl>
+      </details>}
+
+      {selected.events && selected.events.length > 0 && <details className="gw-span-section" open>
+        <summary>事件时间线（{selected.events.length}）</summary>
+        <ol className="gw-span-events">{selected.events.map((ev, i) => (
+          <li key={i}>
+            <code>+{ev.offsetMs.toFixed(1)} ms</code> <strong>{ev.name}</strong>
+            {ev.attributes && Object.keys(ev.attributes).length > 0 &&
+              <span className="gw-entity-sub"> · {Object.entries(ev.attributes).map(([k, v]) => `${k}=${String(v)}`).join("，")}</span>}
+          </li>
+        ))}</ol>
+      </details>}
+
+      {selected.links && selected.links.length > 0 && <details className="gw-span-section">
+        <summary>跨 trace 关联链接（{selected.links.length}）</summary>
+        <ul className="gw-span-links">{selected.links.map((link, i) => (
+          <li key={i}><code>trace={link.traceId}</code>{link.spanId ? <span> span={link.spanId}</span> : null}</li>
+        ))}</ul>
+      </details>}
+
+      {showTimingSummary && selected.timings && Object.keys(selected.timings).length > 0 && <details className="gw-span-section" open>
+        <summary>累计阶段耗时（含并发累加，不代表墙钟相加）</summary>
+        <div className="gw-monitor-stages">
+          {Object.entries(selected.timings).sort((a, b) => b[1] - a[1]).map(([key, value]) => (
+            <span key={key} className="gw-monitor-stage">{stageLabel(key)} <strong>{formatDuration(value)}</strong></span>
+          ))}
+        </div>
+      </details>}
+    </div>}
+  </div>;
+}
+
+function TraceListTable({ snapshot, onOpen }: { snapshot: RequestMonitorSnapshot; onOpen: (rootId: string) => void }) {
+  const traces = snapshot.traces ?? [];
+  if (!traces.length) return null;
+  return <div className="gw-monitor-scroll" tabIndex={0} aria-label="Trace 链路列表">
+    <table className="gw-monitor-table gw-traces-table">
+      <thead><tr><th>开始时间</th><th>根 Span</th><th>Bot / Worker</th><th>Span 数</th><th>结果</th><th>链路总耗时</th><th>Trace ID</th></tr></thead>
+      <tbody>{traces.map((item) => <tr key={item.traceId}>
+        <td><RecordTime value={item.startedAt} /></td>
+        <td><strong>{item.rootOperation || "(根节点未保留)"}</strong>
+          {(item.botId || item.platform) && <span className="gw-entity-sub">{[item.platform ? (PLATFORM_LABELS as Record<string, string>)[item.platform] ?? item.platform : "", item.botId].filter(Boolean).join(" · ")}</span>}
+        </td>
+        <td>{item.workerId ? <span>Worker · {item.workerId}</span> : <span className="gw-entity-sub">—</span>}</td>
+        <td><span className="gw-trace-span-count">{item.spanCount}</span></td>
+        <td>
+          {item.errorCount > 0 ? <span className="gw-status-pill error">{item.errorCount} 个错误</span>
+            : item.hasFallback ? <span className="gw-status-pill warn">有降级</span>
+            : <span className="gw-status-pill on">正常</span>}
+        </td>
+        <td><strong>{formatDuration(item.durationMs)}</strong></td>
+        <td><button type="button" className="gw-monitor-trace" title={`查看完整链路 ${item.traceId}`}
+          aria-label={`查看链路 ${item.traceId}`} onClick={() => onOpen(item.rootId)}>
+          {item.traceId.slice(0, 8)}…
+        </button></td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
 }
 
 export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: WorkerItem[] }) {
+  const [viewMode, setViewMode] = React.useState<"traces" | "spans">("traces");
+  const [hidePings, setHidePings] = React.useState(true);
   const [filters, setFilters] = React.useState(initialFilters);
   const [requestId, setRequestId] = React.useState("");
   const [search, setSearch] = React.useState("");
@@ -230,7 +403,17 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
   const [error, setError] = React.useState<{ url: string; message: string }>();
   const query = new URLSearchParams();
   if (requestId) query.set("requestId", requestId);
-  else for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
+  else {
+    for (const [key, value] of Object.entries(filters)) {
+      if (!value) continue;
+      if (viewMode === "traces" && key === "kind") continue; // trace summary groups whole traces, not single kind filters
+      query.set(key, value);
+    }
+    if (viewMode === "traces") {
+      query.set("view", "traces");
+      if (!hidePings) query.set("includePings", "1");
+    } else if (hidePings) query.set("hidePings", "1");
+  }
   const cursor = cursors.at(-1);
   if (cursor) query.set("cursor", cursor);
   const url = `/admin/requests?${query}`;
@@ -272,7 +455,6 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
   }
 
   function showRequest(id: string) {
-    setSearch(id);
     setRequestId(id);
     setCursors([]);
   }
@@ -282,16 +464,32 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
     setRefresh((current) => current + 1);
   }
 
+  function switchView(next: "traces" | "spans") {
+    setViewMode(next);
+    setCursors([]);
+  }
+
   const traceId = snapshot?.traceId ?? requestId;
   return (
     <M3eCard className="gw-entity-card" variant="outlined">
       <section className="gw-entity-body gw-monitor" aria-label="请求监控">
         {requestId ? <div className="gw-monitor-filters">
-          <M3eButton variant="text" size="small" onClick={() => showRequest("")}>返回请求列表</M3eButton>
-          <strong>请求链路</strong><code>{traceId}</code>
+          <M3eButton variant="text" size="small" onClick={() => showRequest("")}>返回列表</M3eButton>
+          <strong>完整链路</strong><code>{traceId}</code>
           <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(traceId)}>复制 ID</M3eButton>
           <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
+          {snapshot && <span className="gw-entity-sub">共 {snapshot.records.length} 个 span · {snapshot.records.some((r) => r.outcome === "error") ? "存在失败步骤" : "全部正常"}</span>}
         </div> : <>
+          <div className="gw-monitor-viewbar" role="tablist" aria-label="监控视图切换">
+            <M3eButton variant={viewMode === "traces" ? "filled" : "outlined"} size="small"
+              role="tab" aria-selected={viewMode === "traces"} onClick={() => switchView("traces")}>Traces 链路</M3eButton>
+            <M3eButton variant={viewMode === "spans" ? "filled" : "outlined"} size="small"
+              role="tab" aria-selected={viewMode === "spans"} onClick={() => switchView("spans")}>Spans 记录</M3eButton>
+            <label className="gw-monitor-ping-toggle">
+              <input type="checkbox" checked={!hidePings} onChange={(e) => { setHidePings(!e.currentTarget.checked); setCursors([]); }} />
+              显示 Worker 巡检 ping
+            </label>
+          </div>
           <div className="gw-monitor-filters gw-monitor-filter-grid">
             <M3eDropdown label="时间" floatLabel="always" hideSubscript="always" value={filters.hours}
               onChange={(e) => filterBy("hours", fieldValue(e))}>
@@ -320,13 +518,15 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
                 <M3eOption key={worker.id} value={worker.id}>{worker.name || worker.id}</M3eOption>
               ))}
             </M3eDropdown>
-            <M3eDropdown label="方向" floatLabel="always" hideSubscript="always" value={filters.kind || ALL_FILTER_VALUE}
+            {viewMode === "spans" && <M3eDropdown label="方向" floatLabel="always" hideSubscript="always" value={filters.kind || ALL_FILTER_VALUE}
               onChange={(e) => selectFilter("kind", fieldValue(e))}>
               <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
-              {Object.entries(KIND_LABELS).map(([value, label]) => (
-                <M3eOption key={value} value={value}>{label}</M3eOption>
-              ))}
-            </M3eDropdown>
+              <M3eOption value="incoming">{KIND_LABELS.incoming}</M3eOption>
+              <M3eOption value="routing">{KIND_LABELS.routing}</M3eOption>
+              <M3eOption value="worker">{KIND_LABELS.worker}</M3eOption>
+              <M3eOption value="platform">{KIND_LABELS.platform}</M3eOption>
+              <M3eOption value="stage">{KIND_LABELS.stage}（细分子步骤）</M3eOption>
+            </M3eDropdown>}
             <M3eDropdown label="结果" floatLabel="always" hideSubscript="always" value={filters.outcome || ALL_FILTER_VALUE}
               onChange={(e) => selectFilter("outcome", fieldValue(e))}>
               <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
@@ -334,7 +534,7 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
                 <M3eOption key={value} value={value}>{label}</M3eOption>
               ))}
             </M3eDropdown>
-                      <M3eDropdown label="操作" floatLabel="always" hideSubscript="always" value={filters.operation || ALL_FILTER_VALUE}
+            <M3eDropdown label="操作" floatLabel="always" hideSubscript="always" value={filters.operation || ALL_FILTER_VALUE}
               onChange={(e) => selectFilter("operation", fieldValue(e))}>
               <M3eOption value={ALL_FILTER_VALUE}>全部</M3eOption>
               {(snapshot?.operations ?? (filters.operation ? [filters.operation] : [])).map((op) => (
@@ -346,26 +546,34 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
             <form className="gw-monitor-search" onSubmit={(event) => { event.preventDefault(); showRequest(search.trim()); }}>
               <M3eTextField
                 type="search"
-                label="完整请求 ID"
+                label="Trace ID 或 Span ID"
                 hideSubscript="always"
                 hideCounter
-                maxLength={36}
+                maxLength={64}
                 required
                 value={search}
                 onInput={(event) => setSearch(fieldValue(event))}
               />
-              <M3eButton type="submit" variant="filled" size="small">查找</M3eButton>
+              <M3eButton type="submit" variant="filled" size="small">查找链路</M3eButton>
             </form>
             <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
           </div>
         </>}
-        {snapshot && !requestId && <>
+        {snapshot && !requestId && viewMode === "traces" && <>
           <dl className="gw-monitor-metrics">
-            <div><dt>操作记录</dt><dd>{snapshot.count.toLocaleString("zh-CN")}</dd></div>
+            <div><dt>链路数</dt><dd>{snapshot.count.toLocaleString("zh-CN")}</dd></div>
+            <div><dt>失败链路</dt><dd>{snapshot.errors}</dd></div>
+            <div title="窗口内链路墙钟总耗时的 P50（含各子 span 从最早开始到最后结束）"><dt>链路 P50</dt><dd>{snapshot.p50Ms == null ? "—" : formatDuration(snapshot.p50Ms)}</dd></div>
+            <div title="窗口内链路墙钟总耗时的 P95"><dt>链路 P95</dt><dd>{snapshot.p95Ms == null ? "—" : formatDuration(snapshot.p95Ms)}</dd></div>
+          </dl>
+        </>}
+        {snapshot && !requestId && viewMode === "spans" && <>
+          <dl className="gw-monitor-metrics">
+            <div><dt>Span 记录</dt><dd>{snapshot.count.toLocaleString("zh-CN")}</dd></div>
             <div><dt>进行中</dt><dd>{snapshot.inProgress}</dd></div>
             <div><dt>失败</dt><dd>{snapshot.errors}</dd></div>
             <div title="当前筛选条件下的全部已完成记录"><dt>整体 P50</dt><dd>{snapshot.p50Ms == null ? "—" : formatDuration(snapshot.p50Ms)}</dd></div>
-            <div title="当前筛选条件下的全部已完成记录；可能混合不同方向"><dt>整体 P95</dt><dd>{snapshot.p95Ms == null ? "—" : formatDuration(snapshot.p95Ms)}</dd></div>
+            <div title="当前筛选条件下的全部已完成记录"><dt>整体 P95</dt><dd>{snapshot.p95Ms == null ? "—" : formatDuration(snapshot.p95Ms)}</dd></div>
           </dl>
           <div className="gw-monitor-kind-stats" role="group" aria-label="按方向统计耗时">
             {KIND_ORDER.map((kind) => {
@@ -389,36 +597,39 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
         {!snapshot && !message && <p role="status">正在加载请求记录…</p>}
         {!!snapshot?.writePending && <p role="status">有 {snapshot.writePending} 条记录等待写入。</p>}
         {!!snapshot?.droppedUpdates && <p role="status">写入缓冲区已丢弃 {snapshot.droppedUpdates} 次更新。</p>}
-        {snapshot?.records.length ? requestId ? <RequestTimeline snapshot={snapshot} />
-          : <div className="gw-monitor-scroll" tabIndex={0} aria-label="请求记录列表">
-            <table className="gw-monitor-table">
-              <thead><tr><th>开始时间</th><th>方向与操作</th><th>Bot / Worker</th><th>结果</th>
-                <th title="入口记录到响应就绪，各调用记录到操作结束；下方显示最耗时的阶段">耗时</th><th>请求 ID</th></tr></thead>
-              <tbody>{snapshot.records.map((record) => <tr key={record.id}>
-                <td><RecordTime value={record.startedAt} /></td>
-                <td><strong>{KIND_LABELS[record.kind] ?? record.kind}</strong><code>{record.operation}</code>
-                  {(record.mediaBytes || record.mediaPath) && <span className="gw-entity-sub">
-                    {[record.mediaBytes ? formatBytes(record.mediaBytes) : "", record.mediaPath ?? ""].filter(Boolean).join(" · ")}
-                  </span>}
-                </td>
-                <td><RecordTarget record={record} /></td>
-                <td><RecordStatus record={record} />
-                  {record.retries ? <span className="gw-entity-sub">重试 {record.retries} 次</span> : null}
-                </td>
-                <td>{record.durationMs === null ? "—" : formatDuration(record.durationMs)}
-                  {topStage(record) && <span className="gw-entity-sub">{topStage(record)}</span>}
-                </td>
-                <td><button type="button" className="gw-monitor-trace" title={record.requestId}
-                  aria-label={`查看请求 ${record.requestId}`} onClick={() => showRequest(record.traceId)}>
-                  {record.requestId.slice(0, 8)}
-                </button></td>
-              </tr>)}</tbody>
-            </table>
-          </div> : snapshot && <p className="gw-empty-state">当前没有符合条件的记录</p>}
+        {requestId && snapshot && (snapshot.records.length ? <SpanTreeWaterfall snapshot={snapshot} /> : <p className="gw-empty-state">该链路记录不存在或已被清理</p>)}
+        {!requestId && snapshot && (viewMode === "traces"
+          ? (snapshot.traces?.length ? <TraceListTable snapshot={snapshot} onOpen={showRequest} /> : <p className="gw-empty-state">当前时间范围内没有业务链路（可勾选上方「显示 Worker 巡检 ping」或调整筛选）</p>)
+          : (snapshot.records.length
+            ? <div className="gw-monitor-scroll" tabIndex={0} aria-label="Span 记录列表">
+              <table className="gw-monitor-table">
+                <thead><tr><th>开始时间</th><th>方向与操作</th><th>Bot / Worker</th><th>结果</th>
+                  <th title="入口记录到响应就绪，各调用记录到操作结束；下方显示最耗时的阶段">耗时</th><th>查看链路</th></tr></thead>
+                <tbody>{snapshot.records.map((record) => <tr key={record.id}>
+                  <td><RecordTime value={record.startedAt} /></td>
+                  <td><strong>{KIND_LABELS[record.kind] ?? record.kind}</strong><code>{record.operation}</code>
+                    {(record.mediaBytes || record.mediaPath) && <span className="gw-entity-sub">
+                      {[record.mediaBytes ? formatBytes(record.mediaBytes) : "", record.mediaPath ?? ""].filter(Boolean).join(" · ")}
+                    </span>}
+                  </td>
+                  <td><RecordTarget record={record} /></td>
+                  <td><RecordStatus record={record} />
+                    {record.retries ? <span className="gw-entity-sub">重试 {record.retries} 次</span> : null}
+                  </td>
+                  <td>{record.durationMs === null ? "—" : formatDuration(record.durationMs)}
+                    {topStage(record) && <span className="gw-entity-sub">{topStage(record)}</span>}
+                  </td>
+                  <td><button type="button" className="gw-monitor-trace" title={`查看完整链路 ${record.traceId}`}
+                    aria-label={`查看链路 ${record.traceId}`} onClick={() => showRequest(record.traceId)}>
+                    {record.traceId.slice(0, 8)}…
+                  </button></td>
+                </tr>)}</tbody>
+              </table>
+            </div> : <p className="gw-empty-state">当前没有符合条件的记录</p>))}
         {snapshot && <div className="gw-monitor-filters gw-monitor-footer">
           <small className="gw-entity-sub">
-            共 {snapshot.count.toLocaleString("zh-CN")} 条，当前显示 {snapshot.records.length} 条。
-            {!requestId && `历史最多保留 ${snapshot.retentionMs / 86_400_000} 天、${snapshot.capacity.toLocaleString("zh-CN")} 条。`}
+            {requestId ? `显示 ${snapshot.records.length} 个 span` : viewMode === "traces" ? `窗口内共 ${snapshot.count.toLocaleString("zh-CN")} 条链路，本页 ${snapshot.traces?.length ?? 0} 条` : `共 ${snapshot.count.toLocaleString("zh-CN")} 条，当前显示 ${snapshot.records.length} 条`}
+            {!requestId && ` · 历史最多保留 ${snapshot.retentionMs / 86_400_000} 天、${snapshot.capacity.toLocaleString("zh-CN")} 条`}
           </small>
           {cursor && <M3eButton variant="text" size="small"
             onClick={() => setCursors((current) => current.slice(0, -1))}>上一页</M3eButton>}
