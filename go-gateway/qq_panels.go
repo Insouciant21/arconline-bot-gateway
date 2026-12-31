@@ -161,8 +161,9 @@ func (g *gateway) syncQQPanels(w http.ResponseWriter, r *http.Request, bot botRe
 
 	result := map[string]any{"ok": true, "panels": []map[string]any{}}
 	panels := result["panels"].([]map[string]any)
-	var details []string
 	totalItems := 0
+	totalSkipped := 0
+	hasMultipleManagedPanels := false
 
 	for _, scene := range []string{"c2c", "group"} {
 		preview := table.preview("qq", []string{scene})
@@ -225,23 +226,23 @@ func (g *gateway) syncQQPanels(w http.ResponseWriter, r *http.Request, bot botRe
 			}
 		}
 
-		if len(existing) > 1 {
-			details = append(details, scene+" 场景存在多个网关同步面板，已更新其中一个。")
-		}
 		scopeInfo["action"] = action
 		panels = append(panels, scopeInfo)
 		totalItems += len(items)
+		totalSkipped += skipped
+		hasMultipleManagedPanels = hasMultipleManagedPanels || len(existing) > 1
 	}
 
 	result["commandsSynced"] = totalItems
 	result["panels"] = panels
-	details = append([]string{"QQ 指令面板已同步（点击指令会填入输入框，发送后由网关处理；QQ 客户端可能有缓存延迟）。"}, details...)
-	for _, info := range panels {
-		if n, _ := info["skippedLongNames"].(int); n > 0 {
-			details = append(details, info["scope"].(string)+" 有 "+strconv.Itoa(n)+" 条命令因面板名称长度限制（14 字符）未放入。")
-		}
+	details := []string{"QQ 面板已同步"}
+	if totalSkipped > 0 {
+		details = append(details, "跳过 "+strconv.Itoa(totalSkipped)+" 项超长指令")
 	}
-	result["detail"] = strings.Join(details, " ")
+	if hasMultipleManagedPanels {
+		details = append(details, "有重复托管面板")
+	}
+	result["detail"] = strings.Join(details, "，")
 	writeJSON(w, http.StatusOK, result)
 }
 

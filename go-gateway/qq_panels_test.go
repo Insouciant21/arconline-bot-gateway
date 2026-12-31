@@ -153,6 +153,9 @@ func TestQQPanelSyncCreatesAndIsIdempotentAndPreservesUserPanels(t *testing.T) {
 	if resp["ok"] != true {
 		t.Fatalf("expected ok=true, got %v", resp["ok"])
 	}
+	if got := resp["detail"]; got != "QQ 面板已同步，跳过 2 项超长指令" {
+		t.Errorf("unexpected sync detail: %q", got)
+	}
 	// Only group managed panel was pre-seeded as specific, so c2c creates 1 and group creates 1 -> 2 created.
 	if len(st.created) != 2 {
 		t.Fatalf("expected 2 created panels, got %d", len(st.created))
