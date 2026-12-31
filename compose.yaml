@@ -6,7 +6,7 @@ services:
     container_name: bot-gateway
     build:
       context: .
-      target: ${GATEWAY_RUNTIME:-go}
+      target: go
       network: host
     env_file:
       - .env
