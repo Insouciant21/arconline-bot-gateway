@@ -20,8 +20,9 @@ const (
 )
 
 var (
-	historyCursor            = regexp.MustCompile(`^([0-9]{1,15}):([0-9]{1,15})$`)
-	historyTraceParamPattern = regexp.MustCompile(`^([0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$`)
+	historyCursor             = regexp.MustCompile(`^([0-9]{1,15}):([0-9]{1,15})$`)
+	historyTraceParamPattern  = regexp.MustCompile(`^([0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$`)
+	historyTraceCursorPattern = regexp.MustCompile(`^([0-9]{1,15})\.([A-Za-z0-9-]{1,64})$`)
 )
 
 func initRequestHistory(db *sql.DB) error {
@@ -402,6 +403,11 @@ func readTracesView(ctx context.Context, tx *sql.Tx, filter url.Values, since in
 		having = " AND EXISTS (SELECT 1 FROM request_history x WHERE x.trace_id = f.trace_id AND x.outcome = ? LIMIT 1)"
 		outerArgs = append(outerArgs, outcome)
 	}
+	if match := historyTraceCursorPattern.FindStringSubmatch(filter.Get("cursor")); len(match) > 0 {
+		cursorEnd, _ := strconv.ParseInt(match[1], 10, 64)
+		having += " AND (a.max_at < ? OR (a.max_at = ? AND f.trace_id < ?))"
+		outerArgs = append(outerArgs, cursorEnd, cursorEnd, match[2])
+	}
 	query := `WITH filtered AS (
 		SELECT trace_id, id, started_at, duration_ms, outcome, kind, platform, bot_id, worker_id, data,
 			row_number() OVER (PARTITION BY trace_id ORDER BY CASE WHEN kind = 'incoming' THEN 0 WHEN kind = 'stage' THEN 2 ELSE 1 END, started_at, seq) AS rn
@@ -432,7 +438,7 @@ func readTracesView(ctx context.Context, tx *sql.Tx, filter url.Values, since in
 		item.BotID, item.WorkerID, item.Platform = bot.String, worker.String, plat.String
 		item.HasFallback = fallback != 0
 		if len(traces) == historyPageSize {
-			c := strconv.FormatInt(item.EndAt, 10) + ":" + item.TraceID
+			c := strconv.FormatInt(item.EndAt, 10) + "." + item.TraceID
 			page.NextCursor = &c
 			break
 		}

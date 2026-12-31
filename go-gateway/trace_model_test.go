@@ -401,3 +401,47 @@ func TestTracesViewSamplingAndAttributeLimits(t *testing.T) {
 		t.Fatalf("valid traceparent rejected: %+v %v", tp, ok)
 	}
 }
+
+func TestTracesViewCursorPagination(t *testing.T) {
+	repo, err := openRepository(":memory:", "test-master-key-trace-cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.db.Close()
+	base := time.Now().Add(-time.Minute).UnixMilli()
+	batch := make([]requestRecord, 105)
+	for i := range batch {
+		id := fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)
+		traceID := fmt.Sprintf("11111111-1111-1111-1111-%012d", i+1)
+		d := float64(10 + i%5)
+		batch[i] = requestRecord{ID: id, RequestID: id, TraceID: traceID, Kind: "incoming",
+			Operation: "POST /webhooks/qq/x", Outcome: "ok", DurationMS: &d, StartedAt: base + int64(i)*10}
+	}
+	if err := writeRequestHistory(t.Context(), repo.db, batch); err != nil {
+		t.Fatal(err)
+	}
+	p1, err := readRequestHistory(t.Context(), repo.db, url.Values{"view": {"traces"}, "hours": {"1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p1.Traces) != 100 || p1.NextCursor == nil {
+		t.Fatalf("page1 len=%d nextCursor=%v", len(p1.Traces), p1.NextCursor)
+	}
+	p2, err := readRequestHistory(t.Context(), repo.db, url.Values{"view": {"traces"}, "hours": {"1"}, "cursor": {*p1.NextCursor}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p2.Traces) != 5 || p2.NextCursor != nil {
+		t.Fatalf("page2 len=%d nextCursor=%v", len(p2.Traces), p2.NextCursor)
+	}
+	seen := map[string]bool{}
+	for _, tr := range p1.Traces {
+		seen[tr.TraceID] = true
+	}
+	for _, tr := range p2.Traces {
+		if seen[tr.TraceID] {
+			t.Fatalf("trace %s duplicated across pages", tr.TraceID)
+		}
+		seen[tr.TraceID] = true
+	}
+}
