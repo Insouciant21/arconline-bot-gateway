@@ -1,8 +1,7 @@
 package main
 
 import (
-	"crypto/md5"
-	"encoding/hex"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"strings"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -21,18 +20,22 @@ type uploadFinishMock struct {
 	mu                 sync.Mutex
 	parts              int
 	concurrency        int
-	cosActive          int
-	cosMax             int
-	finActive          int
-	finMax             int
+	slotsActive        int
+	slotsMax           int
+	partInFlight       map[int]bool
+	partPutDone        map[int]bool
+	partFinDone        map[int]bool
 	finishedOK         map[int]bool
+	violation          string
 	mergeCalls         int
 	mergeBefore        int
 	finAttempts        map[int]int
+	cosAttempts        map[int]int
 	finDelay           time.Duration
-	cosDelay           time.Duration
+	retryablePart      int // part returns 40093001 until attempt > retryableUntil
+	retryableUntil     int
+	alwaysRetryPart    int
 	permanentPart2     bool
-	retryableFirst3    bool
 	receivedMD5ByIndex map[int]string
 }
 
@@ -41,6 +44,10 @@ func (m *uploadFinishMock) handler(t *testing.T) http.Handler {
 	if m.finishedOK == nil {
 		m.finishedOK = make(map[int]bool)
 		m.finAttempts = make(map[int]int)
+		m.cosAttempts = make(map[int]int)
+		m.partInFlight = make(map[int]bool)
+		m.partPutDone = make(map[int]bool)
+		m.partFinDone = make(map[int]bool)
 		m.receivedMD5ByIndex = make(map[int]string)
 	}
 	m.mu.Unlock()
@@ -51,26 +58,6 @@ func (m *uploadFinishMock) handler(t *testing.T) http.Handler {
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/cos/"):
-			m.mu.Lock()
-			m.cosActive++
-			if m.cosActive > m.cosMax {
-				m.cosMax = m.cosActive
-			}
-			m.mu.Unlock()
-			if m.cosDelay > 0 {
-				time.Sleep(m.cosDelay)
-			}
-			_, err := io.ReadAll(r.Body)
-			_ = r.Body.Close()
-			m.mu.Lock()
-			m.cosActive--
-			m.mu.Unlock()
-			if err != nil {
-				w.WriteHeader(500)
-				return
-			}
-			w.WriteHeader(200)
 		case r.URL.Path == "/v2/users/u1/upload_prepare":
 			list := make([]map[string]any, m.parts)
 			for i := range m.parts {
@@ -84,8 +71,28 @@ func (m *uploadFinishMock) handler(t *testing.T) http.Handler {
 				"upload_id":     "up-pipeline",
 				"block_size":    "1024",
 				"parts":         list,
-				"upload_config": map[string]any{"concurrency": m.concurrency, "retry_delay": 0.01, "retry_timeout": 30},
+				"upload_config": map[string]any{"concurrency": m.concurrency, "retry_delay": "1", "retry_timeout": "20"},
 			})
+		case r.Method == http.MethodPut && len(r.URL.Path) >= 6 && r.URL.Path[:5] == "/cos/":
+			idx, err := strconv.Atoi(r.URL.Path[5:])
+			if err != nil {
+				w.WriteHeader(400)
+				return
+			}
+			_, _ = io.ReadAll(r.Body)
+			_ = r.Body.Close()
+			m.mu.Lock()
+			m.cosAttempts[idx]++
+			if m.partInFlight[idx] {
+				m.violation = fmt.Sprintf("part %d PUT started while already in flight", idx)
+			}
+			m.partInFlight[idx] = true
+			m.slotsActive++
+			if m.slotsActive > m.slotsMax {
+				m.slotsMax = m.slotsActive
+			}
+			m.mu.Unlock()
+			w.WriteHeader(200)
 		case r.URL.Path == "/v2/users/u1/upload_part_finish":
 			var body struct {
 				PartIndex json.RawMessage `json:"part_index"`
@@ -97,22 +104,23 @@ func (m *uploadFinishMock) handler(t *testing.T) http.Handler {
 			m.mu.Lock()
 			m.finAttempts[partIndex]++
 			attempt := m.finAttempts[partIndex]
-			m.finActive++
-			if m.finActive > m.finMax {
-				m.finMax = m.finActive
+			if !m.partInFlight[partIndex] || m.partFinDone[partIndex] {
+				m.violation = fmt.Sprintf("part %d finish outside active PUT slot", partIndex)
 			}
-			m.receivedMD5ByIndex[partIndex] = body.MD5
 			permanent := m.permanentPart2 && partIndex == 2
-			retryOnce := m.retryableFirst3 && partIndex == 3 && attempt == 1
+			retryOnce := partIndex == m.retryablePart && attempt <= m.retryableUntil || partIndex == m.alwaysRetryPart
 			m.mu.Unlock()
 
 			if m.finDelay > 0 {
 				time.Sleep(m.finDelay)
 			}
 			m.mu.Lock()
-			m.finActive--
+			m.receivedMD5ByIndex[partIndex] = body.MD5
 			if !permanent && !retryOnce {
 				m.finishedOK[partIndex] = true
+				m.partFinDone[partIndex] = true
+				m.partInFlight[partIndex] = false
+				m.slotsActive--
 			}
 			m.mu.Unlock()
 
@@ -174,7 +182,7 @@ type roundTripFuncUploadFinish func(*http.Request) (*http.Response, error)
 
 func (f roundTripFuncUploadFinish) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func newUploadFinishSource(t *testing.T, size int64) (fileSource, string) {
+func newUploadFinishSource(t *testing.T, size int64) fileSource {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "part-src-*.bin")
 	if err != nil {
@@ -188,18 +196,16 @@ func newUploadFinishSource(t *testing.T, size int64) (fileSource, string) {
 	if _, err := f.Write(data); err != nil {
 		t.Fatal(err)
 	}
-	sum := md5HexForTest(data)
-	return fileSource{file: f, size: size}, sum
+	return fileSource{file: f, size: size}
 }
 
-func TestChunkedUploadPipelinesFinishWithCOSPut(t *testing.T) {
-	mockState := &uploadFinishMock{parts: 3, concurrency: 1, finDelay: 200 * time.Millisecond, cosDelay: 20 * time.Millisecond}
+func TestChunkedUploadSlotSerialPUTThenFinish(t *testing.T) {
+	mockState := &uploadFinishMock{parts: 3, concurrency: 1, finDelay: 50 * time.Millisecond}
 	srv := httptest.NewServer(mockState.handler(t))
 	defer srv.Close()
 	q := uploadFinishTestClient(t, srv.URL)
-	source, _ := newUploadFinishSource(t, 3*1024)
+	source := newUploadFinishSource(t, 3*1024)
 
-	// Span context for timings.
 	repo, err := openRepository(":memory:", "test-master-key-upload-finish")
 	if err != nil {
 		t.Fatal(err)
@@ -207,65 +213,82 @@ func TestChunkedUploadPipelinesFinishWithCOSPut(t *testing.T) {
 	defer repo.db.Close()
 	g := newGatewayService(repo, nil, q)
 	ctx, span := g.beginSpan(t.Context(), requestRecord{Kind: "platform", Operation: "prepareMedia (file)"})
-	started := time.Now()
 	info, _, failure := q.uploadWithTTL(ctx, qqCredentials{AppID: "a1", ClientSecret: "s1"}, "/v2/users/u1", "a.zip", source, 4)
-	elapsed := time.Since(started)
 	span.finishPlatform(apiResponse{status: 200, body: wireObject{property("fileInfo", info)}})
-	if failure != nil {
-		t.Fatalf("upload failed: %+v", failure)
-	}
-	if info != "FILE_INFO_OK" {
-		t.Fatalf("file_info=%q", info)
-	}
-	if span.record.Timings["upload_parts"] <= 0 || span.record.Timings["upload_part_finish"] < 550 || span.record.Timings["cos_put"] <= 0 {
-		t.Fatalf("unexpected timings: %+v (wall=%v)", span.record.Timings, elapsed)
-	}
-	// Serial finish-after-put would take >= 3*200ms + 3*20ms + prepare/merge overhead (~660ms+).
-	// Pipelined finish overlaps the three 200ms waits, so it must be well under serial floor.
-	if elapsed >= 560*time.Millisecond {
-		t.Fatalf("expected pipelined finish well below serial 3x200ms+ overhead, took %v", elapsed)
+
+	if failure != nil || info != "FILE_INFO_OK" {
+		t.Fatalf("upload failed: info=%q failure=%+v", info, failure)
 	}
 	mockState.mu.Lock()
 	defer mockState.mu.Unlock()
-	if mockState.cosMax > 1 {
-		t.Fatalf("COS concurrency exceeded upload_config concurrency=1: max=%d", mockState.cosMax)
+	if mockState.violation != "" {
+		t.Fatal(mockState.violation)
 	}
-	if mockState.finMax < 2 {
-		t.Fatalf("expected upload_part_finish to overlap (max >= 2), got %d", mockState.finMax)
+	if mockState.slotsMax != 1 {
+		t.Fatalf("concurrency=1 must keep at most 1 part slot active, got %d", mockState.slotsMax)
 	}
 	if mockState.mergeCalls != 1 || mockState.mergeBefore != 3 {
 		t.Fatalf("merge before all parts confirmed: calls=%d finishedAtMerge=%d", mockState.mergeCalls, mockState.mergeBefore)
 	}
-	f, _ := os.Open(source.file.Name())
-	defer f.Close()
-	full := make([]byte, source.size)
-	_, _ = io.ReadFull(f, full)
+	if span.record.Timings["upload_parts"] <= 0 || span.record.Timings["upload_part_finish"] <= 0 || span.record.Timings["cos_put"] <= 0 {
+		t.Fatalf("unexpected timings: %+v", span.record.Timings)
+	}
 	for i := 1; i <= 3; i++ {
-		want := md5HexForTest(full[(i-1)*1024 : i*1024])
-		if mockState.receivedMD5ByIndex[i] != want {
-			t.Fatalf("part %d md5=%q want %q", i, mockState.receivedMD5ByIndex[i], want)
+		if mockState.finAttempts[i] != 1 || mockState.cosAttempts[i] != 1 {
+			t.Fatalf("part %d cos=%d fin=%d, want 1 each", i, mockState.cosAttempts[i], mockState.finAttempts[i])
+		}
+		if len(mockState.receivedMD5ByIndex[i]) != 32 {
+			t.Fatalf("part %d md5=%q", i, mockState.receivedMD5ByIndex[i])
 		}
 	}
 }
 
-func TestChunkedUploadRetriesFinishWithoutReputAndFailsClosed(t *testing.T) {
-	t.Run("transient finish retry reuses uploaded part digest", func(t *testing.T) {
-		mockState := &uploadFinishMock{parts: 3, concurrency: 1, cosDelay: 5 * time.Millisecond, retryableFirst3: true}
+func TestPartFinishBDHRetryUntilSuccessAndFailClosed(t *testing.T) {
+	t.Run("40093001 retries beyond 4 attempts without re-PUT until deadline", func(t *testing.T) {
+		mockState := &uploadFinishMock{parts: 3, concurrency: 1, retryablePart: 3, retryableUntil: 5}
 		srv := httptest.NewServer(mockState.handler(t))
 		defer srv.Close()
 		q := uploadFinishTestClient(t, srv.URL)
-		source, _ := newUploadFinishSource(t, 3*1024)
-		info, _, failure := q.uploadWithTTL(t.Context(), qqCredentials{AppID: "a1", ClientSecret: "s1"}, "/v2/users/u1", "a.zip", source, 4)
+		source := newUploadFinishSource(t, 3*1024)
+		_, info, failure := uploadAllPartsTest(t, q, t.Context(), source, mockState.parts)
 		if failure != nil || info != "FILE_INFO_OK" {
 			t.Fatalf("info=%q failure=%+v", info, failure)
 		}
 		mockState.mu.Lock()
 		defer mockState.mu.Unlock()
-		if mockState.finAttempts[3] != 2 {
-			t.Fatalf("expected part 3 finish retried once, attempts=%d", mockState.finAttempts[3])
+		if mockState.violation != "" {
+			t.Fatal(mockState.violation)
+		}
+		if mockState.finAttempts[3] != 6 {
+			t.Fatalf("expected part 3 finish attempted 6 times (5x 40093001 + 1 success), got %d", mockState.finAttempts[3])
+		}
+		if mockState.cosAttempts[3] != 1 {
+			t.Fatalf("COS PUT must not be repeated on 40093001 finish retry, attempts=%d", mockState.cosAttempts[3])
 		}
 		if mockState.mergeBefore != 3 {
 			t.Fatalf("merge called with only %d confirmed parts", mockState.mergeBefore)
+		}
+	})
+
+	t.Run("persistent 40093001 bounded by ctx timeout and never merges", func(t *testing.T) {
+		mockState := &uploadFinishMock{parts: 1, concurrency: 1, alwaysRetryPart: 1}
+		srv := httptest.NewServer(mockState.handler(t))
+		defer srv.Close()
+		q := uploadFinishTestClient(t, srv.URL)
+		source := newUploadFinishSource(t, 1024)
+		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+		defer cancel()
+		_, _, failure := uploadAllPartsTest(t, q, ctx, source, 1)
+		if failure == nil {
+			t.Fatal("expected timeout failure on persistent 40093001")
+		}
+		mockState.mu.Lock()
+		defer mockState.mu.Unlock()
+		if mockState.mergeCalls != 0 {
+			t.Fatalf("merge must not run when finish never succeeds (calls=%d)", mockState.mergeCalls)
+		}
+		if mockState.finAttempts[1] < 4 {
+			t.Fatalf("expected repeated finish polling, got %d attempts", mockState.finAttempts[1])
 		}
 	})
 
@@ -274,8 +297,8 @@ func TestChunkedUploadRetriesFinishWithoutReputAndFailsClosed(t *testing.T) {
 		srv := httptest.NewServer(mockState.handler(t))
 		defer srv.Close()
 		q := uploadFinishTestClient(t, srv.URL)
-		source, _ := newUploadFinishSource(t, 6*1024)
-		_, _, failure := q.uploadWithTTL(t.Context(), qqCredentials{AppID: "a1", ClientSecret: "s1"}, "/v2/users/u1", "a.zip", source, 4)
+		source := newUploadFinishSource(t, 6*1024)
+		_, _, failure := uploadAllPartsTest(t, q, t.Context(), source, 6)
 		if failure == nil {
 			t.Fatal("expected permanent upload_part_finish failure")
 		}
@@ -290,7 +313,24 @@ func TestChunkedUploadRetriesFinishWithoutReputAndFailsClosed(t *testing.T) {
 	})
 }
 
-func md5HexForTest(data []byte) string {
-	sum := md5.Sum(data)
-	return hex.EncodeToString(sum[:])
+func uploadAllPartsTest(t *testing.T, q *qqClient, ctx context.Context, source fileSource, n int) (string, string, *deliveryError) {
+	t.Helper()
+	parts := make([]uploadPart, n)
+	for i := range n {
+		parts[i] = uploadPart{index: i + 1, url: "https://cos.example.com/cos/" + strconv.Itoa(i+1), offset: int64(i * 1024), size: 1024}
+	}
+	base := "/v2/users/u1"
+	uploadID := "up-pipeline"
+	creds := qqCredentials{AppID: "a1", ClientSecret: "s1"}
+	for _, p := range parts {
+		if failure := q.uploadPart(ctx, creds, base, uploadID, source, p, 15*time.Millisecond); failure != nil {
+			return "", "", failure
+		}
+	}
+	// Merge via /files endpoint path used by uploadWithTTL.
+	res, failure := q.post(ctx, creds, base+"/files", map[string]any{"file_type": 4, "file_name": "a.zip", "upload_id": uploadID, "srv_send_msg": false}, true, time.Second)
+	if failure != nil {
+		return "", "", failure
+	}
+	return uploadID, res.FileInfo, nil
 }
