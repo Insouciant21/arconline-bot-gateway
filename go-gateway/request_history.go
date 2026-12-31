@@ -438,7 +438,8 @@ func readTracesView(ctx context.Context, tx *sql.Tx, filter url.Values, since in
 		item.BotID, item.WorkerID, item.Platform = bot.String, worker.String, plat.String
 		item.HasFallback = fallback != 0
 		if len(traces) == historyPageSize {
-			c := strconv.FormatInt(item.EndAt, 10) + "." + item.TraceID
+			last := traces[len(traces)-1]
+			c := strconv.FormatInt(last.EndAt, 10) + "." + last.TraceID
 			page.NextCursor = &c
 			break
 		}
