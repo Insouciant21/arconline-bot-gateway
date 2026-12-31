@@ -344,8 +344,10 @@ export function AdminApp() {
       }>(`/admin/bots/${encodeURIComponent(bot.id)}/sync`, { method: "POST" });
       notify(
         res.detail ||
-          `已同步「${bot.id}」：Webhook ${res.webhookSynced ? "已注册" : "已跳过"}，指令菜单 ${res.commandsSynced ?? 0} 条`,
-        4200,
+          (bot.platform === "qq"
+            ? `已同步「${bot.id}」指令面板（共 ${res.commandsSynced ?? 0} 项）`
+            : `已同步「${bot.id}」：Webhook ${res.webhookSynced ? "已注册" : "已跳过"}，指令菜单 ${res.commandsSynced ?? 0} 条`),
+        5200,
       );
     } catch (error) {
       notify(error instanceof Error ? error.message : "同步失败", 4500);

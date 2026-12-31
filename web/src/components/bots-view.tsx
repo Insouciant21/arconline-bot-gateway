@@ -292,7 +292,7 @@ export const BotsView = React.memo(function BotsView({
                       </M3eMenuItem>
                     </M3eMenu>
 
-                    {bot.platform === "telegram" ? (
+                    {bot.platform === "telegram" || bot.platform === "qq" ? (
                       <M3eButton
                         variant="outlined"
                         size="small"
@@ -301,7 +301,7 @@ export const BotsView = React.memo(function BotsView({
                         onClick={() => onSyncBot(bot)}
                       >
                         <M3eIcon slot="icon" variant="rounded" name="sync" />
-                        同步 TG
+                        {bot.platform === "telegram" ? "同步 TG" : "同步 QQ"}
                       </M3eButton>
                     ) : null}
                   </div>

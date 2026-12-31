@@ -24,7 +24,7 @@ func (g *gateway) registerPlatforms() {
 	g.platforms = map[string]platformAdapter{
 		"qq": {
 			webhook: g.readQQWebhook, send: g.sendQQ, action: g.qqAction, credentials: g.qqBotCredentials,
-			openFile: g.openQQInbound, fileLimit: maxExternalMedia, fileTimeout: time.Minute, signedFileURLs: true,
+			openFile: g.openQQInbound, fileLimit: maxExternalMedia, fileTimeout: time.Minute, signedFileURLs: true, sync: g.syncQQPanels,
 		},
 		"telegram": {
 			webhook: g.readTelegramWebhook, send: g.sendTelegram, action: g.telegramAction, credentials: g.telegramBotCredentials,

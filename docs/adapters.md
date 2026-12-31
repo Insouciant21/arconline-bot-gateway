@@ -19,7 +19,7 @@ Bot Gateway 将不同聊天平台的 Webhook 协议、鉴权和发信 API 统一
 | 卡片、输入与流式回复 | 单聊和群聊图文卡片，单聊输入状态和流式被动回复 | 私聊和群聊输入状态 |
 | 媒体组和附件 | QQ Markdown 素材上传、分页和删除。也可经配置的图床上传公网图片 | 照片和视频混排、同类文档或音频组，支持 HTTPS、`mediaId` 和 `fileId`。附件可由网关代为下载 |
 | 消息与会话管理 | 撤回、群成员查询、禁言、入群审批和创建频道私信会话 | 撤回、编辑、置顶、取消置顶、转发和复制 |
-| 远程配置同步 | 需在 QQ 开放平台后台手动填写回调 URL 与 IP 白名单 | 管理台「同步 TG」一键调用 `setWebhook` + `setMyCommands` |
+| 远程配置同步 | 需在 QQ 开放平台后台手动填写回调 URL 与 IP 白名单。管理台「同步 QQ」一键通过 `GET/POST/PUT /v2/panels` 同步 `c2c`/`group` 全局指令面板（仅覆盖备注为 `bot-gateway` 的托管面板，不动用户自建或指定对象面板；含 `/help` 与不超过 14 字符的胜出命令别名/前缀，点击填入输入框后由网关处理） | 管理台「同步 TG」一键调用 `setWebhook` + `setMyCommands` |
 | 凭据结构 | `{ appId, clientSecret, extendedReplyGroups?, useWebSocket?, webSocketIntents? }` | `{ botToken, webhookSecret, botUsername? }` |
 
 QQ 官方机器人公开接口可接收聊天记录，原生合并转发发送接口尚未公开。群管理、频道和私信按 Bot 的平台授权生效。Worker 调用格式见 [Protocol v1](protocol-v1.md)。
