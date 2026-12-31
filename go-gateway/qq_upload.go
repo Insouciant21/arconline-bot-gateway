@@ -141,40 +141,84 @@ func (q *qqClient) uploadWithTTL(ctx context.Context, creds qqCredentials, base,
 
 	partCtx, stopParts := context.WithCancel(ctx)
 	defer stopParts()
-	var (
-		wg        sync.WaitGroup
-		failOnce  sync.Once
-		nextIndex atomic.Int64
-		partError *deliveryError
-	)
 	concurrency := min(int64(len(parts)), 4, positiveQQInt(conf.Concurrency, 1))
+	// upload_part_finish is only a completion report per part (10 QPS limit, no ordering requirement).
+	// Run it in its own bounded pool so slow QQ-side confirmation latency overlaps later COS PUTs,
+	// while actual COS transfers still respect the server-provided concurrency.
+	finishWorkers := int(min(int64(len(parts)), 4))
 	contextSpan(ctx).update(func(r *requestRecord) {
 		r.UploadParts = len(parts)
 		r.UploadConcurrency = int(concurrency)
 	})
+	// Stage timings accumulate per-part elapsed work, so overlapped sums can exceed wall-clock upload_parts.
+	var (
+		putWG     sync.WaitGroup
+		finishWG  sync.WaitGroup
+		failOnce  sync.Once
+		nextIndex atomic.Int64
+		partError *deliveryError
+		finished  atomic.Int64
+	)
+	finishJobs := make(chan finishedQQPart)
+	limiter := newQQRateLimiter(4, 125*time.Millisecond) // burst 4, sustained 8/s below QQ's 10 QPS limit
+	failPart := func(failure *deliveryError) {
+		failOnce.Do(func() {
+			partError = failure
+			stopParts()
+		})
+	}
+	for range finishWorkers {
+		finishWG.Go(func() {
+			for job := range finishJobs {
+				if partCtx.Err() != nil {
+					return
+				}
+				if failure := q.finishUploadPart(partCtx, limiter, creds, base, prepare.UploadID, job, delay); failure != nil {
+					failPart(failure)
+					return
+				}
+				finished.Add(1)
+			}
+		})
+	}
 	stopPartsUpload := timeStage(ctx, "upload_parts")
 	for range concurrency {
-		wg.Go(func() {
+		putWG.Go(func() {
 			for partCtx.Err() == nil {
 				i := nextIndex.Add(1) - 1
 				if i >= int64(len(parts)) {
 					return
 				}
-				err := q.uploadPart(partCtx, creds, base, prepare.UploadID, source, parts[i], delay)
-				if err != nil {
-					failOnce.Do(func() {
-						partError = err
-						stopParts()
-					})
+				part := parts[i]
+				var digest string
+				failure := retryUpload(partCtx, delay, func() *deliveryError {
+					stopCOS := timeStage(partCtx, "cos_put")
+					var failure *deliveryError
+					digest, failure = q.putCOS(partCtx, source, part)
+					stopCOS()
+					return failure
+				})
+				if failure != nil {
+					failPart(failure)
+					return
+				}
+				select {
+				case finishJobs <- finishedQQPart{index: part.index, size: part.size, md5: digest}:
+				case <-partCtx.Done():
 					return
 				}
 			}
 		})
 	}
-	wg.Wait()
+	putWG.Wait()
+	close(finishJobs)
+	finishWG.Wait()
 	stopPartsUpload()
 	if partError != nil {
 		return "", 0, partError
+	}
+	if ctx.Err() != nil || finished.Load() != int64(len(parts)) {
+		return "", 0, rejected("QQ chunked upload did not confirm every part before merge", true)
 	}
 	stopMerge := timeStage(ctx, "upload_merge")
 	defer stopMerge()
@@ -197,25 +241,53 @@ func (q *qqClient) uploadWithTTL(ctx context.Context, creds qqCredentials, base,
 	return fileInfo, lastMergeTTL, nil
 }
 
-func (q *qqClient) uploadPart(ctx context.Context, creds qqCredentials, base, uploadID string, source fileSource, part uploadPart, delay time.Duration) *deliveryError {
-	var digest string
-	// Measure concurrent part work by summing each part's elapsed span on the parent span's context.
-	partCtx := context.WithoutCancel(ctx)
-	failure := retryUpload(ctx, delay, func() *deliveryError {
-		stopCOS := timeStage(partCtx, "cos_put")
-		var failure *deliveryError
-		digest, failure = q.putCOS(ctx, source, part)
-		stopCOS()
-		return failure
-	})
-	if failure != nil {
-		return failure
+type finishedQQPart struct {
+	index int
+	size  int64
+	md5   string
+}
+
+// qqRateLimiter spaces request starts at the configured interval after an initial burst of 1, without new dependencies.
+type qqRateLimiter struct {
+	mu       sync.Mutex
+	next     time.Time
+	interval time.Duration
+}
+
+func newQQRateLimiter(burst int, interval time.Duration) *qqRateLimiter {
+	return &qqRateLimiter{next: time.Now().Add(-time.Duration(burst-1) * interval), interval: interval}
+}
+
+func (l *qqRateLimiter) wait(ctx context.Context) error {
+	l.mu.Lock()
+	now := time.Now()
+	at := l.next
+	if at.Before(now) {
+		at = now
 	}
+	l.next = at.Add(l.interval)
+	l.mu.Unlock()
+	if d := time.Until(at); d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
+}
+
+func (q *qqClient) finishUploadPart(ctx context.Context, limiter *qqRateLimiter, creds qqCredentials, base, uploadID string, part finishedQQPart, delay time.Duration) *deliveryError {
 	return retryUpload(ctx, delay, func() *deliveryError {
-		stopFinish := timeStage(partCtx, "upload_part_finish")
-		_, failure := q.post(ctx, creds, base+"/upload_part_finish", map[string]any{
-			"upload_id": uploadID, "part_index": part.index, "block_size": fmt.Sprint(part.size), "md5": digest,
-		}, true, qqTimeout)
+		stopFinish := timeStage(ctx, "upload_part_finish")
+		failure := rejected("QQ part finish cancelled", true)
+		if err := limiter.wait(ctx); err == nil {
+			_, failure = q.post(ctx, creds, base+"/upload_part_finish", map[string]any{
+				"upload_id": uploadID, "part_index": part.index, "block_size": fmt.Sprint(part.size), "md5": part.md5,
+			}, true, qqTimeout)
+		}
 		stopFinish()
 		return failure
 	})
