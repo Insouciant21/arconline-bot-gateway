@@ -45,13 +45,16 @@ html {
   overflow-x: clip;
 }
 
-body {
+/* <m3e-theme> injects `body { font-size: 1rem; line-height: 1.5rem }` via adoptedStyleSheets,
+   which overrides plain `body` rules; keep our base typography above that specificity. */
+html body {
   margin: 0;
   padding: 0;
   min-height: 100%;
   font-family: var(--gw-font-sans);
   font-size: 14px;
   line-height: 1.5;
+  letter-spacing: normal;
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
 }
@@ -2112,8 +2115,9 @@ samp,
   outline-offset: -2px;
 }
 .gw-waterfall-kind-tag {
-  font-size: 10px;
-  padding: 1px 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 1px 6px;
   border-radius: 4px;
   background: var(--md-sys-color-surface-container-highest);
   color: var(--md-sys-color-on-surface-variant);
@@ -2159,37 +2163,63 @@ samp,
   background: var(--md-sys-color-surface-container);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.5;
 }
 .gw-span-detail-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 14px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.gw-span-detail-title {
+  font-size: 14px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.gw-span-detail-timing {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface-variant);
 }
 .gw-span-detail-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 8px 20px;
+  gap: 10px 20px;
   font-size: 12px;
 }
 .gw-span-detail-grid small {
   display: block;
+  font-size: 11px;
+  line-height: 1.4;
   color: var(--md-sys-color-on-surface-variant);
-  margin-bottom: 2px;
+  margin-bottom: 4px;
 }
 .gw-span-detail-grid code {
+  font-size: 12px;
+  line-height: 1.4;
   word-break: break-all;
+}
+.gw-span-id-link {
+  display: inline-block;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: start;
 }
 .gw-span-section {
   border-top: 1px solid var(--md-sys-color-outline-variant);
-  padding-top: 8px;
+  padding-top: 10px;
 }
 .gw-span-section summary {
   cursor: pointer;
   font-size: 13px;
+  line-height: 1.4;
   font-weight: 600;
-  margin-bottom: 6px;
+}
+.gw-span-section[open] summary {
+  margin-bottom: 8px;
 }
 .gw-span-kv {
   margin: 4px 0 0;
@@ -2225,10 +2255,12 @@ samp,
   white-space: nowrap;
 }
 .gw-span-status-line {
-  display: inline-flex;
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
+  gap: 6px 10px;
+  font-size: 13px;
+  line-height: 1.4;
 }
 
 .gw-trace-title { font-size: 1.25rem; }
@@ -2292,7 +2324,7 @@ samp,
 }
 .gw-trace-waterfall.compact .gw-waterfall-bar { top: 0; height: 100%; }
 .gw-trace-waterfall.compact .gw-span-detail {
-  margin: 0 10px 10px;
+  margin: 10px 10px 12px;
   padding: 12px;
   overflow-wrap: anywhere;
 }
