@@ -414,7 +414,7 @@ func readTracesView(ctx context.Context, tx *sql.Tx, filter url.Values, since in
 		FROM request_history` + historyWhere(conds) + `
 	), agg AS (
 		SELECT trace_id, count(*) AS span_count,
-			min(started_at) AS min_at, max(started_at + coalesce(duration_ms, 0)) AS max_at,
+			min(started_at) AS min_at, max(CAST(started_at + coalesce(duration_ms, 0) AS INTEGER)) AS max_at,
 			sum(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) AS error_count,
 			max(CASE WHEN outcome = 'fallback' OR json_extract(data, '$.mediaFallback') IS NOT NULL THEN 1 ELSE 0 END) AS has_fallback
 		FROM filtered GROUP BY trace_id
