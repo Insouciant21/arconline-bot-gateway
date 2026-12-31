@@ -890,6 +890,10 @@ samp,
   min-width: 0;
 }
 
+.gw-monitor-trace-compact {
+  padding-inline: 12px;
+}
+
 .gw-monitor-filters {
   display: flex;
   flex-wrap: wrap;
@@ -2059,10 +2063,9 @@ samp,
 .gw-waterfall-tick:last-child { transform: translateX(-100%); }
 .gw-waterfall-row {
   padding: 6px 12px;
-  border-bottom: 1px solid var(--md-sys-color-outline-variant);
   cursor: pointer;
 }
-.gw-waterfall-row:last-child { border-bottom: 0; }
+.gw-waterfall-item + .gw-waterfall-item { border-top: 1px solid var(--md-sys-color-outline-variant); }
 .gw-waterfall-row:hover { background: var(--md-sys-color-surface-container-low, var(--md-sys-color-surface-container)); }
 .gw-waterfall-row.selected {
   background: var(--md-sys-color-secondary-container);
@@ -2072,7 +2075,7 @@ samp,
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding-inline-end: 8px;
+  padding-inline: var(--gw-span-indent) 8px;
 }
 .gw-waterfall-toggle {
   border: 0;
@@ -2090,10 +2093,23 @@ samp,
   flex: none;
 }
 .gw-waterfall-name {
+  min-width: 0;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: start;
+  cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
+}
+.gw-waterfall-name:focus-visible,
+.gw-waterfall-toggle:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
 }
 .gw-waterfall-kind-tag {
   font-size: 10px;
@@ -2105,6 +2121,7 @@ samp,
 }
 .gw-waterfall-track {
   position: relative;
+  overflow: hidden;
   height: 22px;
   background-image: linear-gradient(to right, var(--md-sys-color-outline-variant) 1px, transparent 1px);
   background-size: calc(25% + 0.5px) 100%;
@@ -2117,16 +2134,16 @@ samp,
   height: 14px;
   min-width: 3px;
   border-radius: 3px;
-  background: var(--md-sys-color-primary);
+  background: var(--gw-waterfall-tone, var(--md-sys-color-primary));
 }
-.gw-waterfall-bar.incoming { background: #2e7d32; }
-.gw-waterfall-bar.routing { background: #0277bd; }
-.gw-waterfall-bar.worker { background: #6a1b9a; }
-.gw-waterfall-bar.platform { background: #ef6c00; }
-.gw-waterfall-bar.stage { background: #607d8b; }
-.gw-waterfall-bar.error { background: var(--md-sys-color-error); }
-.gw-waterfall-bar.warn { background: #c77800; }
-.gw-waterfall-bar.cache { background: #00897b; }
+.gw-waterfall-bar.incoming, .gw-waterfall-kind-tag.incoming { --gw-waterfall-tone: #2e7d32; }
+.gw-waterfall-bar.routing, .gw-waterfall-kind-tag.routing { --gw-waterfall-tone: #0277bd; }
+.gw-waterfall-bar.worker, .gw-waterfall-kind-tag.worker { --gw-waterfall-tone: #6a1b9a; }
+.gw-waterfall-bar.platform, .gw-waterfall-kind-tag.platform { --gw-waterfall-tone: #ef6c00; }
+.gw-waterfall-bar.stage, .gw-waterfall-kind-tag.stage { --gw-waterfall-tone: #607d8b; }
+.gw-waterfall-bar.error, .gw-waterfall-kind-tag.error { --gw-waterfall-tone: var(--md-sys-color-error); }
+.gw-waterfall-bar.warn, .gw-waterfall-kind-tag.warn { --gw-waterfall-tone: #c77800; }
+.gw-waterfall-bar.cache, .gw-waterfall-kind-tag.cache { --gw-waterfall-tone: #00897b; }
 .gw-waterfall-bar.running { opacity: 0.5; }
 .gw-waterfall-duration {
   text-align: end;
@@ -2213,3 +2230,71 @@ samp,
   align-items: center;
   gap: 4px 10px;
 }
+
+.gw-trace-title { font-size: 1.25rem; }
+.gw-trace-summary strong { color: var(--md-sys-color-on-surface); font-variant-numeric: tabular-nums; }
+.gw-trace-error-count { color: var(--md-sys-color-error); }
+.gw-trace-waterfall.compact .gw-waterfall-head { grid-template-columns: minmax(0, 1fr); }
+.gw-trace-waterfall.compact .gw-waterfall-head,
+.gw-trace-waterfall.compact .gw-waterfall-row { padding-inline: 10px; }
+.gw-trace-waterfall.compact .gw-waterfall-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  padding-block: 2px 9px;
+}
+.gw-trace-waterfall.compact .gw-waterfall-label {
+  position: relative;
+  padding-inline-end: 0;
+}
+.gw-trace-waterfall.compact .gw-waterfall-toggle {
+  position: absolute;
+  inset-inline-start: calc(var(--gw-span-indent) - 24px);
+  inset-block-start: 0;
+  width: 23px;
+  height: 42px;
+}
+.gw-trace-waterfall.compact .gw-waterfall-name {
+  min-height: 42px;
+  width: 100%;
+  padding-block: 7px 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.gw-waterfall-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-weight: 600;
+}
+.gw-waterfall-operation { font-family: var(--gw-font-mono); }
+.gw-trace-waterfall.compact .gw-waterfall-kind-tag {
+  color: color-mix(in srgb, var(--gw-waterfall-tone) 45%, var(--md-sys-color-on-surface));
+  background: color-mix(in srgb, var(--gw-waterfall-tone) 18%, transparent);
+  white-space: nowrap;
+}
+.gw-trace-waterfall.compact .gw-waterfall-name .gw-entity-sub {
+  display: block;
+  margin-block-start: 2px;
+  font-size: 11px;
+}
+.gw-trace-waterfall.compact .gw-waterfall-duration {
+  grid-area: 1 / 2;
+  align-self: start;
+  padding-block-start: 10px;
+  white-space: nowrap;
+}
+.gw-trace-waterfall.compact .gw-waterfall-track {
+  grid-column: 1 / -1;
+  height: 7px;
+  border-radius: 99px;
+  background-image: linear-gradient(to right, transparent 50%, var(--md-sys-color-outline-variant) 50% calc(50% + 1px), transparent calc(50% + 1px));
+  background-size: 100% 100%;
+}
+.gw-trace-waterfall.compact .gw-waterfall-bar { top: 0; height: 100%; }
+.gw-trace-waterfall.compact .gw-span-detail {
+  margin: 0 10px 10px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.gw-trace-waterfall.compact .gw-span-detail.error { border-inline-start: 2px solid var(--md-sys-color-error); }
+.gw-trace-waterfall.compact .gw-span-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -6,7 +6,7 @@ import { M3eOption } from "@m3e/react/option";
 import { M3eTextField } from "@m3e/react/text-field";
 import { apiFetch, copyToClipboard, PLATFORM_LABELS, SCENE_LABELS, type BotItem, type WorkerItem } from "@/lib/api";
 import type { RequestKind, RequestMonitorSnapshot, RequestRecord } from "@/lib/request-types";
-import { buildSpanTree, formatDuration, type SpanNode } from "@/lib/trace-tree";
+import { buildSpanTree, formatDuration, groupCollapsibleStages, type SpanNode } from "@/lib/trace-tree";
 
 const KIND_LABELS: Record<string, string> = {
   incoming: "网关入口", routing: "消息路由", worker: "调用 Worker", platform: "平台投递", stage: "执行阶段",
@@ -163,19 +163,40 @@ const KIND_BAR_CLASS: Record<string, string> = {
 function formatAxisTick(ms: number): string {
   if (ms >= 10_000) return `${Math.round(ms / 1000)}s`;
   if (ms >= 1000) return `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)}s`;
-  return `${Math.round(ms)}ms`;
+  return `${Number(ms.toFixed(2))}ms`;
 }
 
 const KIND_PILL_LABELS: Record<string, string> = {
   incoming: "入口", routing: "路由", worker: "Worker", platform: "平台", stage: "阶段",
 };
 
-function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
+const COMPACT_MONITOR_QUERY = "(max-width: 720px)";
+
+function subscribeToMonitorWidth(onChange: () => void) {
+  const media = window.matchMedia(COMPACT_MONITOR_QUERY);
+  media.addEventListener("change", onChange);
+  return () => media.removeEventListener("change", onChange);
+}
+
+function isCompactMonitor() {
+  return window.matchMedia(COMPACT_MONITOR_QUERY).matches;
+}
+
+function SpanTreeWaterfall({ snapshot, compact }: { snapshot: RequestMonitorSnapshot; compact: boolean }) {
   const records = snapshot.records;
-  const { roots, orphans } = React.useMemo(() => buildSpanTree(records), [records]);
+  const { roots, orphans, byId } = React.useMemo(() => buildSpanTree(records), [records]);
   const [collapsed, setCollapsed] = React.useState<Set<string>>(new Set());
-  const [selectedId, setSelectedId] = React.useState<string>("");
+  const [expandStagesByDefault, setExpandStagesByDefault] = React.useState(false);
+  const [stageOverrides, setStageOverrides] = React.useState<Set<string>>(new Set());
+  const [selectedId, setSelectedId] = React.useState<string | null>();
   const [showTimingSummary, setShowTimingSummary] = React.useState(false);
+  const detailId = React.useId();
+  const errors = React.useMemo(() => records.filter((r) => r.outcome === "error"), [records]);
+  const stageGroups = React.useMemo(() => groupCollapsibleStages(compact ? roots : []), [compact, roots]);
+  const foldedStageGroups = React.useMemo(
+    () => new Map([...stageGroups].filter(([id]) => expandStagesByDefault === stageOverrides.has(id))),
+    [stageGroups, expandStagesByDefault, stageOverrides],
+  );
 
   const { traceStart, traceEnd } = React.useMemo(() => {
     if (!records.length) return { traceStart: 0, traceEnd: 1 };
@@ -185,33 +206,55 @@ function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
   }, [records]);
   const spanMs = Math.max(traceEnd - traceStart, 1);
 
+  // The next poll can turn a selected running stage into a collapsible stage.
+  const selectedPath = React.useMemo(() => {
+    const path = new Set<string>();
+    let id = compact ? selectedId : undefined;
+    while (id && !path.has(id)) {
+      path.add(id);
+      id = byId.get(id)?.parentId;
+    }
+    return path;
+  }, [byId, compact, selectedId]);
+
   const flatRows = React.useMemo(() => {
     const out: SpanNode[] = [];
     const walk = (nodes: SpanNode[]) => {
       for (const node of nodes) {
         out.push(node);
-        if (!collapsed.has(node.record.id)) walk(node.children);
+        if (!compact && collapsed.has(node.record.id)) continue;
+        const folded = foldedStageGroups.get(node.record.id);
+        walk(folded ? node.children.filter((child) => !folded.has(child.record.id) || selectedPath.has(child.record.id)) : node.children);
       }
     };
     walk(roots);
     return out;
-  }, [roots, collapsed]);
+  }, [roots, compact, collapsed, foldedStageGroups, selectedPath]);
 
   React.useEffect(() => {
-    // Auto-select the longest-duration root/error span on first load or trace change.
-    if (!records.length) return;
-    if (selectedId && records.some((r) => r.id === selectedId)) return;
-    const errors = records.filter((r) => r.outcome === "error");
-    const pool = errors.length ? errors : records;
+    if (selectedId === null || (selectedId && byId.has(selectedId))) return;
+    const pool = errors.length || compact ? errors : records;
     const slowest = [...pool].sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0))[0];
-    setSelectedId(slowest.id);
-  }, [records, selectedId]);
+    if (slowest) setSelectedId(slowest.id);
+  }, [byId, compact, errors, records, selectedId]);
 
-  const selected = records.find((r) => r.id === selectedId);
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({ ratio, label: formatAxisTick(spanMs * ratio) }));
+  const selected = selectedId ? byId.get(selectedId) : undefined;
+  const ticks = compact ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1];
+  const selectedDetail = selected && <SpanDetail
+    id={detailId} selected={selected} compact={compact} offsetMs={selected.startedAt - traceStart}
+    showTimingSummary={compact || showTimingSummary}
+    onSelectParent={selected.parentId && byId.has(selected.parentId) ? (id) => {
+      setSelectedId(id);
+      if (compact) document.getElementById(`${detailId}-${id}`)?.focus();
+    } : undefined}
+  />;
 
+  const containsSelection = (stages: Set<string>) => [...stages].some((id) => selectedPath.has(id));
   const toggleNode = (id: string) => {
-    setCollapsed((current) => {
+    const group = stageGroups.get(id);
+    if (group && !foldedStageGroups.has(id) && containsSelection(group)) setSelectedId(null);
+    const update = compact ? setStageOverrides : setCollapsed;
+    update((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -223,93 +266,144 @@ function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
   const collapseStages = () => {
     setCollapsed(new Set(records.filter((r) => r.kind !== "stage" && r.durationMs !== null).map((r) => r.id)));
   };
+  const toggleAllStages = () => {
+    const expand = foldedStageGroups.size > 0;
+    if (!expand && [...stageGroups.values()].some(containsSelection)) setSelectedId(null);
+    setExpandStagesByDefault(expand);
+    setStageOverrides(new Set());
+  };
 
-  return <div className="gw-trace-waterfall">
-    <div className="gw-trace-toolbar">
-      <div className="gw-trace-legend">
-        {(["incoming", "routing", "worker", "platform", "stage"] as const).map((kind) => (
-          <span key={kind} className="gw-trace-legend-item">
-            <i className={`gw-trace-dot ${kind}`} />{KIND_PILL_LABELS[kind]}
-          </span>
-        ))}
+  return <div className={`gw-trace-waterfall${compact ? " compact" : ""}`}>
+    {compact ? <div className="gw-trace-toolbar">
+      <div>
+        <strong className="gw-trace-title">完整链路</strong>
+        <div className="gw-entity-sub gw-trace-summary">
+          <strong>{formatDuration(spanMs)}</strong> · {records.length} 个 Span
+          {errors.length > 0 && <span className="gw-trace-error-count"> · {errors.length} 个失败</span>}
+        </div>
+        {orphans > 0 && <small className="gw-entity-sub">含 {orphans} 个跨进程入口</small>}
       </div>
-      <div className="gw-trace-actions">
-        <M3eButton variant="text" size="small" onClick={expandAll}>展开全部</M3eButton>
-        <M3eButton variant="text" size="small" onClick={collapseStages}>收起细分子步骤</M3eButton>
-        <M3eButton variant="text" size="small" onClick={() => setShowTimingSummary((v) => !v)}>
-          {showTimingSummary ? "隐藏累计耗时" : "显示顶层累计耗时"}
-        </M3eButton>
-      </div>
-    </div>
-    <p className="gw-entity-sub gw-monitor-legend">
-      横条按真实起止时间在全链路时间轴上的位置绘制，可直接看出串行/并行重叠；点击任意行查看属性、事件与上游 Trace 关联。
-      {orphans > 0 && <strong>（有 {orphans} 个跨进程入口，其父节点位于更早的关联记录中）</strong>}
-    </p>
-    <div className="gw-waterfall-grid" role="tree" aria-label="请求链路时间线">
-      <div className="gw-waterfall-head">
-        <span>Span 名称</span>
-        <div className="gw-waterfall-axis" aria-hidden="true">
-          {ticks.map((tick, i) => (
-            <span key={i} className="gw-waterfall-tick" style={{ left: `${tick.ratio * 100}%` }}>{tick.label}</span>
+      {stageGroups.size > 0 && <M3eButton variant="outlined" size="small" onClick={toggleAllStages}>
+        {foldedStageGroups.size > 0 ? "展开全部" : "收起细节"}
+      </M3eButton>}
+    </div> : <>
+      <div className="gw-trace-toolbar">
+        <div className="gw-trace-legend">
+          {(["incoming", "routing", "worker", "platform", "stage"] as const).map((kind) => (
+            <span key={kind} className="gw-trace-legend-item">
+              <i className={`gw-trace-dot ${kind}`} />{KIND_PILL_LABELS[kind]}
+            </span>
           ))}
         </div>
-        <span className="gw-waterfall-head-dur">耗时</span>
+        <div className="gw-trace-actions">
+          <M3eButton variant="text" size="small" onClick={expandAll}>展开全部</M3eButton>
+          <M3eButton variant="text" size="small" onClick={collapseStages}>收起细分子步骤</M3eButton>
+          <M3eButton variant="text" size="small" onClick={() => setShowTimingSummary((v) => !v)}>
+            {showTimingSummary ? "隐藏累计耗时" : "显示顶层累计耗时"}
+          </M3eButton>
+        </div>
       </div>
-      {flatRows.map((node) => {
-        const r = node.record;
-        const offsetMs = r.startedAt - traceStart;
-        const duration = r.durationMs ?? Math.max(0, traceEnd - r.startedAt);
-        const leftPct = Math.max(0, Math.min(100, (offsetMs / spanMs) * 100));
-        const widthPct = r.durationMs === null
-          ? Math.max(0.4, 100 - leftPct)
-          : Math.max(0.6, Math.min(100 - leftPct, (duration / spanMs) * 100));
-        const hasKids = node.children.length > 0;
-        const isCollapsed = collapsed.has(r.id);
-        const barTone = r.outcome === "error" ? "error"
-          : r.outcome === "fallback" || r.outcome === "partial" ? "warn"
-          : r.mediaPath === "cache" ? "cache" : KIND_BAR_CLASS[r.kind] ?? "stage";
-        return <React.Fragment key={r.id}>
-          <div
-            role="treeitem"
-            aria-selected={selectedId === r.id}
-            aria-expanded={hasKids ? !isCollapsed : undefined}
-            className={`gw-waterfall-row ${selectedId === r.id ? "selected" : ""}`}
-            onClick={() => setSelectedId(r.id)}
-          >
-            <div className="gw-waterfall-label" style={{ paddingInlineStart: `${Math.min(node.depth * 16, 96)}px` }}>
-              {hasKids ? (
-                <button type="button" className="gw-waterfall-toggle" aria-label={isCollapsed ? "展开子 span" : "折叠子 span"}
-                  onClick={(e) => { e.stopPropagation(); toggleNode(r.id); }}>
-                  {isCollapsed ? "▸" : "▾"}
+      <p className="gw-entity-sub gw-monitor-legend">
+        横条按真实起止时间在全链路时间轴上的位置绘制，可直接看出串行/并行重叠；点击任意行查看属性、事件与上游 Trace 关联。
+        {orphans > 0 && <strong>（有 {orphans} 个跨进程入口，其父节点位于更早的关联记录中）</strong>}
+      </p>
+    </>}
+    <div className="gw-waterfall-grid">
+      <div className="gw-waterfall-head">
+        {!compact && <span>Span 名称</span>}
+        <div className="gw-waterfall-axis" aria-hidden="true">
+          {ticks.map((ratio) => (
+            <span key={ratio} className="gw-waterfall-tick" style={{ left: `${ratio * 100}%` }}>{formatAxisTick(spanMs * ratio)}</span>
+          ))}
+        </div>
+        {!compact && <span className="gw-waterfall-head-dur">耗时</span>}
+      </div>
+      <div role="list" aria-label="请求链路时间线">
+        {flatRows.map((node) => {
+          const r = node.record;
+          const offsetMs = r.startedAt - traceStart;
+          const duration = r.durationMs ?? Math.max(0, traceEnd - r.startedAt);
+          const leftPct = Math.max(0, Math.min(100, (offsetMs / spanMs) * 100));
+          const widthPct = r.durationMs === null
+            ? Math.max(0.4, 100 - leftPct)
+            : Math.max(0.6, Math.min(100 - leftPct, (duration / spanMs) * 100));
+          const canToggle = compact ? stageGroups.has(r.id) : node.children.length > 0;
+          const isCollapsed = compact ? foldedStageGroups.has(r.id) : collapsed.has(r.id);
+          const isSelected = selectedId === r.id;
+          const warn = r.outcome === "fallback" || r.outcome === "partial" || r.outcome === "interrupted";
+          const barTone = r.outcome === "error" ? "error"
+            : warn ? "warn"
+            : r.mediaPath === "cache" ? "cache" : KIND_BAR_CLASS[r.kind] ?? "stage";
+          const tag = r.outcome === "error" || warn ? OUTCOMES[r.outcome][0] : r.kind === "platform" ? "投递" : KIND_PILL_LABELS[r.kind];
+          const meta = compact && r.kind !== "stage" && [r.workerId, r.platform && PLATFORM_LABELS[r.platform], r.botId,
+            r.scene && SCENE_LABELS[r.scene], r.retries ? `重试 ${r.retries} 次` : undefined].filter(Boolean).join(" · ");
+          const indent = compact ? (node.depth > 0 ? 10 + Math.min(node.depth, 4) * 8 : canToggle ? 16 : 0) : Math.min(node.depth * 16, 96);
+          return <div className="gw-waterfall-item" role="listitem" key={r.id}>
+            <div
+              className={`gw-waterfall-row${isSelected ? " selected" : ""}`}
+              onClick={() => setSelectedId(compact && isSelected ? null : r.id)}
+            >
+              <div className="gw-waterfall-label" style={{ "--gw-span-indent": `${indent}px` } as React.CSSProperties}>
+                {canToggle ? (
+                  <button type="button" className="gw-waterfall-toggle" aria-expanded={!isCollapsed}
+                    aria-label={`${isCollapsed ? "展开" : "收起"}${compact ? "细分步骤" : "子 Span"}：${r.operation}`}
+                    onClick={(e) => { e.stopPropagation(); toggleNode(r.id); }}>
+                    {isCollapsed ? "▸" : "▾"}
+                  </button>
+                ) : !compact && <span className="gw-waterfall-toggle-placeholder" />}
+                {!compact && <i className={`gw-trace-dot ${barTone}`} />}
+                <button type="button" id={`${detailId}-${r.id}`} className="gw-waterfall-name" title={r.operation}
+                  aria-expanded={compact ? isSelected : undefined} aria-pressed={compact ? undefined : isSelected}
+                  aria-controls={isSelected ? detailId : undefined}>
+                  {compact ? <>
+                    <span className="gw-waterfall-title">
+                      <small className={`gw-waterfall-kind-tag ${barTone}`}>{tag}</small>
+                      <span className={r.kind === "stage" ? undefined : "gw-waterfall-operation"}>{r.kind === "stage" ? stageLabel(r.operation) : r.operation}</span>
+                    </span>
+                    {meta && <small className="gw-entity-sub">{meta}</small>}
+                  </> : spanName(r)}
                 </button>
-              ) : <span className="gw-waterfall-toggle-placeholder" />}
-              <i className={`gw-trace-dot ${barTone}`} />
-              <span className="gw-waterfall-name" title={r.operation}>{spanName(r)}</span>
-              {r.kind === "stage" && <small className="gw-waterfall-kind-tag">阶段</small>}
+                {!compact && r.kind === "stage" && <small className="gw-waterfall-kind-tag">阶段</small>}
+              </div>
+              <div className="gw-waterfall-track" aria-hidden="true">
+                <div className={`gw-waterfall-bar ${barTone} ${r.durationMs === null ? "running" : ""}`}
+                  style={{ left: `min(${leftPct}%, calc(100% - 3px))`, width: `${widthPct}%` }}
+                  title={`${spanName(r)}\n偏移 +${Math.round(offsetMs)} ms，耗时 ${formatDuration(duration)}`} />
+              </div>
+              <span className="gw-waterfall-duration">{r.durationMs === null ? "进行中" : formatDuration(r.durationMs)}</span>
             </div>
-            <div className="gw-waterfall-track">
-              <div className={`gw-waterfall-bar ${barTone} ${r.durationMs === null ? "running" : ""}`}
-                style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                title={`${spanName(r)}\n偏移 +${Math.round(offsetMs)} ms，耗时 ${formatDuration(duration)}`} />
-            </div>
-            <span className="gw-waterfall-duration">{r.durationMs === null ? "进行中" : formatDuration(r.durationMs)}</span>
-          </div>
-        </React.Fragment>;
-      })}
+            {compact && isSelected && selectedDetail}
+          </div>;
+        })}
+      </div>
     </div>
+    {!compact && selectedDetail}
+  </div>;
+}
 
-    {selected && <div className="gw-span-detail" aria-label="Span 详情">
+function SpanDetail({ id, selected, compact, offsetMs, showTimingSummary, onSelectParent }: {
+  id: string;
+  selected: RequestRecord;
+  compact: boolean;
+  offsetMs: number;
+  showTimingSummary: boolean;
+  onSelectParent?: (id: string) => void;
+}) {
+  const { parentId } = selected;
+  const status = <span className="gw-span-status-line"><RecordStatus record={selected} /></span>;
+  return (
+    <section id={id} className={`gw-span-detail${selected.outcome === "error" ? " error" : ""}`} aria-label="Span 详情">
       <div className="gw-span-detail-head">
-        <strong>{spanName(selected)}</strong>
-        <span className="gw-entity-sub"><RecordTime value={selected.startedAt} /> · 耗时 {selected.durationMs === null ? "进行中" : formatDuration(selected.durationMs)}</span>
-        <span className="gw-span-status-line"><RecordStatus record={selected} /></span>
+        {compact ? status : <strong>{spanName(selected)}</strong>}
+        <span className="gw-entity-sub">{compact ? `相对起点 +${formatDuration(offsetMs)}` : <RecordTime value={selected.startedAt} />} · 耗时 {selected.durationMs === null ? "进行中" : formatDuration(selected.durationMs)}</span>
+        {!compact && status}
       </div>
       <div className="gw-span-detail-grid">
         <div><small>Span ID</small><code>{selected.id.slice(0, 18)}…</code></div>
-        {selected.parentId && <div><small>父 Span</small>
-          <button type="button" className="gw-monitor-trace" onClick={() => setSelectedId(selected.parentId!)}>
-            {selected.parentId.slice(0, 18)}…
-          </button>
+        {parentId && <div><small>父 Span</small>
+          {onSelectParent ? <button type="button" className="gw-monitor-trace" onClick={() => onSelectParent(parentId)}>
+            {parentId.slice(0, 18)}…
+          </button> : <code>{parentId.slice(0, 18)}…</code>}
         </div>}
         {selected.platformTraceId && <div><small>QQ 平台 Trace ID</small>
           <span><code>{selected.platformTraceId}</code> <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(selected.platformTraceId!)}>复制</M3eButton></span>
@@ -321,14 +415,14 @@ function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
       </div>
       {selected.mediaFallback && <p className="gw-entity-sub gw-span-fallback">降级原因：<code>{selected.mediaFallback}</code></p>}
 
-      {selected.attributes && Object.keys(selected.attributes).length > 0 && <details className="gw-span-section" open>
+      {selected.attributes && Object.keys(selected.attributes).length > 0 && <details className="gw-span-section" open={!compact}>
         <summary>属性（{Object.keys(selected.attributes).length}）</summary>
         <dl className="gw-span-kv">{Object.entries(selected.attributes).map(([k, v]) => (
           <div key={k}><dt><code>{k}</code></dt><dd>{String(v)}</dd></div>
         ))}</dl>
       </details>}
 
-      {selected.events && selected.events.length > 0 && <details className="gw-span-section" open>
+      {selected.events && selected.events.length > 0 && <details className="gw-span-section" open={!compact}>
         <summary>事件时间线（{selected.events.length}）</summary>
         <ol className="gw-span-events">{selected.events.map((ev, i) => (
           <li key={i}>
@@ -346,7 +440,7 @@ function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
         ))}</ul>
       </details>}
 
-      {showTimingSummary && selected.timings && Object.keys(selected.timings).length > 0 && <details className="gw-span-section" open>
+      {showTimingSummary && selected.timings && Object.keys(selected.timings).length > 0 && <details className="gw-span-section" open={!compact}>
         <summary>累计阶段耗时（含并发累加，不代表墙钟相加）</summary>
         <div className="gw-monitor-stages">
           {Object.entries(selected.timings).sort((a, b) => b[1] - a[1]).map(([key, value]) => (
@@ -354,8 +448,8 @@ function SpanTreeWaterfall({ snapshot }: { snapshot: RequestMonitorSnapshot }) {
           ))}
         </div>
       </details>}
-    </div>}
-  </div>;
+    </section>
+  );
 }
 
 function TraceListTable({ snapshot, onOpen }: { snapshot: RequestMonitorSnapshot; onOpen: (rootId: string) => void }) {
@@ -387,6 +481,7 @@ function TraceListTable({ snapshot, onOpen }: { snapshot: RequestMonitorSnapshot
 }
 
 export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: WorkerItem[] }) {
+  const compact = React.useSyncExternalStore(subscribeToMonitorWidth, isCompactMonitor, () => false);
   const [viewMode, setViewMode] = React.useState<"traces" | "spans">("traces");
   const [hidePings, setHidePings] = React.useState(true);
   const [filters, setFilters] = React.useState(initialFilters);
@@ -467,13 +562,13 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
   const traceId = snapshot?.traceId ?? requestId;
   return (
     <M3eCard className="gw-entity-card" variant="outlined">
-      <section className="gw-entity-body gw-monitor" aria-label="请求监控">
+      <section className={`gw-entity-body gw-monitor${requestId && compact ? " gw-monitor-trace-compact" : ""}`} aria-label="请求监控">
         {requestId ? <div className="gw-monitor-filters">
           <M3eButton variant="text" size="small" onClick={() => showRequest("")}>返回列表</M3eButton>
-          <strong>完整链路</strong><code>{traceId}</code>
-          <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(traceId)}>复制 ID</M3eButton>
+          {!compact && <><strong>完整链路</strong><code>{traceId}</code></>}
+          <M3eButton variant="text" size="small" title={traceId} onClick={() => void copyToClipboard(traceId)}>复制 ID</M3eButton>
           <M3eButton variant="outlined" size="small" onClick={refreshRequests}>刷新</M3eButton>
-          {snapshot && <span className="gw-entity-sub">共 {snapshot.records.length} 个 span · {snapshot.records.some((r) => r.outcome === "error") ? "存在失败步骤" : "全部正常"}</span>}
+          {!compact && snapshot && <span className="gw-entity-sub">共 {snapshot.records.length} 个 span · {snapshot.records.some((r) => r.outcome === "error") ? "存在失败步骤" : "全部正常"}</span>}
         </div> : <>
           <div className="gw-monitor-viewbar" role="tablist" aria-label="监控视图切换">
             <M3eButton variant={viewMode === "traces" ? "filled" : "outlined"} size="small"
@@ -592,7 +687,7 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
         {!snapshot && !message && <p role="status">正在加载请求记录…</p>}
         {!!snapshot?.writePending && <p role="status">有 {snapshot.writePending} 条记录等待写入。</p>}
         {!!snapshot?.droppedUpdates && <p role="status">写入缓冲区已丢弃 {snapshot.droppedUpdates} 次更新。</p>}
-        {requestId && snapshot && (snapshot.records.length ? <SpanTreeWaterfall snapshot={snapshot} /> : <p className="gw-empty-state">该链路记录不存在或已被清理</p>)}
+        {requestId && snapshot && (snapshot.records.length ? <SpanTreeWaterfall key={requestId} snapshot={snapshot} compact={compact} /> : <p className="gw-empty-state">该链路记录不存在或已被清理</p>)}
         {!requestId && snapshot && (viewMode === "traces"
           ? (snapshot.traces?.length ? <TraceListTable snapshot={snapshot} onOpen={showRequest} /> : <p className="gw-empty-state">当前时间范围内没有业务链路（可勾选上方「显示 Worker 巡检 ping」或调整筛选）</p>)
           : (snapshot.records.length
@@ -621,7 +716,7 @@ export function MonitorView({ bots, workers }: { bots: BotItem[]; workers: Worke
                 </tr>)}</tbody>
               </table>
             </div> : <p className="gw-empty-state">当前没有符合条件的记录</p>))}
-        {snapshot && <div className="gw-monitor-filters gw-monitor-footer">
+        {snapshot && !(compact && requestId) && <div className="gw-monitor-filters gw-monitor-footer">
           <small className="gw-entity-sub">
             {requestId ? `显示 ${snapshot.records.length} 个 span` : viewMode === "traces" ? `窗口内共 ${snapshot.count.toLocaleString("zh-CN")} 条链路，本页 ${snapshot.traces?.length ?? 0} 条` : `共 ${snapshot.count.toLocaleString("zh-CN")} 条，当前显示 ${snapshot.records.length} 条`}
             {!requestId && ` · 历史最多保留 ${snapshot.retentionMs / 86_400_000} 天、${snapshot.capacity.toLocaleString("zh-CN")} 条`}

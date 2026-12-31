@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { RequestRecord } from "../src/lib/request-types.js";
-import { buildSpanTree, formatDuration } from "../src/lib/trace-tree.js";
+import { buildSpanTree, formatDuration, groupCollapsibleStages } from "../src/lib/trace-tree.js";
 
 const rec = (id: string, parentId: string | undefined, startedAt: number, durationMs = 10): RequestRecord => ({
   id, requestId: id, traceId: "t1", parentId, kind: "incoming", operation: id,
@@ -37,6 +37,28 @@ it("never recurses infinitely on self-parenting or cyclic parent references", ()
     }
   };
   walk(roots);
+});
+
+it("groups only completed successful stages whose entire branch can be folded", () => {
+  const stage = (id: string, parentId: string): RequestRecord => ({ ...rec(id, parentId, 2), kind: "stage" });
+  const { roots } = buildSpanTree([
+    rec("delivery", undefined, 1),
+    stage("prepare", "delivery"),
+    stage("prepare-child", "prepare"),
+    stage("upload", "delivery"),
+    { ...stage("failed-part", "upload"), outcome: "error" },
+    stage("successful-part", "upload"),
+    { ...stage("pending", "delivery"), outcome: "running", durationMs: null },
+    { ...stage("interrupted", "delivery"), outcome: "interrupted" },
+    stage("dispatch", "delivery"),
+    { ...rec("worker", "dispatch", 3), kind: "worker" },
+    stage("orphan-stage", "missing-parent"),
+  ]);
+  expect(groupCollapsibleStages(roots)).toEqual(new Map([
+    ["prepare", new Set(["prepare-child"])],
+    ["upload", new Set(["successful-part"])],
+    ["delivery", new Set(["prepare"])],
+  ]));
 });
 
 it("formats durations without stripping meaningful integer trailing zeros", () => {
