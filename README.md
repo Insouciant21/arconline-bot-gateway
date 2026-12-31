@@ -72,6 +72,8 @@ go -C go-gateway build -o ../dist/bot-gateway .
 ./dist/bot-gateway
 ```
 
+运行 `pnpm typecheck` 和 `pnpm test` 检查管理台，运行 `go -C go-gateway test ./...` 验证网关。使用 `mise` 时先运行 `mise install`，再使用 `mise run build` 构建两者，或用 `mise run test` 运行两套测试。
+
 ### Docker Compose 部署
 
 ```bash
@@ -83,7 +85,7 @@ docker compose up -d --build
 
 默认将容器内 `8787` 映射到宿主机 `127.0.0.1:${GATEWAY_HTTP_PORT:-8787}`，数据持久化在 `./data/gateway.db`，临时媒体缓存位于 `./data/media-cache`（启动时自动清理异常退出的残留文件）。
 
-已有 TypeScript 部署可复用同一份 `.env` 和 SQLite 数据库。切换及回滚步骤见 [Go 网关运行说明](go-gateway/README.md#切换与回滚)。
+升级时沿用现有 `.env` 和 SQLite 数据库。部署及镜像回滚见 [Go 网关运行说明](go-gateway/README.md#部署与回滚)。
 
 ---
 

@@ -3,26 +3,29 @@ min_version = "2026.10.22"
 [settings]
 idiomatic_version_file_enable_tools = ["node", "pnpm"]
 
+[tools]
+go = "1.27.5"
+
 [tasks.install]
-description = "Install gateway dependencies"
+description = "Install admin UI dependencies"
 run = "pnpm install --frozen-lockfile"
 
 [tasks.dev]
-description = "Run gateway in watch mode"
-run = "pnpm run dev"
+description = "Run the admin UI development server"
+run = "pnpm run dev:web"
 
 [tasks.typecheck]
-description = "Run TypeScript typecheck"
+description = "Check admin UI types"
 run = "pnpm run typecheck"
 
 [tasks.test]
-description = "Run gateway tests"
-run = "pnpm run test"
+description = "Run admin UI and Go gateway tests"
+run = ["pnpm run test", "go -C go-gateway test ./..."]
 
 [tasks.build]
-description = "Compile gateway TypeScript to dist/"
-run = "pnpm run build"
+description = "Build the admin UI and Go gateway"
+run = ["pnpm run build:web", "go -C go-gateway build -o ../dist/bot-gateway ."]
 
 [tasks.start]
-description = "Run built gateway"
-run = "pnpm run start"
+description = "Run the built Go gateway"
+run = "./dist/bot-gateway"

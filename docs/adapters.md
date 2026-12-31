@@ -28,40 +28,7 @@ QQ 官方机器人公开接口可接收聊天记录，原生合并转发发送�
 
 ## 2. 新增平台适配器（如 Discord / 飞书）
 
-Go 版在 [`gateway.go`](../go-gateway/gateway.go) 注册 HTTP 路由。新平台需要接入 [`inbound.go`](../go-gateway/inbound.go) 的 Webhook 验证和事件归一化、[`worker_routes.go`](../go-gateway/worker_routes.go) 的出站投递，以及管理台的凭据、场景和动作校验。可参照 `qq_inbound.go`、`qq_outbound.go`、`telegram_inbound.go` 和 `telegram_outbound.go`。
-
-保留用于回滚的 TypeScript 版通过 `src/adapters/types.ts` 的 `ChannelAdapter` 接口扩展平台。
-
-```ts
-export interface ChannelAdapter {
-  readonly platform: Platform;
-  readonly maxReplyMessages: number;
-
-  // 创建/编辑 Bot 时校验并规范化凭据；编辑时可复用 existing 中的未填密钥
-  validateCredentials(raw: unknown, existing?: BotCredentials): BotCredentials;
-
-  // 验签、处理平台握手挑战，并产出标准化的 NormalizedInboundMessage（或仅返回 ack）
-  handleWebhook(bot: BotRecord, req: Request, nowSeconds: () => number): Promise<AdapterWebhookResult>;
-
-  // 将标准 OutboundMessage 翻译为平台发信/传图 API，支持 fallbackText 降级
-  sendMessage(
-    bot: BotRecord,
-    target: DeliveryTarget,
-    message: OutboundMessage,
-    ctx: AdapterSendContext,
-  ): Promise<AdapterSendResult>;
-
-  // 可选：将 Webhook 地址和当前可见指令菜单同步到平台（供 POST /admin/bots/:id/sync 调用）
-  syncPlatformConfig?(
-    bot: BotRecord,
-    options: { publicBaseUrl: string | null; commands: PlatformCommandEntry[] },
-  ): Promise<{ webhookSynced: boolean; commandsSynced: number; detail?: string }>;
-}
-```
-
-### 接入检查清单
-
-1. **类型注册**：在 `src/protocol/types.ts` 扩展 `Platform` 联合类型、`VALID_PLATFORMS` 和平台凭据接口，并在 `src/db/repositories.ts` 的 `toBotPublicView` 中只暴露非敏感元数据（绝不返回 token / secret）。
-2. **实现适配器**：新建 `src/adapters/<platform>.ts` 实现 `ChannelAdapter`，并在 `src/app.ts` 中通过 `adapters.register(...)` 注册。
-3. **管理台表单**：在 `web/src/components/admin-app.tsx` 的新增/编辑 Bot 弹窗中补充对应平台选项与凭据输入项（编辑时留空保持原密钥不变）。
-4. **测试覆盖**：在 `test/gateway.test.ts` 中覆盖 Webhook 验签失败（401）、事件去重、文本与媒体发送、以及通过同一套 Grants 矩阵路由到 Worker 的端到端测试。
+1. 在 [`platform.go`](../go-gateway/platform.go) 的 `registerPlatforms` 注册 `platformAdapter`。参考 [`qq_inbound.go`](../go-gateway/qq_inbound.go) 和 [`telegram_inbound.go`](../go-gateway/telegram_inbound.go) 实现 Webhook 验证与事件归一化，使用 [`inbound.go`](../go-gateway/inbound.go) 的通用入站流程接入去重和路由。
+2. 参考 [`qq_outbound.go`](../go-gateway/qq_outbound.go) 和 [`telegram_outbound.go`](../go-gateway/telegram_outbound.go) 实现出站投递。通过 [`worker_routes.go`](../go-gateway/worker_routes.go) 和 [`replies.go`](../go-gateway/replies.go) 接入现有的授权、回复额度和幂等处理。
+3. 在 [`admin_bots.go`](../go-gateway/admin_bots.go) 接入凭据校验，并在 [`admin-dialogs.tsx`](../web/src/components/admin-dialogs.tsx) 增加平台选项和凭据表单。管理台公开视图只返回非敏感元数据。
+4. 在 `go-gateway/` 中用模拟平台 API 和 Worker 测试 Webhook 验签、事件去重、Grant 路由、文本和媒体投递。使用 `go -C go-gateway test ./...` 运行验证。
