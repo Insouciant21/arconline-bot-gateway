@@ -166,6 +166,10 @@ function formatAxisTick(ms: number): string {
   return `${Number(ms.toFixed(2))}ms`;
 }
 
+function shortSpanId(id: string): string {
+  return id.length > 13 ? `${id.slice(0, 13)}…` : id;
+}
+
 const KIND_PILL_LABELS: Record<string, string> = {
   incoming: "入口", routing: "路由", worker: "Worker", platform: "平台", stage: "阶段",
 };
@@ -390,20 +394,20 @@ function SpanDetail({ id, selected, compact, offsetMs, showTimingSummary, onSele
   onSelectParent?: (id: string) => void;
 }) {
   const { parentId } = selected;
-  const status = <span className="gw-span-status-line"><RecordStatus record={selected} /></span>;
+  const status = <div className="gw-span-status-line"><RecordStatus record={selected} /></div>;
   return (
     <section id={id} className={`gw-span-detail${selected.outcome === "error" ? " error" : ""}`} aria-label="Span 详情">
       <div className="gw-span-detail-head">
-        {compact ? status : <strong>{spanName(selected)}</strong>}
-        <span className="gw-entity-sub">{compact ? `相对起点 +${formatDuration(offsetMs)}` : <RecordTime value={selected.startedAt} />} · 耗时 {selected.durationMs === null ? "进行中" : formatDuration(selected.durationMs)}</span>
-        {!compact && status}
+        {status}
+        <strong className="gw-span-detail-title">{spanName(selected)}</strong>
+        <span className="gw-span-detail-timing">{compact ? `相对起点 +${formatDuration(offsetMs)}` : <RecordTime value={selected.startedAt} />} · 耗时 {selected.durationMs === null ? "进行中" : formatDuration(selected.durationMs)}</span>
       </div>
       <div className="gw-span-detail-grid">
-        <div><small>Span ID</small><code>{selected.id.slice(0, 18)}…</code></div>
+        <div><small>Span ID</small><code title={selected.id}>{shortSpanId(selected.id)}</code></div>
         {parentId && <div><small>父 Span</small>
-          {onSelectParent ? <button type="button" className="gw-monitor-trace" onClick={() => onSelectParent(parentId)}>
-            {parentId.slice(0, 18)}…
-          </button> : <code>{parentId.slice(0, 18)}…</code>}
+          {onSelectParent ? <button type="button" className="gw-monitor-trace gw-span-id-link" title={parentId} onClick={() => onSelectParent(parentId)}>
+            {shortSpanId(parentId)}
+          </button> : <code title={parentId}>{shortSpanId(parentId)}</code>}
         </div>}
         {selected.platformTraceId && <div><small>QQ 平台 Trace ID</small>
           <span><code>{selected.platformTraceId}</code> <M3eButton variant="text" size="small" onClick={() => void copyToClipboard(selected.platformTraceId!)}>复制</M3eButton></span>
@@ -441,7 +445,7 @@ function SpanDetail({ id, selected, compact, offsetMs, showTimingSummary, onSele
       </details>}
 
       {showTimingSummary && selected.timings && Object.keys(selected.timings).length > 0 && <details className="gw-span-section" open={!compact}>
-        <summary>累计阶段耗时（含并发累加，不代表墙钟相加）</summary>
+        <summary title="含并发累加，不代表墙钟相加">累计阶段耗时</summary>
         <div className="gw-monitor-stages">
           {Object.entries(selected.timings).sort((a, b) => b[1] - a[1]).map(([key, value]) => (
             <span key={key} className="gw-monitor-stage">{stageLabel(key)} <strong>{formatDuration(value)}</strong></span>
